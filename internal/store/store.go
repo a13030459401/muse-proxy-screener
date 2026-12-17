@@ -1,0 +1,2963 @@
+package store
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	"golang.org/x/crypto/bcrypt"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	TierCandidate       = "candidate"
+	TierUnusable        = "unusable"
+	TierWaitlistOnly    = "waitlist_only"
+	TierActivationOnly  = "activation_only"
+	TierBlacklisted     = "blacklisted"
+	TierAgeVerification = "age_verification"
+	TierRegSuccess      = "reg_success" // virtual filter view for proxies with live registrations >= 1
+)
+
+// IsBlockedTier reports whether a proxy tier is permanently blocked from registration/waitlist reuse.
+func IsBlockedTier(tier string) bool {
+	return tier == TierBlacklisted || tier == TierAgeVerification
+}
+
+type Store struct {
+	DB     *sql.DB
+	Driver string
+	mu     sync.Mutex
+
+	summaryMu      sync.Mutex
+	summaryCache   map[string]any
+	summaryCacheAt time.Time
+
+	metricsMu        sync.Mutex
+	metricsPending   int
+	metricsUnred     int
+	metricsRedeemed  int
+	metricsCacheAt   time.Time
+}
+
+const unredeemedLiveSQL = "status = 'live' AND TRIM(COALESCE(redeemed_invite_code, '')) = '' AND (TRIM(COALESCE(cookies, '')) <> '' OR TRIM(COALESCE(mobile_session, '')) <> '')"
+
+type ProxyRecord struct {
+	ID               int64     `json:"id"`
+	DedupKey         string    `json:"dedup_key"`
+	URI              string    `json:"uri"`
+	Protocol         string    `json:"protocol"`
+	ExitIP           string    `json:"exit_ip"`
+	CountryCode      string    `json:"country_code"`
+	City             string    `json:"city"`
+	ISP              string    `json:"isp"`
+	PTR              string    `json:"ptr"`
+	FraudScore       int       `json:"fraud_score"`
+	FraudRisk        string    `json:"fraud_risk"`
+	LatencyMS        int       `json:"latency_ms"`
+	Tier             string    `json:"tier"`
+	Source           string    `json:"source"`
+	LockedActivation bool      `json:"locked_activation"`
+	Remark           string    `json:"remark"`
+	LastError        string    `json:"last_error"`
+	SuccessCount         int    `json:"success_count"`
+	FailCount            int    `json:"fail_count"`
+	RegSuccessCount      int    `json:"reg_success_count"`
+	WaitlistSuccessCount int    `json:"waitlist_success_count"`
+	ActivationDeadStreak int    `json:"activation_dead_streak"`
+	DailyRegCount        int    `json:"daily_reg_count"`
+	DailyRegDate         string `json:"daily_reg_date"`
+	LastCheckedAt        string `json:"last_checked_at"`
+	CreatedAt            string `json:"created_at"`
+	UpdatedAt            string `json:"updated_at"`
+}
+
+type AccountRecord struct {
+	ID                  int64  `json:"id"`
+	Email               string `json:"email"`
+	Password            string `json:"password"`
+	TOTPSecret          string `json:"totp_secret"`
+	TOTPURL             string `json:"totp_url"`
+	Cookies             string `json:"cookies"`
+	FirstName           string `json:"first_name"`
+	LastName            string `json:"last_name"`
+	DateOfBirth         string `json:"date_of_birth"`
+	Status              string `json:"status"`
+	StatusDetail        string `json:"status_detail"`
+	StatusTag           string `json:"status_tag"`
+	RegisterIP          string `json:"register_ip"`
+	RegisterProxy       string `json:"register_proxy"`
+	ActivationIP        string `json:"activation_ip"`
+	ActivationProxy     string `json:"activation_proxy"`
+	VMID                string `json:"vm_id"`
+	RedeemedInviteCode  string `json:"redeemed_invite_code"`
+	OwnInviteCode       string `json:"own_invite_code"`
+	AccountIDMeta       string `json:"account_id_meta"`
+	MobileSession       string `json:"mobile_session"`
+	DeviceInfoJSON      string `json:"device_info_json"`
+	CookiesExpJSON      string `json:"cookies_exp_json"`
+	KeepaliveEnabled    bool   `json:"keepalive_enabled"`
+	KeepaliveCount      int    `json:"keepalive_count"`
+	LastKeepaliveAt     string `json:"last_keepalive_at"`
+	KeepaliveStatus     string `json:"keepalive_status"`
+	KeepaliveNote       string `json:"keepalive_note"`
+	KeepaliveFailStreak int    `json:"keepalive_fail_streak"`
+	CreatedAt           string `json:"created_at"`
+	UpdatedAt           string `json:"updated_at"`
+}
+
+// AccountListItem is the lightweight account row returned by paginated list queries without multi-KB session/cookie blobs.
+type AccountListItem struct {
+	ID                  int64  `json:"id"`
+	Email               string `json:"email"`
+	Password            string `json:"password"`
+	TOTPSecret          string `json:"totp_secret"`
+	TOTPURL             string `json:"totp_url"`
+	HasWebCookies       bool   `json:"has_web_cookies"`
+	HasHatchSess        bool   `json:"has_hatch_sess"`
+	WebCookiesLen       int    `json:"web_cookies_len"`
+	HasIOSKey           bool   `json:"has_ios_key"`
+	IOSKeyLen           int    `json:"ios_key_len"`
+	FirstName           string `json:"first_name"`
+	LastName            string `json:"last_name"`
+	DateOfBirth         string `json:"date_of_birth"`
+	Status              string `json:"status"`
+	StatusDetail        string `json:"status_detail"`
+	StatusTag           string `json:"status_tag"`
+	RegisterIP          string `json:"register_ip"`
+	RegisterCountry     string `json:"register_country"`
+	ActivationIP        string `json:"activation_ip"`
+	ActivationCountry   string `json:"activation_country"`
+	VMID                string `json:"vm_id"`
+	RedeemedInviteCode  string `json:"redeemed_invite_code"`
+	OwnInviteCode       string `json:"own_invite_code"`
+	AccountIDMeta       string `json:"account_id_meta"`
+	DeviceInfoJSON      string `json:"device_info_json"`
+	DeviceSummary       string `json:"device_summary"`
+	KeepaliveEnabled    bool   `json:"keepalive_enabled"`
+	KeepaliveCount      int    `json:"keepalive_count"`
+	LastKeepaliveAt     string `json:"last_keepalive_at"`
+	KeepaliveStatus     string `json:"keepalive_status"`
+	KeepaliveNote       string `json:"keepalive_note"`
+	KeepaliveFailStreak int    `json:"keepalive_fail_streak"`
+	CreatedAt           string `json:"created_at"`
+	UpdatedAt           string `json:"updated_at"`
+}
+
+type DealerRecord struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	DealerKey  string `json:"dealer_key"`
+	Status     string `json:"status"` // active | paused
+	Note       string `json:"note"`
+	UsedCalls  int64  `json:"used_calls"`
+	LastUsedAt string `json:"last_used_at"`
+	CreatedAt  string `json:"created_at"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+type InviteCodeRecord struct {
+	ID             int64  `json:"id"`
+	Code           string `json:"code"`
+	Source         string `json:"source"` // manual | auto | license_key
+	OwnerAccountID int64  `json:"owner_account_id"`
+	OwnerEmail     string `json:"owner_email"`
+	MaxUses        int    `json:"max_uses"`
+	UsedCount      int    `json:"used_count"`
+	Status         string `json:"status"` // active | exhausted | invalid | paused
+	Note           string `json:"note"`
+	LicenseKey     string `json:"license_key"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+type LicenseKeyRecord struct {
+	ID              int64  `json:"id"`
+	LicenseKey      string `json:"license_key"`
+	MaxUses         int    `json:"max_uses"`
+	UsedCount       int    `json:"used_count"`
+	Remaining       int    `json:"remaining"`
+	Status          string `json:"status"` // active | exhausted | paused
+	BoundInviteCode string `json:"bound_invite_code"`
+	BoundInviteID   int64  `json:"bound_invite_id"`
+	Note            string `json:"note"`
+	ActivatedAt     string `json:"activated_at"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+type LicenseKeyLogRecord struct {
+	ID                int64  `json:"id"`
+	LicenseKeyID      int64  `json:"license_key_id"`
+	LicenseKey        string `json:"license_key"`
+	InviteCode        string `json:"invite_code"`
+	RedeemedAccountID int64  `json:"redeemed_account_id"`
+	RedeemedEmail     string `json:"redeemed_email"`
+	Delta             int    `json:"delta"`
+	RemainingAfter    int    `json:"remaining_after"`
+	Result            string `json:"result"`
+	Detail            string `json:"detail"`
+	CreatedAt         string `json:"created_at"`
+}
+
+type InviteLogRecord struct {
+	ID                int64  `json:"id"`
+	InviteCodeID      int64  `json:"invite_code_id"`
+	InviteCode        string `json:"invite_code"`
+	RedeemedAccountID int64  `json:"redeemed_account_id"`
+	RedeemedEmail     string `json:"redeemed_email"`
+	Result            string `json:"result"`
+	Detail            string `json:"detail"`
+	CreatedAt         string `json:"created_at"`
+}
+
+type TaskRecord struct {
+	ID        int64  `json:"id"`
+	TaskType  string `json:"task_type"`
+	Status    string `json:"status"`
+	Total     int    `json:"total"`
+	Done      int    `json:"done"`
+	Success   int    `json:"success"`
+	Failed    int    `json:"failed"`
+	Summary   string `json:"summary"`
+	LogText   string `json:"log_text"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+type WebhookLogRecord struct {
+	ID            int64  `json:"id"`
+	SourceIP      string `json:"source_ip"`
+	BatchID       string `json:"batch_id"`
+	ReceivedCount int    `json:"received_count"`
+	InsertedCount int    `json:"inserted_count"`
+	UpdatedCount  int    `json:"updated_count"`
+	DedupSkipped  int    `json:"dedup_skipped"`
+	Status        string `json:"status"`
+	Detail        string `json:"detail"`
+	CreatedAt     string `json:"created_at"`
+}
+
+func Open(driver, dsn string) (*Store, error) {
+	if driver == "" {
+		driver = "sqlite"
+	}
+	if driver == "sqlite" && !strings.Contains(dsn, "_pragma=") {
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn = dsn + sep + "_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)"
+	}
+	if driver == "mysql" && !strings.Contains(dsn, "parseTime=") {
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn = dsn + sep + "parseTime=false&charset=utf8mb4&timeout=10s&readTimeout=30s&writeTimeout=30s"
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		return nil, err
+	}
+	if driver == "sqlite" {
+		db.SetMaxOpenConns(1)
+	} else {
+		db.SetMaxOpenConns(32)
+		db.SetMaxIdleConns(12)
+		db.SetConnMaxLifetime(5 * time.Minute)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("db ping (%s): %w", driver, err)
+	}
+	if err := initSchema(db, driver); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	st := &Store{DB: db, Driver: driver}
+	if err := st.ensureDefaultSettings(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := st.migrateAgeVerificationProxies(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := st.migrateProxyRegCounts(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := st.migrateV160DefaultsAndKeepalive(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := st.migrateV161Defaults(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+// migrateProxyRegCounts performs a one-time backfill of per-IP live & waitlist registration counts from existing accounts.
+func (s *Store) migrateProxyRegCounts() error {
+	if v, ok := s.GetSetting("migrated_proxy_reg_counts_v1"); ok && v == "1" {
+		return nil
+	}
+	now := s.nowStr()
+	if rows, err := s.DB.Query(`SELECT COALESCE(NULLIF(activation_ip,''), register_ip) AS ip, COUNT(1)
+		FROM muse_accounts
+		WHERE status = 'live' AND COALESCE(NULLIF(activation_ip,''), register_ip) <> ''
+		GROUP BY ip`); err == nil {
+		type ipCnt struct {
+			ip  string
+			cnt int
+		}
+		var list []ipCnt
+		for rows.Next() {
+			var x ipCnt
+			if rows.Scan(&x.ip, &x.cnt) == nil && x.ip != "" && x.cnt > 0 {
+				list = append(list, x)
+			}
+		}
+		rows.Close()
+		for _, x := range list {
+			_, _ = s.DB.Exec("UPDATE muse_proxies SET reg_success_count = CASE WHEN reg_success_count < ? THEN ? ELSE reg_success_count END, updated_at = ? WHERE exit_ip = ?",
+				x.cnt, x.cnt, now, x.ip)
+		}
+	}
+	if rows, err := s.DB.Query(`SELECT register_ip, COUNT(1)
+		FROM muse_accounts
+		WHERE status IN ('waitlist', 'pending_activation') AND register_ip <> ''
+		GROUP BY register_ip`); err == nil {
+		type ipCnt struct {
+			ip  string
+			cnt int
+		}
+		var list []ipCnt
+		for rows.Next() {
+			var x ipCnt
+			if rows.Scan(&x.ip, &x.cnt) == nil && x.ip != "" && x.cnt > 0 {
+				list = append(list, x)
+			}
+		}
+		rows.Close()
+		for _, x := range list {
+			_, _ = s.DB.Exec("UPDATE muse_proxies SET waitlist_success_count = CASE WHEN waitlist_success_count < ? THEN ? ELSE waitlist_success_count END, updated_at = ? WHERE exit_ip = ?",
+				x.cnt, x.cnt, now, x.ip)
+		}
+	}
+	_ = s.SetSetting("migrated_proxy_reg_counts_v1", "1")
+	return nil
+}
+
+// migrateAgeVerificationProxies moves previously blacklisted age-verification proxies into TierAgeVerification.
+func (s *Store) migrateAgeVerificationProxies() error {
+	now := s.nowStr()
+	_, err := s.DB.Exec(
+		`UPDATE muse_proxies
+		 SET tier = ?, updated_at = ?
+		 WHERE tier <> ? AND tier <> ? AND locked_activation = 0
+		   AND (last_error = 'dead_age_verification' OR LOWER(last_error) LIKE '%age_verification%')`,
+		TierAgeVerification, now, TierAgeVerification, TierActivationOnly,
+	)
+	return err
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	return s.DB.Close()
+}
+
+func (s *Store) nowStr() string {
+	return time.Now().Format("2006-01-02 15:04:05")
+}
+
+func (s *Store) ensureDefaultSettings() error {
+	defaults := map[string]string{
+		"default_client_mode":             "ios",
+		"default_impersonate":             "safari260_ios",
+		"default_ui_locale":               "zh_CN",
+		"enable_2fa":                      "false",
+		"set_password_after_activation":   "false",
+		"auto_record_activation_ips":      "true",
+		"rotate_activation_proxies":       "true",
+		"totp_key_name":                   "Authenticator",
+		"totp_url_template":               "https://xingxuan.si/2fa?key={key}",
+		"auto_add_scratched_invite":       "false",
+		"default_max_consecutive_fail":    "0",
+		"default_reg_workers":             "10",
+		"webhook_auto_register":           "true",
+		"webhook_auto_register_workers":   "2",
+		"webhook_daily_ip_limit":          "5",
+		"max_concurrency":                 "2",
+		"github_workflow":                 "screen_proxies.yml",
+		"github_branch":                   "main",
+		"github_auto_interval_min":        "60",
+		"github_min_waitlist_threshold":   "5",
+		"github_filter_max_nodes":         "1000",
+		"github_filter_max_fraud":         "50",
+		"keepalive_enabled":               "false",
+		"keepalive_interval_min":          "15",
+		"keepalive_cooldown_min":          "30",
+		"keepalive_proxy_fail_threshold":  "3",
+		"imap_host":                       "imap.163.com",
+		"imap_port":                       "993",
+		"imap_folder":                     "INBOX",
+	}
+	for k, v := range defaults {
+		if _, ok := s.GetSetting(k); !ok {
+			_ = s.SetSetting(k, v)
+		}
+	}
+	// One-time upgrade migration so existing installs switch default protocol from android -> ios.
+	if v, ok := s.GetSetting("migrated_default_client_mode_ios_v1"); !ok || v != "1" {
+		if cur, ok2 := s.GetSetting("default_client_mode"); ok2 && (strings.TrimSpace(cur) == "" || strings.EqualFold(strings.TrimSpace(cur), "android")) {
+			_ = s.SetSetting("default_client_mode", "ios")
+		}
+		_ = s.SetSetting("migrated_default_client_mode_ios_v1", "1")
+	}
+	// Ensure initial login password "qwe123"
+	if _, ok := s.GetSetting("admin_password_hash"); !ok {
+		hash, err := bcrypt.GenerateFromPassword([]byte("qwe123"), bcrypt.DefaultCost)
+		if err != nil {
+			return err
+		}
+		if err := s.SetSetting("admin_password_hash", string(hash)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateV160DefaultsAndKeepalive applies one-time v1.6.0 settings defaults and enables iOS keepalive on live accounts.
+func (s *Store) migrateV160DefaultsAndKeepalive() error {
+	if v, ok := s.GetSetting("migrated_defaults_v160"); ok && v == "1" {
+		return nil
+	}
+	updates := map[string]string{
+		"default_client_mode":            "ios",
+		"default_impersonate":            "safari260_ios",
+		"enable_2fa":                     "false",
+		"set_password_after_activation":  "false",
+		"auto_add_scratched_invite":      "false",
+		"default_max_consecutive_fail":   "0",
+		"default_reg_workers":            "10",
+		"webhook_auto_register":          "true",
+		"webhook_auto_register_workers":  "2",
+		"webhook_daily_ip_limit":         "5",
+		"github_auto_interval_min":       "60",
+		"github_filter_max_nodes":        "1000",
+		"github_filter_max_fraud":        "50",
+		"keepalive_enabled":              "true",
+		"keepalive_interval_min":         "15",
+		"keepalive_cooldown_min":         "30",
+		"keepalive_proxy_fail_threshold": "3",
+	}
+	for k, val := range updates {
+		_ = s.SetSetting(k, val)
+	}
+	_, _ = s.DB.Exec(`UPDATE muse_accounts
+		SET keepalive_enabled = 1, keepalive_status = 'active'
+		WHERE status = 'live' AND keepalive_enabled = 0 AND COALESCE(keepalive_status, '') = ''`)
+	_ = s.SetSetting("migrated_defaults_v160", "1")
+	return nil
+}
+
+// migrateV161Defaults disables background automatic keepalive once on upgrade so keepalive is manual-only unless explicitly re-enabled.
+func (s *Store) migrateV161Defaults() error {
+	if v, ok := s.GetSetting("migrated_defaults_v161"); ok && v == "1" {
+		return nil
+	}
+	_ = s.SetSetting("keepalive_enabled", "false")
+	_ = s.SetSetting("migrated_defaults_v161", "1")
+	return nil
+}
+
+func (s *Store) VerifyPassword(plain string) bool {
+	hash, ok := s.GetSetting("admin_password_hash")
+	if !ok || hash == "" {
+		return plain == "qwe123"
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+}
+
+func (s *Store) UpdatePassword(newPlain string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPlain), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return s.SetSetting("admin_password_hash", string(hash))
+}
+
+func (s *Store) GetSetting(key string) (string, bool) {
+	var v string
+	err := s.DB.QueryRow("SELECT v FROM muse_settings WHERE k = ?", key).Scan(&v)
+	if err != nil {
+		return "", false
+	}
+	return v, true
+}
+
+func (s *Store) GetSettingDefault(key, def string) string {
+	if v, ok := s.GetSetting(key); ok && v != "" {
+		return v
+	}
+	return def
+}
+
+func (s *Store) SetSetting(key, val string) error {
+	now := s.nowStr()
+	if s.Driver == "mysql" {
+		_, err := s.DB.Exec(
+			"INSERT INTO muse_settings (k, v, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE v=VALUES(v), updated_at=VALUES(updated_at)",
+			key, val, now,
+		)
+		return err
+	}
+	_, err := s.DB.Exec(
+		"INSERT INTO muse_settings (k, v, updated_at) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at",
+		key, val, now,
+	)
+	return err
+}
+
+func (s *Store) AllSettings() (map[string]string, error) {
+	rows, err := s.DB.Query("SELECT k, v FROM muse_settings")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err == nil {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+// ---------- Proxy Pool (Dedup + Classification + Activation-Only Protection) ----------
+
+func ComputeProxyDedupKey(uri, exitIP string) (dedupKey, protocol string) {
+	cleanURI := strings.TrimSpace(uri)
+	if idx := strings.Index(cleanURI, "#"); idx >= 0 {
+		cleanURI = strings.TrimSpace(cleanURI[:idx])
+	}
+	protocol = "http"
+	if u, err := url.Parse(cleanURI); err == nil && u.Scheme != "" {
+		protocol = strings.ToLower(u.Scheme)
+		if protocol == "openvpn" {
+			protocol = "ovpn"
+		}
+		if exitIP == "" && u.Host != "" {
+			return fmt.Sprintf("%s://%s", protocol, strings.ToLower(u.Host)), protocol
+		}
+	}
+	ip := strings.TrimSpace(exitIP)
+	if ip != "" {
+		return "ip:" + ip, protocol
+	}
+	return strings.ToLower(cleanURI), protocol
+}
+
+type UpsertProxyStats struct {
+	Received int `json:"received"`
+	Inserted int `json:"inserted"`
+	Updated  int `json:"updated"`
+	Skipped  int `json:"skipped"`
+}
+
+// UpsertProxies deduplicates incoming proxies by exit_ip (or host:port) and NEVER downgrades locked activation_only IPs.
+func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*UpsertProxyStats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stats := &UpsertProxyStats{Received: len(items)}
+	seenBatch := map[string]bool{}
+	now := s.nowStr()
+
+	for _, p := range items {
+		p.URI = strings.TrimSpace(p.URI)
+		if idx := strings.Index(p.URI, "#"); idx >= 0 {
+			if p.Remark == "" {
+				p.Remark = strings.TrimSpace(p.URI[idx+1:])
+			}
+			p.URI = strings.TrimSpace(p.URI[:idx])
+		}
+		if p.URI == "" {
+			stats.Skipped++
+			continue
+		}
+		dk, proto := ComputeProxyDedupKey(p.URI, p.ExitIP)
+		if p.Protocol == "" {
+			p.Protocol = proto
+		}
+		if seenBatch[dk] {
+			stats.Skipped++
+			continue
+		}
+		seenBatch[dk] = true
+
+		if p.Tier == "" {
+			p.Tier = TierCandidate
+		}
+		if p.Source == "" {
+			p.Source = "manual"
+		}
+
+		// Check if an existing row matches dedup_key OR exit_ip
+		var existID int64
+		var existTier string
+		var existLocked int
+		var existLastError string
+		err := s.DB.QueryRow(
+			"SELECT id, tier, locked_activation, last_error FROM muse_proxies WHERE dedup_key = ? OR (exit_ip <> '' AND exit_ip = ?) LIMIT 1",
+			dk, p.ExitIP,
+		).Scan(&existID, &existTier, &existLocked, &existLastError)
+
+		if err == sql.ErrNoRows {
+			locked := 0
+			if p.Tier == TierActivationOnly || p.LockedActivation {
+				locked = 1
+			}
+			_, insErr := s.DB.Exec(`INSERT INTO muse_proxies
+				(dedup_key, uri, protocol, exit_ip, country_code, city, isp, ptr, fraud_score, fraud_risk, latency_ms, tier, source, locked_activation, remark, last_error, last_checked_at, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				dk, p.URI, p.Protocol, p.ExitIP, p.CountryCode, p.City, p.ISP, p.PTR, p.FraudScore, p.FraudRisk, p.LatencyMS, p.Tier, p.Source, locked, p.Remark, p.LastError, now, now, now,
+			)
+			if insErr != nil {
+				stats.Skipped++
+				continue
+			}
+			stats.Inserted++
+			continue
+		}
+		if err != nil {
+			stats.Skipped++
+			continue
+		}
+
+		// Existing proxy found: protect activation_only from auto-downgrade AND protect blacklisted from auto-re-enabling!
+		newTier := existTier
+		newLocked := existLocked
+		if allowTierChange {
+			if existTier == TierActivationOnly || existLocked == 1 {
+				newTier = TierActivationOnly
+				newLocked = 1
+			} else if IsBlockedTier(existTier) && !IsBlockedTier(p.Tier) {
+				// Never let automated webhook/import resurrect a blacklisted or age-verification IP
+				newTier = existTier
+			} else if p.Tier != "" && p.Tier != TierCandidate {
+				newTier = p.Tier
+				if newTier == TierActivationOnly {
+					newLocked = 1
+				}
+			}
+		}
+		newLastErr := p.LastError
+		if newLastErr == "" && IsBlockedTier(newTier) {
+			newLastErr = existLastError
+		}
+
+		_, updErr := s.DB.Exec(`UPDATE muse_proxies SET
+			uri = ?,
+			protocol = CASE WHEN ? <> '' THEN ? ELSE protocol END,
+			exit_ip = CASE WHEN ? <> '' THEN ? ELSE exit_ip END,
+			country_code = CASE WHEN ? <> '' THEN ? ELSE country_code END,
+			city = CASE WHEN ? <> '' THEN ? ELSE city END,
+			isp = CASE WHEN ? <> '' THEN ? ELSE isp END,
+			ptr = CASE WHEN ? <> '' THEN ? ELSE ptr END,
+			fraud_score = CASE WHEN ? >= 0 THEN ? ELSE fraud_score END,
+			fraud_risk = CASE WHEN ? <> '' THEN ? ELSE fraud_risk END,
+			latency_ms = CASE WHEN ? > 0 THEN ? ELSE latency_ms END,
+			tier = ?,
+			locked_activation = ?,
+			remark = CASE WHEN ? <> '' THEN ? ELSE remark END,
+			last_error = ?,
+			last_checked_at = ?,
+			updated_at = ?
+			WHERE id = ?`,
+			p.URI,
+			p.Protocol, p.Protocol,
+			p.ExitIP, p.ExitIP,
+			p.CountryCode, p.CountryCode,
+			p.City, p.City,
+			p.ISP, p.ISP,
+			p.PTR, p.PTR,
+			p.FraudScore, p.FraudScore,
+			p.FraudRisk, p.FraudRisk,
+			p.LatencyMS, p.LatencyMS,
+			newTier, newLocked,
+			p.Remark, p.Remark,
+			newLastErr, now, now, existID,
+		)
+		if updErr == nil {
+			stats.Updated++
+		} else {
+			stats.Skipped++
+		}
+	}
+	return stats, nil
+}
+
+func scanProxyRows(rows *sql.Rows) []ProxyRecord {
+	out := []ProxyRecord{}
+	for rows.Next() {
+		var p ProxyRecord
+		var locked int
+		if err := rows.Scan(
+			&p.ID, &p.DedupKey, &p.URI, &p.Protocol, &p.ExitIP, &p.CountryCode, &p.City, &p.ISP, &p.PTR,
+			&p.FraudScore, &p.FraudRisk, &p.LatencyMS, &p.Tier, &p.Source, &locked, &p.Remark, &p.LastError,
+			&p.SuccessCount, &p.FailCount, &p.RegSuccessCount, &p.WaitlistSuccessCount,
+			&p.ActivationDeadStreak, &p.DailyRegCount, &p.DailyRegDate,
+			&p.LastCheckedAt, &p.CreatedAt, &p.UpdatedAt,
+		); err == nil {
+			p.LockedActivation = locked == 1
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+const proxySelectCols = `id, dedup_key, uri, protocol, exit_ip, country_code, city, isp, ptr, fraud_score, fraud_risk, latency_ms,
+	tier, source, locked_activation, remark, last_error, success_count, fail_count, reg_success_count, waitlist_success_count,
+	COALESCE(activation_dead_streak,0), COALESCE(daily_reg_count,0), COALESCE(daily_reg_date,''),
+	COALESCE(last_checked_at,''), COALESCE(created_at,''), COALESCE(updated_at,'')`
+
+func (s *Store) ListProxies(tier string) ([]ProxyRecord, error) {
+	q := "SELECT " + proxySelectCols + " FROM muse_proxies"
+	var args []any
+	switch tier {
+	case "", "all":
+		q += " ORDER BY id DESC"
+	case TierRegSuccess:
+		q += " WHERE reg_success_count > 0 ORDER BY reg_success_count DESC, waitlist_success_count DESC, id DESC"
+	default:
+		q += " WHERE tier = ? ORDER BY id DESC"
+		args = append(args, tier)
+	}
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanProxyRows(rows), nil
+}
+
+// ListProxiesByIDs returns proxy records matching the specified ID list.
+func (s *Store) ListProxiesByIDs(ids []int64) ([]ProxyRecord, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			placeholders = append(placeholders, "?")
+			args = append(args, id)
+		}
+	}
+	if len(placeholders) == 0 {
+		return nil, nil
+	}
+	q := "SELECT " + proxySelectCols + " FROM muse_proxies WHERE id IN (" + strings.Join(placeholders, ",") + ") ORDER BY id DESC"
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanProxyRows(rows), nil
+}
+
+// FindProxiesByExitIP returns stored proxies matching an exit IP, prioritizing activation_only and waitlist_only tiers.
+func (s *Store) FindProxiesByExitIP(ip string) ([]ProxyRecord, error) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return nil, nil
+	}
+	rows, err := s.DB.Query("SELECT "+proxySelectCols+` FROM muse_proxies WHERE exit_ip = ?
+		ORDER BY CASE tier WHEN 'activation_only' THEN 0 WHEN 'waitlist_only' THEN 1 WHEN 'candidate' THEN 2 ELSE 3 END, updated_at DESC, id DESC`, ip)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanProxyRows(rows), nil
+}
+
+func (s *Store) GetProxyByID(id int64) (*ProxyRecord, error) {
+	var p ProxyRecord
+	var locked int
+	err := s.DB.QueryRow("SELECT "+proxySelectCols+" FROM muse_proxies WHERE id = ?", id).Scan(
+		&p.ID, &p.DedupKey, &p.URI, &p.Protocol, &p.ExitIP, &p.CountryCode, &p.City, &p.ISP, &p.PTR,
+		&p.FraudScore, &p.FraudRisk, &p.LatencyMS, &p.Tier, &p.Source, &locked, &p.Remark, &p.LastError,
+		&p.SuccessCount, &p.FailCount, &p.RegSuccessCount, &p.WaitlistSuccessCount,
+		&p.ActivationDeadStreak, &p.DailyRegCount, &p.DailyRegDate,
+		&p.LastCheckedAt, &p.CreatedAt, &p.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	p.LockedActivation = locked == 1
+	return &p, nil
+}
+
+func (s *Store) SetProxyTier(id int64, tier string, forceUnlock bool) error {
+	locked := 0
+	if tier == TierActivationOnly {
+		locked = 1
+	} else if !forceUnlock {
+		var cur int
+		_ = s.DB.QueryRow("SELECT locked_activation FROM muse_proxies WHERE id = ?", id).Scan(&cur)
+		if cur == 1 {
+			return fmt.Errorf("该代理已锁定为激活专用 IP，需显式解锁才可降级")
+		}
+	}
+	_, err := s.DB.Exec("UPDATE muse_proxies SET tier = ?, locked_activation = ?, updated_at = ? WHERE id = ?", tier, locked, s.nowStr(), id)
+	return err
+}
+
+func (s *Store) UpdateProxyProbeResult(id int64, exitIP, cc, city, isp, ptr string, fraudScore int, fraudRisk string, latencyMS int, tier, lastErr string, ok bool) error {
+	now := s.nowStr()
+	// Protect activation_only lock
+	var curTier string
+	var locked int
+	_ = s.DB.QueryRow("SELECT tier, locked_activation FROM muse_proxies WHERE id = ?", id).Scan(&curTier, &locked)
+	if curTier == TierActivationOnly || locked == 1 {
+		tier = TierActivationOnly
+	} else if IsBlockedTier(curTier) {
+		tier = curTier
+	}
+	incCol := "fail_count = fail_count + 1"
+	if ok {
+		incCol = "success_count = success_count + 1"
+	}
+	_, err := s.DB.Exec(fmt.Sprintf(`UPDATE muse_proxies SET
+		exit_ip = CASE WHEN ? <> '' THEN ? ELSE exit_ip END,
+		country_code = CASE WHEN ? <> '' THEN ? ELSE country_code END,
+		city = CASE WHEN ? <> '' THEN ? ELSE city END,
+		isp = CASE WHEN ? <> '' THEN ? ELSE isp END,
+		ptr = CASE WHEN ? <> '' THEN ? ELSE ptr END,
+		fraud_score = CASE WHEN ? >= 0 THEN ? ELSE fraud_score END,
+		fraud_risk = CASE WHEN ? <> '' THEN ? ELSE fraud_risk END,
+		latency_ms = ?,
+		tier = CASE WHEN ? <> '' THEN ? ELSE tier END,
+		locked_activation = CASE WHEN ? = 'activation_only' THEN 1 ELSE locked_activation END,
+		last_error = ?,
+		%s,
+		last_checked_at = ?,
+		updated_at = ?
+		WHERE id = ?`, incCol),
+		exitIP, exitIP, cc, cc, city, city, isp, isp, ptr, ptr,
+		fraudScore, fraudScore, fraudRisk, fraudRisk,
+		latencyMS, tier, tier, tier, lastErr, now, now, id,
+	)
+	return err
+}
+
+func (s *Store) DeleteProxy(id int64) error {
+	_, err := s.DB.Exec("DELETE FROM muse_proxies WHERE id = ?", id)
+	return err
+}
+
+// BatchDeleteProxies deletes selected proxy IDs, skipping locked activation_only nodes unless forceUnlock is true.
+func (s *Store) BatchDeleteProxies(ids []int64, forceUnlock bool) (deleted int64, skippedLocked int64, err error) {
+	if len(ids) == 0 {
+		return 0, 0, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			placeholders = append(placeholders, "?")
+			args = append(args, id)
+		}
+	}
+	if len(placeholders) == 0 {
+		return 0, 0, nil
+	}
+	inClause := "(" + strings.Join(placeholders, ",") + ")"
+	if !forceUnlock {
+		_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_proxies WHERE id IN "+inClause+" AND (locked_activation = 1 OR tier = ?)", append(append([]any{}, args...), TierActivationOnly)...).Scan(&skippedLocked)
+		res, e := s.DB.Exec("DELETE FROM muse_proxies WHERE id IN "+inClause+" AND locked_activation = 0 AND tier <> ?", append(append([]any{}, args...), TierActivationOnly)...)
+		if e != nil {
+			return 0, skippedLocked, e
+		}
+		deleted, _ = res.RowsAffected()
+		return deleted, skippedLocked, nil
+	}
+	res, e := s.DB.Exec("DELETE FROM muse_proxies WHERE id IN "+inClause, args...)
+	if e != nil {
+		return 0, 0, e
+	}
+	deleted, _ = res.RowsAffected()
+	return deleted, 0, nil
+}
+
+// ClearProxiesByTier deletes proxies matching tier (or all), skipping locked activation_only nodes unless forceUnlock is true.
+func (s *Store) ClearProxiesByTier(tier string, forceUnlock bool) (deleted int64, skippedLocked int64, err error) {
+	where := "1=1"
+	var args []any
+	switch tier {
+	case "", "all":
+	case TierRegSuccess:
+		where = "reg_success_count > 0"
+	default:
+		where = "tier = ?"
+		args = append(args, tier)
+	}
+	if !forceUnlock {
+		lockCond := "(locked_activation = 1 OR tier = ?)"
+		_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_proxies WHERE "+where+" AND "+lockCond, append(append([]any{}, args...), TierActivationOnly)...).Scan(&skippedLocked)
+		res, e := s.DB.Exec("DELETE FROM muse_proxies WHERE "+where+" AND locked_activation = 0 AND tier <> ?", append(append([]any{}, args...), TierActivationOnly)...)
+		if e != nil {
+			return 0, skippedLocked, e
+		}
+		deleted, _ = res.RowsAffected()
+		return deleted, skippedLocked, nil
+	}
+	res, e := s.DB.Exec("DELETE FROM muse_proxies WHERE "+where, args...)
+	if e != nil {
+		return 0, 0, e
+	}
+	deleted, _ = res.RowsAffected()
+	return deleted, 0, nil
+}
+
+// GetActivationOnlyIPSet returns all exit IPs locked or classified as activation_only (for anti-misuse guard).
+func (s *Store) GetActivationOnlyIPSet() map[string]bool {
+	out := map[string]bool{}
+	rows, err := s.DB.Query("SELECT exit_ip FROM muse_proxies WHERE (tier = ? OR locked_activation = 1) AND exit_ip <> ''", TierActivationOnly)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ip string
+		if rows.Scan(&ip) == nil && ip != "" {
+			out[strings.TrimSpace(ip)] = true
+		}
+	}
+	return out
+}
+
+// GetBlacklistedIPSet returns all exit IPs marked as blacklisted or isolated for age verification.
+func (s *Store) GetBlacklistedIPSet() map[string]bool {
+	out := map[string]bool{}
+	rows, err := s.DB.Query("SELECT exit_ip FROM muse_proxies WHERE tier IN (?, ?) AND exit_ip <> ''", TierBlacklisted, TierAgeVerification)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ip string
+		if rows.Scan(&ip) == nil && ip != "" {
+			out[strings.TrimSpace(ip)] = true
+		}
+	}
+	return out
+}
+
+// GetAgeVerificationIPSet returns all exit IPs isolated in the age_verification tier.
+func (s *Store) GetAgeVerificationIPSet() map[string]bool {
+	out := map[string]bool{}
+	rows, err := s.DB.Query("SELECT exit_ip FROM muse_proxies WHERE tier = ? AND exit_ip <> ''", TierAgeVerification)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ip string
+		if rows.Scan(&ip) == nil && ip != "" {
+			out[strings.TrimSpace(ip)] = true
+		}
+	}
+	return out
+}
+
+func (s *Store) recordBlockedIP(exitIP, uri, targetTier, source, reason string) (bool, error) {
+	ip := strings.TrimSpace(exitIP)
+	if ip == "" {
+		return false, nil
+	}
+	if s.GetActivationOnlyIPSet()[ip] {
+		return false, nil // never block activation_only IP
+	}
+	now := s.nowStr()
+	res, err := s.DB.Exec("UPDATE muse_proxies SET tier = ?, last_error = ?, fail_count = fail_count + 1, updated_at = ? WHERE exit_ip = ? AND locked_activation = 0",
+		targetTier, reason, now, ip)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			return true, nil
+		}
+	}
+	if strings.TrimSpace(uri) == "" {
+		uri = "ip://" + ip
+	}
+	stats, err := s.UpsertProxies([]ProxyRecord{{
+		URI:       uri,
+		ExitIP:    ip,
+		Tier:      targetTier,
+		Source:    source,
+		LastError: reason,
+	}}, true)
+	if err != nil {
+		return false, err
+	}
+	return (stats.Inserted + stats.Updated) > 0, nil
+}
+
+// RecordDeadIP marks an exit IP as blacklisted unless it is protected as activation_only.
+// It returns true if the IP was recorded/updated as blacklisted, or false if skipped (empty or protected).
+func (s *Store) RecordDeadIP(exitIP, uri, reason string) (bool, error) {
+	return s.recordBlockedIP(exitIP, uri, TierBlacklisted, "auto_blacklist", reason)
+}
+
+// RecordAgeVerificationIP isolates an exit IP that triggered age verification into TierAgeVerification unless protected.
+func (s *Store) RecordAgeVerificationIP(exitIP, uri, reason string) (bool, error) {
+	return s.recordBlockedIP(exitIP, uri, TierAgeVerification, "auto_age_verification", reason)
+}
+
+// RecordWaitlistIP promotes a non-locked, non-blocked exit IP to waitlist_only when registration reaches waitlist.
+func (s *Store) RecordWaitlistIP(exitIP, uri string) {
+	ip := strings.TrimSpace(exitIP)
+	if ip == "" || s.GetActivationOnlyIPSet()[ip] || s.GetBlacklistedIPSet()[ip] {
+		return
+	}
+	now := s.nowStr()
+	_, _ = s.DB.Exec("UPDATE muse_proxies SET tier = ?, success_count = success_count + 1, waitlist_success_count = waitlist_success_count + 1, last_error = '', updated_at = ? WHERE exit_ip = ? AND locked_activation = 0 AND tier NOT IN (?, ?)",
+		TierWaitlistOnly, now, ip, TierBlacklisted, TierAgeVerification)
+}
+
+// RecordActivationOutcome tracks activation_only IP outcomes:
+//   - "live": resets activation_dead_streak to 0 and increments waitlist_success_count & success_count.
+//   - "dead_checkpoint" / "dead_age_verification": increments activation_dead_streak; when streak >= 2,
+//     unlocks locked_activation=0 and moves the IP into TierBlacklisted.
+//   - other states (waitlist/pending): increments success_count (tried) without touching activation_dead_streak.
+func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountStatus string) (blacklisted bool, streak int) {
+	now := s.nowStr()
+	ip := strings.TrimSpace(exitIP)
+	st := strings.ToLower(strings.TrimSpace(accountStatus))
+	if st == "dead_checkpoint" || st == "dead_age_verification" {
+		if proxyID > 0 {
+			_, _ = s.DB.Exec(
+				`UPDATE muse_proxies SET fail_count = fail_count + 1, activation_dead_streak = activation_dead_streak + 1, last_checked_at = ?, updated_at = ? WHERE id = ?`,
+				now, now, proxyID,
+			)
+			_ = s.DB.QueryRow(`SELECT COALESCE(activation_dead_streak,0) FROM muse_proxies WHERE id = ?`, proxyID).Scan(&streak)
+			if streak >= 2 {
+				reason := fmt.Sprintf("激活专用IP连续%d次激活死号(%s)，自动移入黑名单", streak, st)
+				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE id = ?`,
+					TierBlacklisted, reason, now, proxyID)
+				blacklisted = true
+			}
+		} else if ip != "" {
+			_, _ = s.DB.Exec(
+				`UPDATE muse_proxies SET fail_count = fail_count + 1, activation_dead_streak = activation_dead_streak + 1, last_checked_at = ?, updated_at = ? WHERE exit_ip = ? AND tier = ?`,
+				now, now, ip, TierActivationOnly,
+			)
+			_ = s.DB.QueryRow(`SELECT COALESCE(MAX(activation_dead_streak),0) FROM muse_proxies WHERE exit_ip = ? AND tier = ?`, ip, TierActivationOnly).Scan(&streak)
+			if streak >= 2 {
+				reason := fmt.Sprintf("激活专用IP连续%d次激活死号(%s)，自动移入黑名单", streak, st)
+				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE exit_ip = ? AND tier = ?`,
+					TierBlacklisted, reason, now, ip, TierActivationOnly)
+				blacklisted = true
+			}
+		}
+		s.InvalidateSummaryCache()
+		return blacklisted, streak
+	}
+
+	if st == "live" {
+		if proxyID > 0 {
+			_, _ = s.DB.Exec(
+				`UPDATE muse_proxies SET success_count = success_count + 1, waitlist_success_count = waitlist_success_count + 1, activation_dead_streak = 0, last_checked_at = ?, updated_at = ? WHERE id = ?`,
+				now, now, proxyID,
+			)
+		} else if ip != "" {
+			_, _ = s.DB.Exec(
+				`UPDATE muse_proxies SET success_count = success_count + 1, waitlist_success_count = waitlist_success_count + 1, activation_dead_streak = 0, last_checked_at = ?, updated_at = ? WHERE exit_ip = ? AND tier = ?`,
+				now, now, ip, TierActivationOnly,
+			)
+		}
+		s.InvalidateSummaryCache()
+		return false, 0
+	}
+
+	if proxyID > 0 {
+		_, _ = s.DB.Exec(
+			`UPDATE muse_proxies SET success_count = success_count + 1, last_checked_at = ?, updated_at = ? WHERE id = ?`,
+			now, now, proxyID,
+		)
+	} else if ip != "" {
+		_, _ = s.DB.Exec(
+			`UPDATE muse_proxies SET success_count = success_count + 1, last_checked_at = ?, updated_at = ? WHERE exit_ip = ? AND tier = ?`,
+			now, now, ip, TierActivationOnly,
+		)
+	}
+	return false, 0
+}
+
+// IncrementActivationOutcome increments success_count on activation attempts and waitlist_success_count when activated.
+func (s *Store) IncrementActivationOutcome(proxyID int64, exitIP string, activated bool) {
+	if activated {
+		_, _ = s.RecordActivationOutcome(proxyID, exitIP, "live")
+		return
+	}
+	_, _ = s.RecordActivationOutcome(proxyID, exitIP, "waitlist")
+}
+
+// ForceBlacklistProxyByExitIP moves a proxy row into TierBlacklisted even if previously locked as activation_only.
+func (s *Store) ForceBlacklistProxyByExitIP(exitIP, uri, reason string) bool {
+	ip := strings.TrimSpace(exitIP)
+	cleanURI := strings.TrimSpace(uri)
+	if ip == "" && cleanURI == "" {
+		return false
+	}
+	msg := strings.TrimSpace(reason)
+	if msg == "" {
+		msg = "保活确认死号自动拉黑"
+	}
+	if len(msg) > 250 {
+		msg = msg[:250]
+	}
+	now := s.nowStr()
+	if ip != "" {
+		res, err := s.DB.Exec(`UPDATE muse_proxies
+			SET tier = ?, locked_activation = 0, fail_count = fail_count + 1, last_error = ?, updated_at = ?
+			WHERE exit_ip = ? AND tier <> ?`,
+			TierBlacklisted, msg, now, ip, TierBlacklisted,
+		)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				s.InvalidateSummaryCache()
+				return true
+			}
+		}
+	}
+	if cleanURI != "" && !strings.EqualFold(cleanURI, "direct") {
+		dk, _ := ComputeProxyDedupKey(cleanURI, ip)
+		res, err := s.DB.Exec(`UPDATE muse_proxies
+			SET tier = ?, locked_activation = 0, fail_count = fail_count + 1, last_error = ?, updated_at = ?
+			WHERE dedup_key = ? AND tier <> ?`,
+			TierBlacklisted, msg, now, dk, TierBlacklisted,
+		)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				s.InvalidateSummaryCache()
+				return true
+			}
+		}
+	}
+	if ip != "" {
+		uriVal := cleanURI
+		if uriVal == "" || strings.EqualFold(uriVal, "direct") {
+			uriVal = "ip://" + ip
+		}
+		if stats, uErr := s.UpsertProxies([]ProxyRecord{{
+			URI:       uriVal,
+			ExitIP:    ip,
+			Tier:      TierBlacklisted,
+			Source:    "keepalive_blacklist",
+			LastError: msg,
+		}}, true); uErr == nil && (stats.Inserted+stats.Updated) > 0 {
+			s.InvalidateSummaryCache()
+			return true
+		}
+	}
+	return false
+}
+
+// ProxyRemainingDailyQuota returns how many registrations remain today (CST date YYYY-MM-DD) for this proxy.
+func ProxyRemainingDailyQuota(p ProxyRecord, maxPerDay int, today string) int {
+	if maxPerDay <= 0 {
+		return 1
+	}
+	if today == "" {
+		today = time.Now().Format("2006-01-02")
+	}
+	if strings.TrimSpace(p.DailyRegDate) != today {
+		return maxPerDay
+	}
+	rem := maxPerDay - p.DailyRegCount
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// IncrementProxyDailyReg atomically increments today's registration counter for a proxy, resetting if date changed.
+func (s *Store) IncrementProxyDailyReg(proxyID int64, exitIP, today string) (int, error) {
+	if today == "" {
+		today = time.Now().Format("2006-01-02")
+	}
+	now := s.nowStr()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if proxyID > 0 {
+		_, err := s.DB.Exec(`UPDATE muse_proxies
+			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 ELSE 1 END,
+			    daily_reg_date = ?,
+			    updated_at = ?
+			WHERE id = ?`, today, today, now, proxyID)
+		if err != nil {
+			return 0, err
+		}
+		var cnt int
+		_ = s.DB.QueryRow(`SELECT COALESCE(daily_reg_count,0) FROM muse_proxies WHERE id = ?`, proxyID).Scan(&cnt)
+		return cnt, nil
+	}
+	ip := strings.TrimSpace(exitIP)
+	if ip != "" {
+		_, err := s.DB.Exec(`UPDATE muse_proxies
+			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 ELSE 1 END,
+			    daily_reg_date = ?,
+			    updated_at = ?
+			WHERE exit_ip = ?`, today, today, now, ip)
+		if err != nil {
+			return 0, err
+		}
+		var cnt int
+		_ = s.DB.QueryRow(`SELECT COALESCE(MAX(daily_reg_count),0) FROM muse_proxies WHERE exit_ip = ?`, ip).Scan(&cnt)
+		return cnt, nil
+	}
+	return 0, nil
+}
+
+// RecordLiveProxySuccess increments reg_success_count for an exit IP that directly registered/activated a live account.
+func (s *Store) RecordLiveProxySuccess(exitIP, uri string) {
+	ip := strings.TrimSpace(exitIP)
+	cleanURI := strings.TrimSpace(uri)
+	if ip == "" && (cleanURI == "" || strings.EqualFold(cleanURI, "direct")) {
+		return
+	}
+	now := s.nowStr()
+	if ip != "" {
+		res, err := s.DB.Exec("UPDATE muse_proxies SET reg_success_count = reg_success_count + 1, success_count = success_count + 1, last_error = '', updated_at = ? WHERE exit_ip = ?", now, ip)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				return
+			}
+		}
+	}
+	if cleanURI != "" && !strings.EqualFold(cleanURI, "direct") {
+		_, _ = s.UpsertProxies([]ProxyRecord{{
+			URI:    cleanURI,
+			ExitIP: ip,
+			Tier:   TierCandidate,
+			Source: "auto_live_record",
+		}}, false)
+		if ip != "" {
+			_, _ = s.DB.Exec("UPDATE muse_proxies SET reg_success_count = reg_success_count + 1, success_count = success_count + 1, updated_at = ? WHERE exit_ip = ?", now, ip)
+		}
+	}
+}
+
+// PromoteActivationProxy automatically promotes a proxy/exit IP that directly yielded a live account
+// into TierActivationOnly (locked_activation = 1). Returns true when newly promoted/inserted.
+func (s *Store) PromoteActivationProxy(exitIP, uri, source string) (bool, error) {
+	ip := strings.TrimSpace(exitIP)
+	cleanURI := strings.TrimSpace(uri)
+	if ip == "" && (cleanURI == "" || strings.EqualFold(cleanURI, "direct")) {
+		return false, nil
+	}
+	if ip != "" && s.GetActivationOnlyIPSet()[ip] {
+		return false, nil
+	}
+	src := strings.TrimSpace(source)
+	if src == "" {
+		src = "auto_activation_promote"
+	}
+	now := s.nowStr()
+	if ip != "" {
+		res, err := s.DB.Exec(
+			"UPDATE muse_proxies SET tier = ?, locked_activation = 1, success_count = success_count + 1, last_error = '', updated_at = ? WHERE exit_ip = ? AND locked_activation = 0 AND tier <> ?",
+			TierActivationOnly, now, ip, TierActivationOnly,
+		)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				return true, nil
+			}
+		}
+	}
+	if cleanURI != "" && !strings.EqualFold(cleanURI, "direct") {
+		stats, err := s.UpsertProxies([]ProxyRecord{{
+			URI:              cleanURI,
+			ExitIP:           ip,
+			Tier:             TierActivationOnly,
+			LockedActivation: true,
+			Source:           src,
+		}}, true)
+		if err != nil {
+			return false, err
+		}
+		return (stats.Inserted + stats.Updated) > 0, nil
+	}
+	return false, nil
+}
+
+// RecordProxyRuntimeFailure increments fail_count and saves last_error on transient/tunnel errors (e.g. ovpn session closed)
+// so failing nodes automatically sink behind fresh 0-fail nodes in registration pools.
+func (s *Store) RecordProxyRuntimeFailure(id int64, errStr string) {
+	if id <= 0 {
+		return
+	}
+	msg := strings.TrimSpace(errStr)
+	if len(msg) > 250 {
+		msg = msg[:250]
+	}
+	_, _ = s.DB.Exec("UPDATE muse_proxies SET fail_count = fail_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
+		msg, s.nowStr(), id)
+	s.InvalidateSummaryCache()
+}
+
+// MoveProxyToUnusable moves a non-locked, non-blocked proxy into TierUnusable on fatal runtime tunnel interruptions
+// (e.g. ovpn session closed), while preserving activation_only lock and blacklisted/age_verification isolation.
+func (s *Store) MoveProxyToUnusable(id int64, errStr string) bool {
+	if id <= 0 {
+		return false
+	}
+	msg := strings.TrimSpace(errStr)
+	if len(msg) > 250 {
+		msg = msg[:250]
+	}
+	now := s.nowStr()
+	res, err := s.DB.Exec(`UPDATE muse_proxies
+		SET tier = ?, fail_count = fail_count + 1, last_error = ?, updated_at = ?
+		WHERE id = ? AND locked_activation = 0 AND tier <> ? AND tier NOT IN (?, ?)`,
+		TierUnusable, msg, now, id, TierActivationOnly, TierBlacklisted, TierAgeVerification)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			s.InvalidateSummaryCache()
+			return true
+		}
+	}
+	// If protected (activation_only / blacklisted), only record fail_count & error without touching tier
+	_, _ = s.DB.Exec("UPDATE muse_proxies SET fail_count = fail_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
+		msg, now, id)
+	s.InvalidateSummaryCache()
+	return false
+}
+
+// ---------- Accounts (5-State Classification) ----------
+
+// SummarizeDeviceInfoJSON extracts a compact display badge such as "iPhone17,2 · iOS 26.2 · safari260_ios" from device_info_json.
+func SummarizeDeviceInfoJSON(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !strings.HasPrefix(s, "{") {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		return ""
+	}
+	model, _ := m["model"].(string)
+	osVer, _ := m["os_version"].(string)
+	plat, _ := m["platform"].(string)
+	tlsProf, _ := m["tls_profile"].(string)
+	var parts []string
+	if model != "" {
+		parts = append(parts, model)
+	}
+	if osVer != "" {
+		if strings.EqualFold(plat, "android") {
+			parts = append(parts, "Android "+osVer)
+		} else {
+			parts = append(parts, "iOS "+osVer)
+		}
+	}
+	if tlsProf != "" {
+		parts = append(parts, tlsProf)
+	}
+	return strings.Join(parts, " · ")
+}
+
+const accountSelectCols = `id, email, password, totp_secret, totp_url, cookies, first_name, last_name, date_of_birth,
+	status, status_detail, status_tag, register_ip, register_proxy, activation_ip, activation_proxy,
+	vm_id, redeemed_invite_code, own_invite_code, account_id_meta, COALESCE(mobile_session,''),
+	COALESCE(device_info_json,''), COALESCE(cookies_exp_json,''),
+	COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0), COALESCE(last_keepalive_at,''),
+	COALESCE(keepalive_status,''), COALESCE(keepalive_note,''), COALESCE(keepalive_fail_streak,0),
+	COALESCE(created_at,''), COALESCE(updated_at,'')`
+
+func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowStr()
+	a.Email = strings.TrimSpace(strings.ToLower(a.Email))
+	if a.Email == "" {
+		return 0, fmt.Errorf("email is empty")
+	}
+
+	var existID int64
+	var prevStatus string
+	var prevKAEnabled int
+	var prevKAStatus string
+	err := s.DB.QueryRow("SELECT id, status, COALESCE(keepalive_enabled,0), COALESCE(keepalive_status,'') FROM muse_accounts WHERE email = ?", a.Email).
+		Scan(&existID, &prevStatus, &prevKAEnabled, &prevKAStatus)
+	if err == sql.ErrNoRows {
+		createdAt := strings.TrimSpace(a.CreatedAt)
+		if createdAt == "" {
+			createdAt = now
+		}
+		kaEnabled := 0
+		if a.KeepaliveEnabled {
+			kaEnabled = 1
+		}
+		kaStatus := strings.TrimSpace(a.KeepaliveStatus)
+		if a.Status == "live" && kaStatus == "" {
+			kaEnabled = 1
+			kaStatus = "active"
+		} else if (a.Status == "dead_checkpoint" || a.Status == "dead_age_verification") && kaStatus == "" {
+			kaEnabled = 0
+			kaStatus = "stopped_dead"
+		}
+		res, err := s.DB.Exec(`INSERT INTO muse_accounts
+			(email, password, totp_secret, totp_url, cookies, first_name, last_name, date_of_birth,
+			 status, status_detail, status_tag, register_ip, register_proxy, activation_ip, activation_proxy,
+			 vm_id, redeemed_invite_code, own_invite_code, account_id_meta, mobile_session,
+			 device_info_json, cookies_exp_json, keepalive_enabled, keepalive_count, last_keepalive_at,
+			 keepalive_status, keepalive_note, keepalive_fail_streak, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			a.Email, a.Password, a.TOTPSecret, a.TOTPURL, a.Cookies, a.FirstName, a.LastName, a.DateOfBirth,
+			a.Status, a.StatusDetail, a.StatusTag, a.RegisterIP, a.RegisterProxy, a.ActivationIP, a.ActivationProxy,
+			a.VMID, a.RedeemedInviteCode, a.OwnInviteCode, a.AccountIDMeta, a.MobileSession,
+			a.DeviceInfoJSON, a.CookiesExpJSON, kaEnabled, a.KeepaliveCount, a.LastKeepaliveAt,
+			kaStatus, a.KeepaliveNote, a.KeepaliveFailStreak, createdAt, now,
+		)
+		if err != nil {
+			return 0, err
+		}
+		id, _ := res.LastInsertId()
+		a.ID = id
+		a.KeepaliveEnabled = kaEnabled == 1
+		a.KeepaliveStatus = kaStatus
+		s.InvalidateSummaryCache()
+		return id, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	nextKAEnabled := prevKAEnabled
+	nextKAStatus := prevKAStatus
+	nextKAFailStreakSQL := "keepalive_fail_streak"
+	if a.KeepaliveEnabled {
+		nextKAEnabled = 1
+		if nextKAStatus == "" || nextKAStatus == "stopped_dead" || nextKAStatus == "stopped_proxy" {
+			nextKAStatus = "active"
+		}
+	}
+	if a.Status == "live" && prevStatus != "live" {
+		nextKAEnabled = 1
+		nextKAStatus = "active"
+		nextKAFailStreakSQL = "0"
+	} else if a.Status == "live" && prevKAStatus == "" && prevKAEnabled == 0 {
+		nextKAEnabled = 1
+		nextKAStatus = "active"
+	} else if a.Status == "dead_checkpoint" || a.Status == "dead_age_verification" {
+		nextKAEnabled = 0
+		nextKAStatus = "stopped_dead"
+	}
+	if strings.TrimSpace(a.KeepaliveStatus) != "" {
+		nextKAStatus = strings.TrimSpace(a.KeepaliveStatus)
+	}
+
+	_, err = s.DB.Exec(fmt.Sprintf(`UPDATE muse_accounts SET
+		password = CASE WHEN ? <> '' THEN ? ELSE password END,
+		totp_secret = CASE WHEN ? <> '' THEN ? ELSE totp_secret END,
+		totp_url = CASE WHEN ? <> '' THEN ? ELSE totp_url END,
+		cookies = CASE WHEN ? <> '' THEN ? ELSE cookies END,
+		first_name = CASE WHEN ? <> '' THEN ? ELSE first_name END,
+		last_name = CASE WHEN ? <> '' THEN ? ELSE last_name END,
+		date_of_birth = CASE WHEN ? <> '' THEN ? ELSE date_of_birth END,
+		status = CASE WHEN ? <> '' THEN ? ELSE status END,
+		status_detail = CASE WHEN ? <> '' THEN ? ELSE status_detail END,
+		status_tag = CASE WHEN ? <> '' THEN ? ELSE status_tag END,
+		register_ip = CASE WHEN ? <> '' THEN ? ELSE register_ip END,
+		register_proxy = CASE WHEN ? <> '' THEN ? ELSE register_proxy END,
+		activation_ip = CASE WHEN ? <> '' THEN ? ELSE activation_ip END,
+		activation_proxy = CASE WHEN ? <> '' THEN ? ELSE activation_proxy END,
+		vm_id = CASE WHEN ? <> '' THEN ? ELSE vm_id END,
+		redeemed_invite_code = CASE WHEN ? <> '' THEN ? ELSE redeemed_invite_code END,
+		own_invite_code = CASE WHEN ? <> '' THEN ? ELSE own_invite_code END,
+		account_id_meta = CASE WHEN ? <> '' THEN ? ELSE account_id_meta END,
+		mobile_session = CASE WHEN ? <> '' THEN ? ELSE mobile_session END,
+		device_info_json = CASE WHEN ? <> '' THEN ? ELSE device_info_json END,
+		cookies_exp_json = CASE WHEN ? <> '' THEN ? ELSE cookies_exp_json END,
+		keepalive_enabled = ?,
+		keepalive_status = ?,
+		keepalive_fail_streak = %s,
+		updated_at = ?
+		WHERE id = ?`, nextKAFailStreakSQL),
+		a.Password, a.Password,
+		a.TOTPSecret, a.TOTPSecret,
+		a.TOTPURL, a.TOTPURL,
+		a.Cookies, a.Cookies,
+		a.FirstName, a.FirstName,
+		a.LastName, a.LastName,
+		a.DateOfBirth, a.DateOfBirth,
+		a.Status, a.Status,
+		a.StatusDetail, a.StatusDetail,
+		a.StatusTag, a.StatusTag,
+		a.RegisterIP, a.RegisterIP,
+		a.RegisterProxy, a.RegisterProxy,
+		a.ActivationIP, a.ActivationIP,
+		a.ActivationProxy, a.ActivationProxy,
+		a.VMID, a.VMID,
+		a.RedeemedInviteCode, a.RedeemedInviteCode,
+		a.OwnInviteCode, a.OwnInviteCode,
+		a.AccountIDMeta, a.AccountIDMeta,
+		a.MobileSession, a.MobileSession,
+		a.DeviceInfoJSON, a.DeviceInfoJSON,
+		a.CookiesExpJSON, a.CookiesExpJSON,
+		nextKAEnabled, nextKAStatus,
+		now, existID,
+	)
+	a.ID = existID
+	a.KeepaliveEnabled = nextKAEnabled == 1
+	a.KeepaliveStatus = nextKAStatus
+	s.InvalidateSummaryCache()
+	return existID, err
+}
+
+func scanAccountRow(scan func(dest ...any) error) (AccountRecord, error) {
+	var a AccountRecord
+	var kaEnabled int
+	err := scan(
+		&a.ID, &a.Email, &a.Password, &a.TOTPSecret, &a.TOTPURL, &a.Cookies,
+		&a.FirstName, &a.LastName, &a.DateOfBirth, &a.Status, &a.StatusDetail, &a.StatusTag,
+		&a.RegisterIP, &a.RegisterProxy, &a.ActivationIP, &a.ActivationProxy,
+		&a.VMID, &a.RedeemedInviteCode, &a.OwnInviteCode, &a.AccountIDMeta, &a.MobileSession,
+		&a.DeviceInfoJSON, &a.CookiesExpJSON,
+		&kaEnabled, &a.KeepaliveCount, &a.LastKeepaliveAt,
+		&a.KeepaliveStatus, &a.KeepaliveNote, &a.KeepaliveFailStreak,
+		&a.CreatedAt, &a.UpdatedAt,
+	)
+	if err == nil {
+		a.KeepaliveEnabled = kaEnabled == 1
+	}
+	return a, err
+}
+
+func scanAccountRows(rows *sql.Rows) []AccountRecord {
+	out := []AccountRecord{}
+	for rows.Next() {
+		if a, err := scanAccountRow(rows.Scan); err == nil {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (s *Store) ListAccounts(status string) ([]AccountRecord, error) {
+	q := "SELECT " + accountSelectCols + " FROM muse_accounts"
+	var args []any
+	if status == "unredeemed" {
+		q += " WHERE " + unredeemedLiveSQL
+	} else if status != "" && status != "all" {
+		q += " WHERE status = ?"
+		args = append(args, status)
+	}
+	q += " ORDER BY id DESC"
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAccountRows(rows), nil
+}
+
+// ListAccountsByIDs returns full account records matching the requested IDs in descending ID order.
+func (s *Store) ListAccountsByIDs(ids []int64) ([]AccountRecord, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			placeholders = append(placeholders, "?")
+			args = append(args, id)
+		}
+	}
+	if len(placeholders) == 0 {
+		return nil, nil
+	}
+	rows, err := s.DB.Query("SELECT "+accountSelectCols+" FROM muse_accounts WHERE id IN ("+strings.Join(placeholders, ",")+") ORDER BY id DESC", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAccountRows(rows), nil
+}
+
+// ListUnredeemedLiveAccounts returns live accounts with cookies or mobile_session and no redeemed invite code, excluding the target invite owner.
+func (s *Store) ListUnredeemedLiveAccounts(excludeAccountID int64, excludeCode, excludeOwnerEmail string) ([]AccountRecord, error) {
+	rows, err := s.DB.Query("SELECT " + accountSelectCols + `
+		FROM muse_accounts
+		WHERE ` + unredeemedLiveSQL + `
+		ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	all := scanAccountRows(rows)
+	normCode := strings.ToUpper(strings.TrimSpace(excludeCode))
+	normOwnerEmail := strings.ToLower(strings.TrimSpace(excludeOwnerEmail))
+	out := make([]AccountRecord, 0, len(all))
+	for _, a := range all {
+		if excludeAccountID > 0 && a.ID == excludeAccountID {
+			continue
+		}
+		if normCode != "" && strings.EqualFold(strings.TrimSpace(a.OwnInviteCode), normCode) {
+			continue
+		}
+		if normOwnerEmail != "" && strings.EqualFold(strings.TrimSpace(a.Email), normOwnerEmail) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+func (s *Store) GetAccountByID(id int64) (*AccountRecord, error) {
+	a, err := scanAccountRow(s.DB.QueryRow("SELECT "+accountSelectCols+" FROM muse_accounts WHERE id = ?", id).Scan)
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// ListAccountsDueForKeepalive returns live accounts with keepalive enabled whose last_keepalive_at is empty or older than cooldownMin.
+func (s *Store) ListAccountsDueForKeepalive(cooldownMin int, limit int) ([]AccountRecord, error) {
+	if cooldownMin < 0 {
+		cooldownMin = 30
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	cutoff := time.Now().Add(-time.Duration(cooldownMin) * time.Minute).Format("2006-01-02 15:04:05")
+	rows, err := s.DB.Query("SELECT "+accountSelectCols+`
+		FROM muse_accounts
+		WHERE status = 'live' AND keepalive_enabled = 1
+		  AND (COALESCE(last_keepalive_at,'') = '' OR last_keepalive_at <= ?)
+		ORDER BY CASE WHEN COALESCE(last_keepalive_at,'') = '' THEN 0 ELSE 1 END, last_keepalive_at ASC, id ASC
+		LIMIT ?`, cutoff, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAccountRows(rows), nil
+}
+
+// ListSessionInvalidDeadAccounts returns dead_checkpoint accounts holding mobile_session that were marked DEAD:session_invalid for original-IP iOS rescue.
+func (s *Store) ListSessionInvalidDeadAccounts(limit int) ([]AccountRecord, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	rows, err := s.DB.Query("SELECT "+accountSelectCols+`
+		FROM muse_accounts
+		WHERE status = 'dead_checkpoint'
+		  AND LENGTH(TRIM(COALESCE(mobile_session,''))) > 0
+		  AND COALESCE(status_tag,'') NOT LIKE 'DEAD:session_revoked%'
+		  AND (status_tag LIKE 'DEAD:session_invalid%' OR LOWER(status_detail) LIKE '%session_invalid%')
+		ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAccountRows(rows), nil
+}
+
+// UpdateAccountKeepalive updates per-account keepalive counters, status, fail streak, and note.
+func (s *Store) UpdateAccountKeepalive(id int64, enabled bool, incCount bool, status, note string, failStreak int, touchLast bool) error {
+	if id <= 0 {
+		return fmt.Errorf("invalid account id")
+	}
+	now := s.nowStr()
+	en := 0
+	if enabled {
+		en = 1
+	}
+	if len(note) > 480 {
+		note = note[:480]
+	}
+	cntExpr := "keepalive_count"
+	if incCount {
+		cntExpr = "keepalive_count + 1"
+	}
+	lastExpr := "last_keepalive_at"
+	if touchLast {
+		lastExpr = "?"
+	}
+	args := []any{en}
+	if touchLast {
+		args = append(args, now)
+	}
+	args = append(args, strings.TrimSpace(status), note, failStreak, now, id)
+	_, err := s.DB.Exec(fmt.Sprintf(`UPDATE muse_accounts SET
+		keepalive_enabled = ?,
+		keepalive_count = %s,
+		last_keepalive_at = %s,
+		keepalive_status = ?,
+		keepalive_note = ?,
+		keepalive_fail_streak = ?,
+		updated_at = ?
+		WHERE id = ?`, cntExpr, lastExpr), args...)
+	s.InvalidateSummaryCache()
+	return err
+}
+
+// UpdateAccountOriginalProxy manually reassigns an account's pinned original proxy/IP (used when an operator swaps a dead original proxy and resumes keepalive).
+func (s *Store) UpdateAccountOriginalProxy(id int64, proxyURI, exitIP string) error {
+	if id <= 0 {
+		return fmt.Errorf("invalid account id")
+	}
+	now := s.nowStr()
+	proxyURI = strings.TrimSpace(proxyURI)
+	exitIP = strings.TrimSpace(exitIP)
+	_, err := s.DB.Exec(`UPDATE muse_accounts SET
+		activation_proxy = ?,
+		activation_ip = CASE WHEN ? <> '' THEN ? ELSE activation_ip END,
+		register_proxy = CASE WHEN COALESCE(register_proxy,'') = '' THEN ? ELSE register_proxy END,
+		register_ip = CASE WHEN COALESCE(register_ip,'') = '' AND ? <> '' THEN ? ELSE register_ip END,
+		keepalive_fail_streak = 0,
+		updated_at = ?
+		WHERE id = ?`,
+		proxyURI, exitIP, exitIP, proxyURI, exitIP, exitIP, now, id,
+	)
+	s.InvalidateSummaryCache()
+	return err
+}
+
+// UpdateAccountDeviceInfo persists the locked DeviceProfile JSON for an account.
+func (s *Store) UpdateAccountDeviceInfo(id int64, deviceInfoJSON string) error {
+	if id <= 0 || strings.TrimSpace(deviceInfoJSON) == "" {
+		return nil
+	}
+	_, err := s.DB.Exec("UPDATE muse_accounts SET device_info_json = ?, updated_at = ? WHERE id = ?",
+		deviceInfoJSON, s.nowStr(), id)
+	return err
+}
+
+func (s *Store) DeleteAccount(id int64) error {
+	_, err := s.DB.Exec("DELETE FROM muse_accounts WHERE id = ?", id)
+	s.InvalidateSummaryCache()
+	return err
+}
+
+func (s *Store) BatchDeleteAccounts(ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			placeholders = append(placeholders, "?")
+			args = append(args, id)
+		}
+	}
+	if len(placeholders) == 0 {
+		return 0, nil
+	}
+	res, err := s.DB.Exec("DELETE FROM muse_accounts WHERE id IN ("+strings.Join(placeholders, ",")+")", args...)
+	if err != nil {
+		return 0, err
+	}
+	s.InvalidateSummaryCache()
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ListAccountsPaged returns lightweight paginated accounts without fetching multi-KB cookies/mobile_session blobs.
+func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]AccountListItem, int, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 30
+	}
+	if pageSize > 500 {
+		pageSize = 500
+	}
+	whereParts := []string{"1=1"}
+	var args []any
+	st := strings.TrimSpace(status)
+	if st == "unredeemed" {
+		whereParts = append(whereParts, unredeemedLiveSQL)
+	} else if st != "" && st != "all" {
+		whereParts = append(whereParts, "status = ?")
+		args = append(args, st)
+	}
+	qStr := strings.TrimSpace(strings.ToLower(query))
+	if qStr != "" {
+		like := "%" + qStr + "%"
+		whereParts = append(whereParts, "(LOWER(email) LIKE ? OR LOWER(register_ip) LIKE ? OR LOWER(activation_ip) LIKE ? OR LOWER(own_invite_code) LIKE ? OR LOWER(redeemed_invite_code) LIKE ?)")
+		args = append(args, like, like, like, like, like)
+	}
+	whereSQL := strings.Join(whereParts, " AND ")
+
+	var total int
+	if err := s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE "+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	hatchExpr := "CASE WHEN cookies LIKE '%hatch_sess=%' THEN 1 ELSE 0 END"
+	offset := (page - 1) * pageSize
+	selSQL := fmt.Sprintf(`SELECT id, email, password, totp_secret, totp_url,
+		LENGTH(TRIM(COALESCE(cookies, ''))), %s, LENGTH(TRIM(COALESCE(mobile_session, ''))),
+		first_name, last_name, date_of_birth, status, status_detail, status_tag,
+		register_ip, activation_ip, vm_id, redeemed_invite_code, own_invite_code, account_id_meta,
+		COALESCE(device_info_json,''), COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0),
+		COALESCE(last_keepalive_at,''), COALESCE(keepalive_status,''), COALESCE(keepalive_note,''), COALESCE(keepalive_fail_streak,0),
+		COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_accounts WHERE %s ORDER BY id DESC LIMIT ? OFFSET ?`, hatchExpr, whereSQL)
+	qArgs := append(append([]any{}, args...), pageSize, offset)
+	rows, err := s.DB.Query(selSQL, qArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	out := make([]AccountListItem, 0, pageSize)
+	ipSet := map[string]bool{}
+	for rows.Next() {
+		var a AccountListItem
+		var ckLen, hasHatchInt, msLen, kaEnInt int
+		if err := rows.Scan(
+			&a.ID, &a.Email, &a.Password, &a.TOTPSecret, &a.TOTPURL,
+			&ckLen, &hasHatchInt, &msLen,
+			&a.FirstName, &a.LastName, &a.DateOfBirth, &a.Status, &a.StatusDetail, &a.StatusTag,
+			&a.RegisterIP, &a.ActivationIP, &a.VMID, &a.RedeemedInviteCode, &a.OwnInviteCode, &a.AccountIDMeta,
+			&a.DeviceInfoJSON, &kaEnInt, &a.KeepaliveCount,
+			&a.LastKeepaliveAt, &a.KeepaliveStatus, &a.KeepaliveNote, &a.KeepaliveFailStreak,
+			&a.CreatedAt, &a.UpdatedAt,
+		); err == nil {
+			a.WebCookiesLen = ckLen
+			a.HasWebCookies = ckLen > 0
+			a.HasHatchSess = hasHatchInt == 1
+			a.IOSKeyLen = msLen
+			a.HasIOSKey = msLen > 0
+			a.KeepaliveEnabled = kaEnInt == 1
+			a.DeviceSummary = SummarizeDeviceInfoJSON(a.DeviceInfoJSON)
+			if ip := strings.TrimSpace(a.RegisterIP); ip != "" {
+				ipSet[ip] = true
+			}
+			if ip := strings.TrimSpace(a.ActivationIP); ip != "" {
+				ipSet[ip] = true
+			}
+			out = append(out, a)
+		}
+	}
+	if len(ipSet) > 0 {
+		placeholders := make([]string, 0, len(ipSet))
+		ipArgs := make([]any, 0, len(ipSet))
+		for ip := range ipSet {
+			placeholders = append(placeholders, "?")
+			ipArgs = append(ipArgs, ip)
+		}
+		countryByIP := map[string]string{}
+		if cRows, cErr := s.DB.Query("SELECT exit_ip, country_code FROM muse_proxies WHERE exit_ip IN ("+strings.Join(placeholders, ",")+") AND country_code <> ''", ipArgs...); cErr == nil {
+			for cRows.Next() {
+				var eip, cc string
+				if cRows.Scan(&eip, &cc) == nil && cc != "" {
+					countryByIP[strings.TrimSpace(eip)] = strings.TrimSpace(cc)
+				}
+			}
+			cRows.Close()
+		}
+		for i := range out {
+			if rip := strings.TrimSpace(out[i].RegisterIP); rip != "" {
+				out[i].RegisterCountry = countryByIP[rip]
+			}
+			if aip := strings.TrimSpace(out[i].ActivationIP); aip != "" {
+				out[i].ActivationCountry = countryByIP[aip]
+			}
+		}
+	}
+	return out, total, nil
+}
+
+// KeepaliveSummary returns counts of live accounts and their keepalive state distribution.
+func (s *Store) KeepaliveSummary() map[string]int {
+	res := map[string]int{
+		"live_total":     0,
+		"enabled_total":  0,
+		"enabled":        0,
+		"total_runs":     0,
+		"active":         0,
+		"ok":             0,
+		"stopped_proxy":  0,
+		"stopped_dead":   0,
+		"error":          0,
+		"with_device":    0,
+		"rescue_pending": 0,
+	}
+	var liveTotal, enabledTotal, totalRuns, withDevice, rescuePending, stoppedDead int
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE status = 'live'").Scan(&liveTotal)
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE status = 'live' AND keepalive_enabled = 1").Scan(&enabledTotal)
+	_ = s.DB.QueryRow("SELECT COALESCE(SUM(keepalive_count), 0) FROM muse_accounts").Scan(&totalRuns)
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE LENGTH(TRIM(COALESCE(device_info_json,''))) > 0").Scan(&withDevice)
+	_ = s.DB.QueryRow(`SELECT COUNT(1) FROM muse_accounts
+		WHERE status = 'dead_checkpoint'
+		  AND LENGTH(TRIM(COALESCE(mobile_session,''))) > 0
+		  AND COALESCE(status_tag,'') NOT LIKE 'DEAD:session_revoked%'
+		  AND (status_tag LIKE 'DEAD:session_invalid%' OR LOWER(status_detail) LIKE '%session_invalid%')`).Scan(&rescuePending)
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE keepalive_status = 'stopped_dead'").Scan(&stoppedDead)
+	res["live_total"] = liveTotal
+	res["enabled_total"] = enabledTotal
+	res["enabled"] = enabledTotal
+	res["total_runs"] = totalRuns
+	res["with_device"] = withDevice
+	res["rescue_pending"] = rescuePending
+	if rows, err := s.DB.Query("SELECT COALESCE(keepalive_status,''), COUNT(1) FROM muse_accounts WHERE status = 'live' GROUP BY COALESCE(keepalive_status,'')"); err == nil {
+		for rows.Next() {
+			var k string
+			var c int
+			if rows.Scan(&k, &c) == nil && k != "" {
+				res[k] = c
+			}
+		}
+		rows.Close()
+	}
+	res["stopped_dead"] = stoppedDead
+	return res
+}
+
+// ListProxiesPaged returns paginated/filtered proxies for fast UI loading.
+func (s *Store) ListProxiesPaged(tier, query, protocol string, page, pageSize int) ([]ProxyRecord, int, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	if pageSize > 500 {
+		pageSize = 500
+	}
+	whereParts := []string{"1=1"}
+	var args []any
+	orderSQL := "id DESC"
+	switch tier {
+	case "", "all":
+	case TierRegSuccess:
+		whereParts = append(whereParts, "reg_success_count > 0")
+		orderSQL = "reg_success_count DESC, waitlist_success_count DESC, id DESC"
+	default:
+		whereParts = append(whereParts, "tier = ?")
+		args = append(args, tier)
+	}
+	if p := strings.TrimSpace(strings.ToLower(protocol)); p != "" && p != "all" {
+		whereParts = append(whereParts, "LOWER(protocol) = ?")
+		args = append(args, p)
+	}
+	if qStr := strings.TrimSpace(strings.ToLower(query)); qStr != "" {
+		like := "%" + qStr + "%"
+		whereParts = append(whereParts, "(LOWER(exit_ip) LIKE ? OR LOWER(country_code) LIKE ? OR LOWER(isp) LIKE ? OR LOWER(uri) LIKE ? OR LOWER(remark) LIKE ? OR LOWER(last_error) LIKE ?)")
+		args = append(args, like, like, like, like, like, like)
+	}
+	whereSQL := strings.Join(whereParts, " AND ")
+	var total int
+	if err := s.DB.QueryRow("SELECT COUNT(1) FROM muse_proxies WHERE "+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	offset := (page - 1) * pageSize
+	q := "SELECT " + proxySelectCols + " FROM muse_proxies WHERE " + whereSQL + " ORDER BY " + orderSQL + " LIMIT ? OFFSET ?"
+	qArgs := append(append([]any{}, args...), pageSize, offset)
+	rows, err := s.DB.Query(q, qArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	return scanProxyRows(rows), total, nil
+}
+
+func (s *Store) AccountExists(email string) bool {
+	var c int
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE email = ?", strings.TrimSpace(strings.ToLower(email))).Scan(&c)
+	return c > 0
+}
+
+// ---------- Invite Codes (Max 30 Uses + Strict Owner Account Binding) ----------
+
+func (s *Store) AddInviteCode(code, source string, ownerAccountID int64, ownerEmail string, maxUses int, note string) error {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if code == "" {
+		return fmt.Errorf("邀请码为空")
+	}
+	if source == "" {
+		source = "manual"
+	}
+	if source == "auto" && (ownerAccountID <= 0 || strings.TrimSpace(ownerEmail) == "") {
+		return fmt.Errorf("自动添加邀请码必须绑定对应的已注册活号 (owner_account_id & owner_email)")
+	}
+	if maxUses <= 0 {
+		maxUses = 30
+	}
+	now := s.nowStr()
+	if s.Driver == "mysql" {
+		_, err := s.DB.Exec(`INSERT INTO muse_invite_codes (code, source, owner_account_id, owner_email, max_uses, used_count, status, note, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				owner_account_id = CASE WHEN owner_account_id = 0 THEN VALUES(owner_account_id) ELSE owner_account_id END,
+				owner_email = CASE WHEN owner_email = '' THEN VALUES(owner_email) ELSE owner_email END,
+				updated_at = VALUES(updated_at)`,
+			code, source, ownerAccountID, strings.TrimSpace(ownerEmail), maxUses, note, now, now,
+		)
+		return err
+	}
+	_, err := s.DB.Exec(`INSERT INTO muse_invite_codes (code, source, owner_account_id, owner_email, max_uses, used_count, status, note, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)
+		ON CONFLICT(code) DO UPDATE SET
+			owner_account_id = CASE WHEN owner_account_id = 0 THEN excluded.owner_account_id ELSE owner_account_id END,
+			owner_email = CASE WHEN owner_email = '' THEN excluded.owner_email ELSE owner_email END,
+			updated_at = excluded.updated_at`,
+		code, source, ownerAccountID, strings.TrimSpace(ownerEmail), maxUses, note, now, now,
+	)
+	return err
+}
+
+func (s *Store) ListInviteCodes() ([]InviteCodeRecord, error) {
+	rows, err := s.DB.Query(`SELECT id, code, source, owner_account_id, owner_email, max_uses, used_count, status, note, COALESCE(license_key,''), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_invite_codes ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []InviteCodeRecord{}
+	for rows.Next() {
+		var r InviteCodeRecord
+		if rows.Scan(&r.ID, &r.Code, &r.Source, &r.OwnerAccountID, &r.OwnerEmail, &r.MaxUses, &r.UsedCount, &r.Status, &r.Note, &r.LicenseKey, &r.CreatedAt, &r.UpdatedAt) == nil {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) PickActiveInviteCode() (*InviteCodeRecord, error) {
+	return s.PickActiveInviteCodeExcluding(0, "", "")
+}
+
+// PickActiveInviteCodeExcluding picks the oldest active invite code with remaining quota,
+// optionally skipping codes owned by the caller account.
+func (s *Store) PickActiveInviteCodeExcluding(ownerAccountID int64, ownerEmail, ownCode string) (*InviteCodeRecord, error) {
+	q := `SELECT id, code, source, owner_account_id, owner_email, max_uses, used_count, status, note, COALESCE(license_key,''), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_invite_codes WHERE status = 'active' AND used_count < max_uses`
+	var args []any
+	if ownerAccountID > 0 {
+		q += " AND owner_account_id <> ?"
+		args = append(args, ownerAccountID)
+	}
+	if em := strings.ToLower(strings.TrimSpace(ownerEmail)); em != "" {
+		q += " AND LOWER(TRIM(owner_email)) <> ?"
+		args = append(args, em)
+	}
+	if oc := strings.ToUpper(strings.TrimSpace(ownCode)); oc != "" {
+		q += " AND UPPER(TRIM(code)) <> ?"
+		args = append(args, oc)
+	}
+	q += " ORDER BY id ASC LIMIT 1"
+	var r InviteCodeRecord
+	err := s.DB.QueryRow(q, args...).Scan(
+		&r.ID, &r.Code, &r.Source, &r.OwnerAccountID, &r.OwnerEmail, &r.MaxUses, &r.UsedCount, &r.Status, &r.Note, &r.LicenseKey, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func scanInviteCodeRow(row *sql.Row) (*InviteCodeRecord, error) {
+	var r InviteCodeRecord
+	err := row.Scan(
+		&r.ID, &r.Code, &r.Source, &r.OwnerAccountID, &r.OwnerEmail, &r.MaxUses, &r.UsedCount, &r.Status, &r.Note, &r.LicenseKey, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// GetInviteCodeByID looks up a single invite code record by primary key ID.
+func (s *Store) GetInviteCodeByID(id int64) (*InviteCodeRecord, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("邀请码 ID 无效")
+	}
+	return scanInviteCodeRow(s.DB.QueryRow(`SELECT id, code, source, owner_account_id, owner_email, max_uses, used_count, status, note, COALESCE(license_key,''), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_invite_codes WHERE id = ? LIMIT 1`, id))
+}
+
+// GetInviteCodeByCode looks up a single invite code record by normalized code string.
+func (s *Store) GetInviteCodeByCode(code string) (*InviteCodeRecord, error) {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if code == "" {
+		return nil, fmt.Errorf("邀请码为空")
+	}
+	return scanInviteCodeRow(s.DB.QueryRow(`SELECT id, code, source, owner_account_id, owner_email, max_uses, used_count, status, note, COALESCE(license_key,''), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_invite_codes WHERE code = ? LIMIT 1`, code))
+}
+
+// RecordInviteRedemption atomically increments used_count, auto-exhausts at max_uses (30),
+// syncs commercial license key quota deduction, and writes an audit log.
+func (s *Store) RecordInviteRedemption(codeID int64, code string, redeemedAccountID int64, redeemedEmail, result, detail string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowStr()
+	normCode := strings.ToUpper(strings.TrimSpace(code))
+	if codeID <= 0 && normCode != "" {
+		_ = s.DB.QueryRow("SELECT id FROM muse_invite_codes WHERE code = ? LIMIT 1", normCode).Scan(&codeID)
+	}
+	if codeID > 0 {
+		if result == "ok" || result == "redeemed" {
+			if redeemedAccountID > 0 {
+				var dupCnt int
+				_ = s.DB.QueryRow(`SELECT COUNT(1) FROM muse_invite_logs WHERE invite_code_id = ? AND redeemed_account_id = ? AND result IN ('ok', 'redeemed')`, codeID, redeemedAccountID).Scan(&dupCnt)
+				if dupCnt > 0 {
+					_, err := s.DB.Exec(`INSERT INTO muse_invite_logs (invite_code_id, invite_code, redeemed_account_id, redeemed_email, result, detail, created_at)
+						VALUES (?, ?, ?, ?, ?, ?, ?)`,
+						codeID, normCode, redeemedAccountID, redeemedEmail, "duplicate_blocked", "该账号已成功兑换过此邀请码，拦截重复扣次", now,
+					)
+					return err
+				}
+			}
+			// Evaluate status before incrementing used_count so MySQL (left-to-right SET) matches SQLite semantics.
+			_, _ = s.DB.Exec(`UPDATE muse_invite_codes
+				SET status = CASE WHEN used_count + 1 >= max_uses THEN 'exhausted' ELSE status END,
+				    used_count = used_count + 1,
+				    updated_at = ?
+				WHERE id = ?`, now, codeID)
+			s.deductLicenseKeyLocked(codeID, normCode, redeemedAccountID, redeemedEmail, now)
+		} else if result == "used_up" {
+			_, _ = s.DB.Exec("UPDATE muse_invite_codes SET status = 'exhausted', updated_at = ? WHERE id = ?", now, codeID)
+		} else if result == "invalid" {
+			_, _ = s.DB.Exec("UPDATE muse_invite_codes SET status = 'invalid', updated_at = ? WHERE id = ?", now, codeID)
+		}
+	} else if (result == "ok" || result == "redeemed") && normCode != "" {
+		s.deductLicenseKeyLocked(0, normCode, redeemedAccountID, redeemedEmail, now)
+	}
+	_, err := s.DB.Exec(`INSERT INTO muse_invite_logs (invite_code_id, invite_code, redeemed_account_id, redeemed_email, result, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		codeID, normCode, redeemedAccountID, redeemedEmail, result, detail, now,
+	)
+	return err
+}
+
+func (s *Store) deductLicenseKeyLocked(codeID int64, normCode string, redeemedAccountID int64, redeemedEmail, now string) {
+	var invKey string
+	if codeID > 0 {
+		_ = s.DB.QueryRow("SELECT COALESCE(license_key,'') FROM muse_invite_codes WHERE id = ? LIMIT 1", codeID).Scan(&invKey)
+	}
+	invKey = strings.ToUpper(strings.TrimSpace(invKey))
+	var keyID int64
+	var keyStr string
+	var maxUses, usedCount int
+	var err error
+	if invKey != "" {
+		err = s.DB.QueryRow(`SELECT id, license_key, max_uses, used_count FROM muse_license_keys
+			WHERE license_key = ? AND status = 'active' AND used_count < max_uses LIMIT 1`, invKey).Scan(&keyID, &keyStr, &maxUses, &usedCount)
+	} else if normCode != "" {
+		err = s.DB.QueryRow(`SELECT id, license_key, max_uses, used_count FROM muse_license_keys
+			WHERE bound_invite_code = ? AND status = 'active' AND used_count < max_uses ORDER BY id ASC LIMIT 1`, normCode).Scan(&keyID, &keyStr, &maxUses, &usedCount)
+	}
+	if err != nil || keyID <= 0 {
+		return
+	}
+	_, _ = s.DB.Exec(`UPDATE muse_license_keys
+		SET status = CASE WHEN used_count + 1 >= max_uses THEN 'exhausted' ELSE status END,
+		    used_count = used_count + 1,
+		    updated_at = ?
+		WHERE id = ?`, now, keyID)
+	remAfter := maxUses - (usedCount + 1)
+	if remAfter < 0 {
+		remAfter = 0
+	}
+	_, _ = s.DB.Exec(`INSERT INTO muse_license_key_logs
+		(license_key_id, license_key, invite_code, redeemed_account_id, redeemed_email, delta, remaining_after, result, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, -1, ?, 'ok', ?, ?)`,
+		keyID, keyStr, normCode, redeemedAccountID, strings.TrimSpace(redeemedEmail), remAfter, "兑换成功自动扣减 1 次", now,
+	)
+}
+
+func (s *Store) UpdateInviteCode(id int64, status string, maxUses int, usedCount *int, note string) error {
+	cur, err := s.GetInviteCodeByID(id)
+	if err != nil {
+		return err
+	}
+	finalStatus := strings.TrimSpace(status)
+	if finalStatus == "" {
+		finalStatus = cur.Status
+	}
+	finalMax := maxUses
+	if finalMax <= 0 {
+		finalMax = cur.MaxUses
+	}
+	if finalMax <= 0 {
+		finalMax = 30
+	}
+	finalUsed := cur.UsedCount
+	if usedCount != nil {
+		finalUsed = *usedCount
+		if finalUsed < 0 {
+			finalUsed = 0
+		}
+	}
+	finalNote := note
+	if finalNote == "" {
+		finalNote = cur.Note
+	}
+	if finalUsed >= finalMax && finalStatus == "active" {
+		finalStatus = "exhausted"
+	} else if finalUsed < finalMax && finalStatus == "exhausted" {
+		finalStatus = "active"
+	}
+	_, err = s.DB.Exec("UPDATE muse_invite_codes SET status = ?, max_uses = ?, used_count = ?, note = ?, updated_at = ? WHERE id = ?",
+		finalStatus, finalMax, finalUsed, finalNote, s.nowStr(), id)
+	return err
+}
+
+func (s *Store) DeleteInviteCode(id int64) error {
+	_, err := s.DB.Exec("DELETE FROM muse_invite_codes WHERE id = ?", id)
+	return err
+}
+
+func (s *Store) ListInviteLogs(limit int) ([]InviteLogRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.DB.Query(`SELECT id, invite_code_id, invite_code, redeemed_account_id, redeemed_email, result, detail, COALESCE(created_at,'')
+		FROM muse_invite_logs ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []InviteLogRecord{}
+	for rows.Next() {
+		var l InviteLogRecord
+		if rows.Scan(&l.ID, &l.InviteCodeID, &l.InviteCode, &l.RedeemedAccountID, &l.RedeemedEmail, &l.Result, &l.Detail, &l.CreatedAt) == nil {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+// ClearInviteLogs removes all invite redemption audit log entries without altering invite used_count or account state.
+func (s *Store) ClearInviteLogs() (int64, error) {
+	res, err := s.DB.Exec("DELETE FROM muse_invite_logs")
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ---------- Commercial License Keys (Max 30 Uses + Invite Pool Binding) ----------
+
+const licenseKeyAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+func randomLicenseSegment(length int) (string, error) {
+	b := make([]byte, length)
+	max := big.NewInt(int64(len(licenseKeyAlphabet)))
+	for i := range b {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		b[i] = licenseKeyAlphabet[n.Int64()]
+	}
+	return string(b), nil
+}
+
+func (s *Store) GenerateLicenseKeys(count, maxUses int, prefix, note string) ([]LicenseKeyRecord, error) {
+	if count <= 0 {
+		count = 1
+	}
+	if count > 200 {
+		count = 200
+	}
+	if maxUses <= 0 || maxUses > 30 {
+		maxUses = 30
+	}
+	pfx := strings.ToUpper(strings.TrimSpace(prefix))
+	if pfx == "" {
+		pfx = "MUSE"
+	}
+	note = strings.TrimSpace(note)
+	now := s.nowStr()
+	created := make([]LicenseKeyRecord, 0, count)
+
+	for len(created) < count {
+		s1, err := randomLicenseSegment(4)
+		if err != nil {
+			return created, err
+		}
+		s2, err := randomLicenseSegment(4)
+		if err != nil {
+			return created, err
+		}
+		s3, err := randomLicenseSegment(4)
+		if err != nil {
+			return created, err
+		}
+		keyStr := fmt.Sprintf("%s-%s-%s-%s", pfx, s1, s2, s3)
+		res, err := s.DB.Exec(`INSERT INTO muse_license_keys
+			(license_key, max_uses, used_count, status, bound_invite_code, bound_invite_id, note, created_at, updated_at)
+			VALUES (?, ?, 0, 'active', '', 0, ?, ?, ?)`,
+			keyStr, maxUses, note, now, now,
+		)
+		if err != nil {
+			continue // collision retry
+		}
+		id, _ := res.LastInsertId()
+		created = append(created, LicenseKeyRecord{
+			ID:         id,
+			LicenseKey: keyStr,
+			MaxUses:    maxUses,
+			UsedCount:  0,
+			Remaining:  maxUses,
+			Status:     "active",
+			Note:       note,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		})
+	}
+	return created, nil
+}
+
+func scanLicenseKeyRow(scan func(dest ...any) error) (LicenseKeyRecord, error) {
+	var k LicenseKeyRecord
+	err := scan(
+		&k.ID, &k.LicenseKey, &k.MaxUses, &k.UsedCount, &k.Status,
+		&k.BoundInviteCode, &k.BoundInviteID, &k.Note, &k.ActivatedAt, &k.CreatedAt, &k.UpdatedAt,
+	)
+	if err == nil {
+		k.Remaining = k.MaxUses - k.UsedCount
+		if k.Remaining < 0 {
+			k.Remaining = 0
+		}
+	}
+	return k, err
+}
+
+const licenseKeySelectCols = `id, license_key, max_uses, used_count, status, COALESCE(bound_invite_code,''), bound_invite_id, COALESCE(note,''), COALESCE(activated_at,''), COALESCE(created_at,''), COALESCE(updated_at,'')`
+
+func (s *Store) ListLicenseKeys(status string) ([]LicenseKeyRecord, error) {
+	q := "SELECT " + licenseKeySelectCols + " FROM muse_license_keys"
+	var args []any
+	if status == "unredeemed" {
+		q += " WHERE " + unredeemedLiveSQL
+	} else if status != "" && status != "all" {
+		q += " WHERE status = ?"
+		args = append(args, status)
+	}
+	q += " ORDER BY id DESC"
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []LicenseKeyRecord{}
+	for rows.Next() {
+		if k, err := scanLicenseKeyRow(rows.Scan); err == nil {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) GetLicenseKeyByCode(keyStr string) (*LicenseKeyRecord, error) {
+	keyStr = strings.ToUpper(strings.TrimSpace(keyStr))
+	if keyStr == "" {
+		return nil, fmt.Errorf("商业 Key 为空")
+	}
+	k, err := scanLicenseKeyRow(s.DB.QueryRow("SELECT "+licenseKeySelectCols+" FROM muse_license_keys WHERE license_key = ? LIMIT 1", keyStr).Scan)
+	if err != nil {
+		return nil, err
+	}
+	return &k, nil
+}
+
+func (s *Store) GetLicenseKeyByID(id int64) (*LicenseKeyRecord, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("商业 Key ID 无效")
+	}
+	k, err := scanLicenseKeyRow(s.DB.QueryRow("SELECT "+licenseKeySelectCols+" FROM muse_license_keys WHERE id = ? LIMIT 1", id).Scan)
+	if err != nil {
+		return nil, err
+	}
+	return &k, nil
+}
+
+// BindLicenseKeyInvite binds a commercial license key to an invite code and places the invite code into muse_invite_codes.
+// Existing binding to the same invite code is idempotent so customers/admins can re-query or trigger additional accounts.
+func (s *Store) BindLicenseKeyInvite(keyStr, inviteCode string) (*LicenseKeyRecord, *InviteCodeRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	normKey := strings.ToUpper(strings.TrimSpace(keyStr))
+	normCode := strings.ToUpper(strings.TrimSpace(inviteCode))
+	if normKey == "" {
+		return nil, nil, false, fmt.Errorf("请输入商业授权 Key")
+	}
+	if normCode == "" {
+		return nil, nil, false, fmt.Errorf("请输入要激活的邀请码")
+	}
+
+	k, err := scanLicenseKeyRow(s.DB.QueryRow("SELECT "+licenseKeySelectCols+" FROM muse_license_keys WHERE license_key = ? LIMIT 1", normKey).Scan)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("未找到商业授权 Key: %s", normKey)
+	}
+	if k.Status == "paused" {
+		return &k, nil, false, fmt.Errorf("该商业授权 Key 已被暂停使用")
+	}
+	if k.Status == "exhausted" || k.Remaining <= 0 {
+		return &k, nil, false, fmt.Errorf("该商业授权 Key 次数已耗尽 (%d/%d)", k.UsedCount, k.MaxUses)
+	}
+	if k.BoundInviteCode != "" && !strings.EqualFold(k.BoundInviteCode, normCode) {
+		return &k, nil, false, fmt.Errorf("该 Key 已绑定邀请码 %s，单 Key 仅限绑定 1 个邀请码", k.BoundInviteCode)
+	}
+
+	newlyBound := k.BoundInviteCode == ""
+	now := s.nowStr()
+
+	// Check if invite code already exists in muse_invite_codes
+	existInv, invErr := s.GetInviteCodeByCode(normCode)
+	if invErr == nil && existInv != nil {
+		if existInv.LicenseKey != "" && !strings.EqualFold(existInv.LicenseKey, normKey) {
+			return &k, nil, false, fmt.Errorf("邀请码 %s 已绑定其他商业 Key (%s)", normCode, existInv.LicenseKey)
+		}
+		targetMax := existInv.UsedCount + k.Remaining
+		if targetMax > 30 {
+			targetMax = 30
+		}
+		if targetMax < existInv.MaxUses {
+			targetMax = existInv.MaxUses
+		}
+		nextStatus := "active"
+		if existInv.UsedCount >= targetMax {
+			nextStatus = "exhausted"
+		}
+		note := existInv.Note
+		if note == "" {
+			note = "商业Key:" + normKey
+		}
+		_, err = s.DB.Exec(`UPDATE muse_invite_codes
+			SET license_key = ?, max_uses = ?, status = ?, note = ?, updated_at = ?
+			WHERE id = ?`, normKey, targetMax, nextStatus, note, now, existInv.ID)
+		if err != nil {
+			return &k, nil, false, err
+		}
+	} else {
+		maxUses := k.Remaining
+		if maxUses > 30 {
+			maxUses = 30
+		}
+		note := "商业Key:" + normKey
+		if k.Note != "" {
+			note += " (" + k.Note + ")"
+		}
+		_, err = s.DB.Exec(`INSERT INTO muse_invite_codes
+			(code, source, owner_account_id, owner_email, max_uses, used_count, status, note, license_key, created_at, updated_at)
+			VALUES (?, 'license_key', 0, '', ?, 0, 'active', ?, ?, ?, ?)`,
+			normCode, maxUses, note, normKey, now, now,
+		)
+		if err != nil {
+			return &k, nil, false, err
+		}
+	}
+
+	inv, err := s.GetInviteCodeByCode(normCode)
+	if err != nil {
+		return &k, nil, false, err
+	}
+	actAt := k.ActivatedAt
+	if actAt == "" {
+		actAt = now
+	}
+	_, err = s.DB.Exec(`UPDATE muse_license_keys
+		SET bound_invite_code = ?, bound_invite_id = ?, activated_at = ?, updated_at = ?
+		WHERE id = ?`, normCode, inv.ID, actAt, now, k.ID)
+	if err != nil {
+		return &k, inv, false, err
+	}
+
+	if newlyBound {
+		_, _ = s.DB.Exec(`INSERT INTO muse_license_key_logs
+			(license_key_id, license_key, invite_code, redeemed_account_id, redeemed_email, delta, remaining_after, result, detail, created_at)
+			VALUES (?, ?, ?, 0, '', 0, ?, 'bound', ?, ?)`,
+			k.ID, normKey, normCode, k.Remaining, fmt.Sprintf("激活绑定邀请码 %s 并加入邀请码池", normCode), now,
+		)
+	}
+
+	updatedKey, _ := s.GetLicenseKeyByID(k.ID)
+	return updatedKey, inv, newlyBound, nil
+}
+
+func (s *Store) ToggleLicenseKeyStatus(id int64, status string) error {
+	cur, err := s.GetLicenseKeyByID(id)
+	if err != nil {
+		return err
+	}
+	next := strings.TrimSpace(status)
+	if next == "" {
+		if cur.Status == "paused" {
+			if cur.UsedCount >= cur.MaxUses {
+				next = "exhausted"
+			} else {
+				next = "active"
+			}
+		} else {
+			next = "paused"
+		}
+	}
+	_, err = s.DB.Exec("UPDATE muse_license_keys SET status = ?, updated_at = ? WHERE id = ?", next, s.nowStr(), id)
+	return err
+}
+
+func (s *Store) DeleteLicenseKey(id int64) error {
+	_, err := s.DB.Exec("DELETE FROM muse_license_keys WHERE id = ?", id)
+	return err
+}
+
+func (s *Store) BatchDeleteLicenseKeys(ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			placeholders = append(placeholders, "?")
+			args = append(args, id)
+		}
+	}
+	if len(placeholders) == 0 {
+		return 0, nil
+	}
+	res, err := s.DB.Exec("DELETE FROM muse_license_keys WHERE id IN ("+strings.Join(placeholders, ",")+")", args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (s *Store) ListLicenseKeyLogs(keyStr string, limit int) ([]LicenseKeyLogRecord, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	q := `SELECT id, license_key_id, license_key, invite_code, redeemed_account_id, COALESCE(redeemed_email,''), delta, remaining_after, result, detail, COALESCE(created_at,'')
+		FROM muse_license_key_logs`
+	var args []any
+	if k := strings.ToUpper(strings.TrimSpace(keyStr)); k != "" {
+		q += " WHERE license_key = ?"
+		args = append(args, k)
+	}
+	q += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []LicenseKeyLogRecord{}
+	for rows.Next() {
+		var l LicenseKeyLogRecord
+		if rows.Scan(&l.ID, &l.LicenseKeyID, &l.LicenseKey, &l.InviteCode, &l.RedeemedAccountID, &l.RedeemedEmail, &l.Delta, &l.RemainingAfter, &l.Result, &l.Detail, &l.CreatedAt) == nil {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) LicenseKeySummary() map[string]int {
+	res := map[string]int{"total": 0, "active": 0, "exhausted": 0, "paused": 0, "remaining_uses": 0, "used_uses": 0}
+	if rows, err := s.DB.Query("SELECT status, COUNT(1), COALESCE(SUM(max_uses - used_count),0), COALESCE(SUM(used_count),0) FROM muse_license_keys GROUP BY status"); err == nil {
+		for rows.Next() {
+			var st string
+			var cnt, rem, used int
+			if rows.Scan(&st, &cnt, &rem, &used) == nil {
+				res[st] = cnt
+				res["total"] += cnt
+				if rem > 0 && st == "active" {
+					res["remaining_uses"] += rem
+				}
+				res["used_uses"] += used
+			}
+		}
+		rows.Close()
+	}
+	return res
+}
+
+// ---------- Tasks & Webhook Logs ----------
+
+func (s *Store) InvalidateSummaryCache() {
+	s.summaryMu.Lock()
+	s.summaryCache = nil
+	s.summaryCacheAt = time.Time{}
+	s.summaryMu.Unlock()
+
+	s.metricsMu.Lock()
+	s.metricsCacheAt = time.Time{}
+	s.metricsMu.Unlock()
+}
+
+func (s *Store) CreateTask(taskType string, total int, summary string) (int64, error) {
+	now := s.nowStr()
+	res, err := s.DB.Exec(`INSERT INTO muse_tasks (task_type, status, total, done, success, failed, summary, log_text, created_at, updated_at)
+		VALUES (?, 'running', ?, 0, 0, 0, ?, '', ?, ?)`, taskType, total, summary, now, now)
+	if err != nil {
+		return 0, err
+	}
+	s.InvalidateSummaryCache()
+	return res.LastInsertId()
+}
+
+func (s *Store) UpdateTask(id int64, status string, done, success, failed int, summary, logText string) {
+	_, _ = s.DB.Exec(`UPDATE muse_tasks SET status=?, done=?, success=?, failed=?, summary=?, log_text=?, updated_at=? WHERE id=?`,
+		status, done, success, failed, summary, logText, s.nowStr(), id)
+	s.InvalidateSummaryCache()
+}
+
+// RecoverStaleRunningTasks marks leftover running tasks from a previous process lifecycle as interrupted.
+func (s *Store) RecoverStaleRunningTasks() (int64, error) {
+	now := s.nowStr()
+	res, err := s.DB.Exec(`UPDATE muse_tasks
+		SET status = 'interrupted',
+		    summary = CASE WHEN summary = '' THEN '服务重启，历史运行中任务已自动归档' ELSE CONCAT(summary, ' [重启中断]') END,
+		    updated_at = ?
+		WHERE status = 'running'`, now)
+	if err != nil {
+		// SQLite uses || for string concat if CONCAT isn't supported on older sqlite builds
+		res, err = s.DB.Exec(`UPDATE muse_tasks
+			SET status = 'interrupted',
+			    summary = CASE WHEN summary = '' THEN '服务重启，历史运行中任务已自动归档' ELSE summary || ' [重启中断]' END,
+			    updated_at = ?
+			WHERE status = 'running'`, now)
+	}
+	if err != nil {
+		return 0, err
+	}
+	s.InvalidateSummaryCache()
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ClearTasks deletes task history rows. By default (includeRunning=false), actively running tasks are preserved.
+func (s *Store) ClearTasks(includeRunning bool) (int64, error) {
+	var res sql.Result
+	var err error
+	if includeRunning {
+		res, err = s.DB.Exec("DELETE FROM muse_tasks")
+	} else {
+		res, err = s.DB.Exec("DELETE FROM muse_tasks WHERE status <> 'running'")
+	}
+	if err != nil {
+		return 0, err
+	}
+	s.InvalidateSummaryCache()
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (s *Store) GetTaskByID(id int64) (*TaskRecord, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("invalid task id")
+	}
+	var t TaskRecord
+	err := s.DB.QueryRow(`SELECT id, task_type, status, total, done, success, failed, summary, log_text, COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_tasks WHERE id = ? LIMIT 1`, id).Scan(
+		&t.ID, &t.TaskType, &t.Status, &t.Total, &t.Done, &t.Success, &t.Failed, &t.Summary, &t.LogText, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// ListTaskSummaries lists recent tasks omitting full log_text blobs for fast dashboard rendering.
+func (s *Store) ListTaskSummaries(limit int) ([]TaskRecord, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.DB.Query(`SELECT id, task_type, status, total, done, success, failed, summary, '', COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_tasks ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TaskRecord{}
+	for rows.Next() {
+		var t TaskRecord
+		if rows.Scan(&t.ID, &t.TaskType, &t.Status, &t.Total, &t.Done, &t.Success, &t.Failed, &t.Summary, &t.LogText, &t.CreatedAt, &t.UpdatedAt) == nil {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ListTasks(limit int) ([]TaskRecord, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.DB.Query(`SELECT id, task_type, status, total, done, success, failed, summary, log_text, COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_tasks ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TaskRecord{}
+	for rows.Next() {
+		var t TaskRecord
+		if rows.Scan(&t.ID, &t.TaskType, &t.Status, &t.Total, &t.Done, &t.Success, &t.Failed, &t.Summary, &t.LogText, &t.CreatedAt, &t.UpdatedAt) == nil {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) AddWebhookLog(l WebhookLogRecord) {
+	_, _ = s.DB.Exec(`INSERT INTO muse_webhook_logs (source_ip, batch_id, received_count, inserted_count, updated_count, dedup_skipped, status, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		l.SourceIP, l.BatchID, l.ReceivedCount, l.InsertedCount, l.UpdatedCount, l.DedupSkipped, l.Status, l.Detail, s.nowStr(),
+	)
+}
+
+func (s *Store) ClearWebhookLogs() (int64, error) {
+	res, err := s.DB.Exec("DELETE FROM muse_webhook_logs")
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (s *Store) ListWebhookLogs(limit int) ([]WebhookLogRecord, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.DB.Query(`SELECT id, source_ip, batch_id, received_count, inserted_count, updated_count, dedup_skipped, status, detail, COALESCE(created_at,'')
+		FROM muse_webhook_logs ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []WebhookLogRecord{}
+	for rows.Next() {
+		var l WebhookLogRecord
+		if rows.Scan(&l.ID, &l.SourceIP, &l.BatchID, &l.ReceivedCount, &l.InsertedCount, &l.UpdatedCount, &l.DedupSkipped, &l.Status, &l.Detail, &l.CreatedAt) == nil {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+// ---------- Dealer Accounts / Whitelist API Credentials ----------
+
+func randomDealerKeyToken() string {
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	seg := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			num, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+			if err != nil {
+				b[i] = alphabet[i%len(alphabet)]
+			} else {
+				b[i] = alphabet[num.Int64()]
+			}
+		}
+		return string(b)
+	}
+	return "DLR-" + seg(4) + "-" + seg(4) + "-" + seg(4)
+}
+
+func (s *Store) CreateDealer(name, customKey, note string) (*DealerRecord, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "经销商"
+	}
+	dk := strings.TrimSpace(customKey)
+	if dk == "" {
+		dk = randomDealerKeyToken()
+	}
+	now := s.nowStr()
+	res, err := s.DB.Exec(`INSERT INTO muse_dealers (name, dealer_key, status, note, used_calls, created_at, updated_at)
+		VALUES (?, ?, 'active', ?, 0, ?, ?)`, name, dk, strings.TrimSpace(note), now, now)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &DealerRecord{
+		ID:        id,
+		Name:      name,
+		DealerKey: dk,
+		Status:    "active",
+		Note:      strings.TrimSpace(note),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}, nil
+}
+
+func (s *Store) ListDealers() ([]DealerRecord, error) {
+	rows, err := s.DB.Query(`SELECT id, name, dealer_key, status, note, used_calls, COALESCE(last_used_at,''), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_dealers ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DealerRecord{}
+	for rows.Next() {
+		var d DealerRecord
+		if rows.Scan(&d.ID, &d.Name, &d.DealerKey, &d.Status, &d.Note, &d.UsedCalls, &d.LastUsedAt, &d.CreatedAt, &d.UpdatedAt) == nil {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) ToggleDealerStatus(id int64, status string) error {
+	var cur string
+	if err := s.DB.QueryRow("SELECT status FROM muse_dealers WHERE id = ? LIMIT 1", id).Scan(&cur); err != nil {
+		return err
+	}
+	next := strings.TrimSpace(status)
+	if next == "" {
+		if cur == "paused" {
+			next = "active"
+		} else {
+			next = "paused"
+		}
+	}
+	_, err := s.DB.Exec("UPDATE muse_dealers SET status = ?, updated_at = ? WHERE id = ?", next, s.nowStr(), id)
+	return err
+}
+
+func (s *Store) DeleteDealer(id int64) error {
+	_, err := s.DB.Exec("DELETE FROM muse_dealers WHERE id = ?", id)
+	return err
+}
+
+// VerifyDealerKey checks whether token corresponds to an active dealer account.
+// When recordUsage is true, increments used_calls and updates last_used_at.
+func (s *Store) VerifyDealerKey(token string, recordUsage bool) (*DealerRecord, bool) {
+	tk := strings.TrimSpace(token)
+	if tk == "" {
+		return nil, false
+	}
+	var d DealerRecord
+	err := s.DB.QueryRow(`SELECT id, name, dealer_key, status, note, used_calls, COALESCE(last_used_at,''), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_dealers WHERE dealer_key = ? AND status = 'active' LIMIT 1`, tk).Scan(
+		&d.ID, &d.Name, &d.DealerKey, &d.Status, &d.Note, &d.UsedCalls, &d.LastUsedAt, &d.CreatedAt, &d.UpdatedAt,
+	)
+	if err != nil {
+		return nil, false
+	}
+	if recordUsage {
+		now := s.nowStr()
+		_, _ = s.DB.Exec("UPDATE muse_dealers SET used_calls = used_calls + 1, last_used_at = ?, updated_at = ? WHERE id = ?", now, now, d.ID)
+		d.UsedCalls++
+		d.LastUsedAt = now
+	}
+	return &d, true
+}
+
+// RedeemLiveMetrics returns real-time redemption queue, unredeemed live accounts, and cumulative redeemed success counts
+// using lightweight COUNT(1) SQL queries without reading multi-KB cookie/session blobs (with 3-second TTL micro-cache).
+func (s *Store) RedeemLiveMetrics() (pendingQueue, unredeemedLive, redeemedSuccess int) {
+	s.metricsMu.Lock()
+	if !s.metricsCacheAt.IsZero() && time.Since(s.metricsCacheAt) < 3*time.Second {
+		p, u, r := s.metricsPending, s.metricsUnred, s.metricsRedeemed
+		s.metricsMu.Unlock()
+		return p, u, r
+	}
+	s.metricsMu.Unlock()
+
+	_ = s.DB.QueryRow(`SELECT COALESCE(SUM(CASE WHEN total > done THEN total - done ELSE 0 END), 0)
+		FROM muse_tasks WHERE status = 'running' AND task_type IN ('batch_redeem_invite', 'key_auto_redeem')`).Scan(&pendingQueue)
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE " + unredeemedLiveSQL).Scan(&unredeemedLive)
+	_ = s.DB.QueryRow(`SELECT COUNT(1) FROM muse_accounts WHERE COALESCE(TRIM(redeemed_invite_code),'') <> ''`).Scan(&redeemedSuccess)
+
+	s.metricsMu.Lock()
+	s.metricsPending = pendingQueue
+	s.metricsUnred = unredeemedLive
+	s.metricsRedeemed = redeemedSuccess
+	s.metricsCacheAt = time.Now()
+	s.metricsMu.Unlock()
+	return
+}
+
+// SummaryStats returns dashboard counters (with a 2-second TTL micro-cache to keep polling & initial open snappy).
+func (s *Store) SummaryStats() map[string]any {
+	s.summaryMu.Lock()
+	if s.summaryCache != nil && time.Since(s.summaryCacheAt) < 2*time.Second {
+		cached := s.summaryCache
+		s.summaryMu.Unlock()
+		return cached
+	}
+	s.summaryMu.Unlock()
+
+	proxyCounts := map[string]int{
+		"total": 0, TierCandidate: 0, TierUnusable: 0, TierWaitlistOnly: 0, TierActivationOnly: 0, TierBlacklisted: 0, TierAgeVerification: 0, TierRegSuccess: 0,
+	}
+	if rows, err := s.DB.Query("SELECT tier, COUNT(1) FROM muse_proxies GROUP BY tier"); err == nil {
+		for rows.Next() {
+			var k string
+			var c int
+			if rows.Scan(&k, &c) == nil {
+				proxyCounts[k] = c
+				proxyCounts["total"] += c
+			}
+		}
+		rows.Close()
+	}
+	var regSuccessCnt int
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_proxies WHERE reg_success_count > 0").Scan(&regSuccessCnt)
+	proxyCounts[TierRegSuccess] = regSuccessCnt
+
+	accCounts := map[string]int{
+		"total": 0, "live": 0, "waitlist": 0, "pending_activation": 0, "dead_checkpoint": 0, "dead_age_verification": 0,
+	}
+	if rows, err := s.DB.Query("SELECT status, COUNT(1) FROM muse_accounts GROUP BY status"); err == nil {
+		for rows.Next() {
+			var k string
+			var c int
+			if rows.Scan(&k, &c) == nil {
+				accCounts[k] = c
+				accCounts["total"] += c
+			}
+		}
+		rows.Close()
+	}
+
+	invActive, invTotalUsesLeft := 0, 0
+	_ = s.DB.QueryRow("SELECT COUNT(1), COALESCE(SUM(max_uses - used_count), 0) FROM muse_invite_codes WHERE status = 'active' AND used_count < max_uses").Scan(&invActive, &invTotalUsesLeft)
+	pendingQueue, unredeemedLive, redeemedSuccess := s.RedeemLiveMetrics()
+
+	out := map[string]any{
+		"proxies":                 proxyCounts,
+		"accounts":                accCounts,
+		"active_invite_codes":     invActive,
+		"invite_remaining_quota":  invTotalUsesLeft,
+		"license_keys":            s.LicenseKeySummary(),
+		"pending_redeem_queue":    pendingQueue,
+		"unredeemed_live_count":   unredeemedLive,
+		"redeemed_success_count":  redeemedSuccess,
+	}
+	s.summaryMu.Lock()
+	s.summaryCache = out
+	s.summaryCacheAt = time.Now()
+	s.summaryMu.Unlock()
+	return out
+}

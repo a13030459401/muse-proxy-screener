@@ -1,0 +1,65 @@
+name: Muse Encrypted Proxy Screener
+
+on:
+  workflow_dispatch:
+    inputs:
+      country:
+        description: '目标国家代码（逗号分隔或 ALL）'
+        required: false
+        default: 'JP'
+      max_nodes:
+        description: '最多探测候选节点数'
+        required: false
+        default: '80'
+      max_fraud_score:
+        description: 'Scamalytics 最大允许欺诈分'
+        required: false
+        default: '25'
+      clean_only:
+        description: '严格家宽非机房非代理 IP'
+        required: false
+        default: 'true'
+      protocol:
+        description: '筛选协议（all / ovpn / sstp）'
+        required: false
+        default: 'all'
+      batch_id:
+        description: '由服务端透传的批次 ID'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: muse-proxy-screener
+  cancel-in-progress: false
+
+jobs:
+  screen-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - name: Run In-Memory Encrypted Proxy Screening & Push Webhook
+        env:
+          GOTOOLCHAIN: auto
+          MUSE_WEBHOOK_URL: ${{ secrets.MUSE_WEBHOOK_URL }}
+          MUSE_WEBHOOK_SECRET: ${{ secrets.MUSE_WEBHOOK_SECRET }}
+        run: |
+          go run -tags with_utls ./cmd/muse-screener \
+            --protocol="${{ github.event.inputs.protocol || 'all' }}" \
+            --country="${{ github.event.inputs.country || 'JP' }}" \
+            --max-nodes="${{ github.event.inputs.max_nodes || '80' }}" \
+            --max-fraud="${{ github.event.inputs.max_fraud_score || '25' }}" \
+            --clean-only="${{ github.event.inputs.clean_only || 'true' }}" \
+            --batch-id="${{ github.event.inputs.batch_id || '' }}" \
+            --workers=20

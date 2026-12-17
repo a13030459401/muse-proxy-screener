@@ -1,0 +1,240 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+func TestV160Activation2StrikeBlacklist(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "s1.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	_, err = st.UpsertProxies([]ProxyRecord{
+		{URI: "socks5://10.0.0.1:1080", Protocol: "socks5", ExitIP: "198.51.100.20", Tier: TierActivationOnly, LockedActivation: true},
+	}, true)
+	if err != nil {
+		t.Fatalf("upsert proxy: %v", err)
+	}
+	list, _ := st.ListProxies(TierActivationOnly)
+	if len(list) != 1 {
+		t.Fatalf("expected 1 activation_only proxy, got %d", len(list))
+	}
+	pid := list[0].ID
+
+	// 1st dead -> warning streak=1, stays activation_only
+	bl, streak := st.RecordActivationOutcome(pid, "198.51.100.20", "dead_checkpoint")
+	if bl || streak != 1 {
+		t.Fatalf("expected (false, 1) on 1st dead, got (%v, %d)", bl, streak)
+	}
+	p, _ := st.GetProxyByID(pid)
+	if p.Tier != TierActivationOnly || !p.LockedActivation {
+		t.Fatalf("proxy should remain activation_only after 1st dead, got tier=%s locked=%v", p.Tier, p.LockedActivation)
+	}
+
+	// Live resets streak -> 0
+	bl, streak = st.RecordActivationOutcome(pid, "198.51.100.20", "live")
+	if bl || streak != 0 {
+		t.Fatalf("expected (false, 0) on live reset, got (%v, %d)", bl, streak)
+	}
+
+	// 2 consecutive dead outcomes -> auto-unlock & move to blacklisted
+	bl, streak = st.RecordActivationOutcome(pid, "198.51.100.20", "dead_age_verification")
+	if bl || streak != 1 {
+		t.Fatalf("expected (false, 1), got (%v, %d)", bl, streak)
+	}
+	bl, streak = st.RecordActivationOutcome(pid, "198.51.100.20", "dead_checkpoint")
+	if !bl || streak != 2 {
+		t.Fatalf("expected (true, 2) on 2nd consecutive dead, got (%v, %d)", bl, streak)
+	}
+	p, _ = st.GetProxyByID(pid)
+	if p.Tier != TierBlacklisted || p.LockedActivation {
+		t.Fatalf("expected blacklisted & unlocked proxy, got tier=%s locked=%v", p.Tier, p.LockedActivation)
+	}
+}
+
+func TestV160ProxyDailyQuota(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "s2.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	_, _ = st.UpsertProxies([]ProxyRecord{
+		{URI: "http://10.0.0.2:8080", Protocol: "http", ExitIP: "198.51.100.21", Tier: TierWaitlistOnly},
+	}, true)
+	list, _ := st.ListProxies(TierWaitlistOnly)
+	p := list[0]
+
+	if rem := ProxyRemainingDailyQuota(p, 5, "2026-12-17"); rem != 5 {
+		t.Fatalf("expected initial remaining quota=5, got %d", rem)
+	}
+	for i := 1; i <= 5; i++ {
+		cnt, err := st.IncrementProxyDailyReg(p.ID, p.ExitIP, "2026-12-17")
+		if err != nil || cnt != i {
+			t.Fatalf("expected cnt=%d, got %d err=%v", i, cnt, err)
+		}
+	}
+	pUpdated, _ := st.GetProxyByID(p.ID)
+	if rem := ProxyRemainingDailyQuota(*pUpdated, 5, "2026-12-17"); rem != 0 {
+		t.Fatalf("expected 0 remaining same day, got %d", rem)
+	}
+	if rem := ProxyRemainingDailyQuota(*pUpdated, 5, "2026-12-18"); rem != 5 {
+		t.Fatalf("expected full reset (5) next day, got %d", rem)
+	}
+	cntNext, _ := st.IncrementProxyDailyReg(p.ID, p.ExitIP, "2026-12-18")
+	if cntNext != 1 {
+		t.Fatalf("expected next day counter to restart at 1, got %d", cntNext)
+	}
+}
+
+func TestV160KeepaliveAndSettingsMigration(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "s3.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	// Check v1.6.0 default settings
+	checks := map[string]string{
+		"default_impersonate":            "safari260_ios",
+		"auto_add_scratched_invite":      "false",
+		"enable_2fa":                     "false",
+		"set_password_after_activation":  "false",
+		"default_max_consecutive_fail":   "0",
+		"default_reg_workers":            "10",
+		"webhook_auto_register":          "true",
+		"webhook_auto_register_workers":  "2",
+		"webhook_daily_ip_limit":         "5",
+		"keepalive_interval_min":         "15",
+		"keepalive_proxy_fail_threshold": "3",
+		"github_filter_max_nodes":        "1000",
+		"github_auto_interval_min":       "60",
+		"github_filter_max_fraud":        "50",
+	}
+	for k, want := range checks {
+		if got := st.GetSettingDefault(k, ""); got != want {
+			t.Fatalf("setting %s = %q, want %q", k, got, want)
+		}
+	}
+
+	// Inserting waitlist does not enable keepalive; promoting to live auto-enables keepalive
+	wlID, err := st.UpsertAccount(&AccountRecord{
+		Email:  "wl@example.com",
+		Status: "waitlist",
+	})
+	if err != nil {
+		t.Fatalf("upsert waitlist: %v", err)
+	}
+	acc, _ := st.GetAccountByID(wlID)
+	if acc.KeepaliveEnabled {
+		t.Fatalf("waitlist account should not auto-enable keepalive")
+	}
+	acc.Status = "live"
+	_, _ = st.UpsertAccount(acc)
+	acc, _ = st.GetAccountByID(wlID)
+	if !acc.KeepaliveEnabled {
+		t.Fatalf("promoting to live should auto-enable keepalive")
+	}
+	if err := st.UpdateAccountKeepalive(wlID, true, true, "ok", "ok run 1", 0, true); err != nil {
+		t.Fatalf("UpdateAccountKeepalive: %v", err)
+	}
+	acc, _ = st.GetAccountByID(wlID)
+	if acc.KeepaliveCount != 1 || acc.LastKeepaliveAt == "" || acc.KeepaliveStatus != "ok" {
+		t.Fatalf("unexpected keepalive state after touch: %+v", acc)
+	}
+
+	// Cooldown=30 excludes just-touched account; cooldown=0 includes it
+	if due, _ := st.ListAccountsDueForKeepalive(30, 10); len(due) != 0 {
+		t.Fatalf("expected 0 due with 30m cooldown, got %d", len(due))
+	}
+	if due, _ := st.ListAccountsDueForKeepalive(0, 10); len(due) != 1 || due[0].ID != wlID {
+		t.Fatalf("expected 1 due with 0 cooldown, got %+v", due)
+	}
+
+	// ListSessionInvalidDeadAccounts locates mis-killed accounts only
+	deadID, _ := st.UpsertAccount(&AccountRecord{
+		Email:         "miskill@example.com",
+		Status:        "dead_checkpoint",
+		StatusDetail:  "[IOS-测号] 风控检查点/会话失效: session_invalid",
+		StatusTag:     "DEAD:session_invalid:2026-12-16",
+		MobileSession: `{"platform":"ios","frl_access_token":"frl_test"}`,
+	})
+	_, _ = st.UpsertAccount(&AccountRecord{
+		Email:         "realcp@example.com",
+		Status:        "dead_checkpoint",
+		StatusDetail:  "[IOS] checkpointRequired",
+		StatusTag:     "DEAD:checkpointRequired:2026-12-16",
+		MobileSession: `{"platform":"ios","frl_access_token":"frl_realcp"}`,
+	})
+	cands, err := st.ListSessionInvalidDeadAccounts(50)
+	if err != nil || len(cands) != 1 || cands[0].ID != deadID {
+		t.Fatalf("expected only #%d session_invalid candidate, got %+v err=%v", deadID, cands, err)
+	}
+}
+
+func TestV161KeepaliveDefaultsSummaryAndRevokedFilter(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "s_v161.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	if got := st.GetSettingDefault("keepalive_enabled", ""); got != "false" {
+		t.Fatalf("expected keepalive_enabled=\"false\", got %q", got)
+	}
+
+	// Seed live accounts + dead accounts (revoked vs mis-killed session_invalid)
+	liveOK, _ := st.UpsertAccount(&AccountRecord{
+		Email: "live_ok@example.com", Status: "live", KeepaliveEnabled: true, KeepaliveStatus: "ok",
+	})
+	_ = st.UpdateAccountKeepalive(liveOK, true, true, "ok", "ok", 0, true)
+	_ = st.UpdateAccountKeepalive(liveOK, true, true, "ok", "ok", 0, true)
+
+	liveStopPx, _ := st.UpsertAccount(&AccountRecord{
+		Email: "live_stop_px@example.com", Status: "live", KeepaliveEnabled: false, KeepaliveStatus: "stopped_proxy",
+	})
+	_ = st.UpdateAccountKeepalive(liveStopPx, false, false, "stopped_proxy", "px fail", 3, false)
+
+	// A dead account falsely tagged with stopped_proxy must NOT inflate live stopped_proxy count
+	deadNotLive, _ := st.UpsertAccount(&AccountRecord{
+		Email: "dead_not_live@example.com", Status: "dead_checkpoint", KeepaliveEnabled: false, KeepaliveStatus: "stopped_dead",
+	})
+	_ = st.UpdateAccountKeepalive(deadNotLive, false, false, "stopped_proxy", "stale note", 3, false)
+
+	// Confirmed revoked dead account must be excluded from ListSessionInvalidDeadAccounts and rescue_pending
+	_, _ = st.UpsertAccount(&AccountRecord{
+		Email:         "revoked@example.com",
+		Status:        "dead_checkpoint",
+		StatusDetail:  "[IOS-测号] 死号（已确认凭据吊销 revoked）",
+		StatusTag:     "DEAD:session_revoked:2026-12-17",
+		MobileSession: `{"platform":"ios","frl_access_token":"frl_revoked"}`,
+	})
+	miskillID, _ := st.UpsertAccount(&AccountRecord{
+		Email:         "miskill2@example.com",
+		Status:        "dead_checkpoint",
+		StatusDetail:  "[IOS-测号] session_invalid",
+		StatusTag:     "DEAD:session_invalid:2026-12-17",
+		MobileSession: `{"platform":"ios","frl_access_token":"frl_miskill"}`,
+	})
+
+	cands, err := st.ListSessionInvalidDeadAccounts(50)
+	if err != nil || len(cands) != 1 || cands[0].ID != miskillID {
+		t.Fatalf("expected only #%d in ListSessionInvalidDeadAccounts, got %+v err=%v", miskillID, cands, err)
+	}
+
+	// Dead account with stopped_dead keepalive_status should count under stopped_dead
+	deadStopped, _ := st.UpsertAccount(&AccountRecord{
+		Email: "dead_ka@example.com", Status: "dead_checkpoint", KeepaliveEnabled: false, KeepaliveStatus: "stopped_dead",
+	})
+	_ = st.UpdateAccountKeepalive(deadStopped, false, false, "stopped_dead", "dead", 0, false)
+
+	sum := st.KeepaliveSummary()
+	// revoked + miskill2 + deadStopped auto-receive stopped_dead (3); deadNotLive's stopped_proxy is excluded from live stopped_proxy (1)
+	if sum["enabled_total"] != 1 || sum["enabled"] != 1 || sum["total_runs"] != 2 ||
+		sum["stopped_proxy"] != 1 || sum["stopped_dead"] != 3 || sum["rescue_pending"] != 1 {
+		t.Fatalf("unexpected KeepaliveSummary: %+v", sum)
+	}
+}
