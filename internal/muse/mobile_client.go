@@ -501,6 +501,59 @@ func (c *StefiMobileClient) buildHeadersWithOpts(auth, jsonBody, includeAcceptLa
 	return h
 }
 
+func (c *StefiMobileClient) applyMobileHeaderOrder(req *http.Request) {
+	if req == nil {
+		return
+	}
+	if c.Platform == ClientModeIOS {
+		req.Header[http.PHeaderOrderKey] = []string{":method", ":scheme", ":path", ":authority"}
+		req.Header[http.HeaderOrderKey] = []string{
+			"accept",
+			"accept-encoding",
+			"accept-language",
+			"authorization",
+			"content-length",
+			"content-type",
+			"user-agent",
+			"x-api-version",
+			"x-fb-client-ip",
+			"x-fb-connection-type",
+			"x-fb-device-id",
+			"x-fb-family-device-id",
+			"x-fb-friendly-name",
+			"x-fb-http-engine",
+			"x-fb-integrity-machine-id",
+			"x-fb-qpl-join-id",
+			"x-fb-server-cluster",
+			"x-hatch-region-hint",
+			"x-tigon-is-retry",
+		}
+		return
+	}
+	req.Header[http.PHeaderOrderKey] = []string{":method", ":authority", ":scheme", ":path"}
+	req.Header[http.HeaderOrderKey] = []string{
+		"accept",
+		"accept-encoding",
+		"accept-language",
+		"authorization",
+		"content-length",
+		"content-type",
+		"user-agent",
+		"x-android-id",
+		"x-api-version",
+		"x-fb-client-ip",
+		"x-fb-connection-type",
+		"x-fb-device-id",
+		"x-fb-family-device-id",
+		"x-fb-friendly-name",
+		"x-fb-http-engine",
+		"x-fb-integrity-machine-id",
+		"x-fb-qpl-join-id",
+		"x-fb-server-cluster",
+		"x-tigon-is-retry",
+	}
+}
+
 func (c *StefiMobileClient) doReq(method, subpath, step string, auth, jsonBody bool, payload any) (*rawResp, error) {
 	return c.doReqWithOpts(method, subpath, step, auth, jsonBody, payload, nil, nil)
 }
@@ -545,6 +598,7 @@ func (c *StefiMobileClient) doReqWithOpts(method, subpath, step string, auth, js
 		for k, v := range hdrs {
 			req.Header.Set(k, v)
 		}
+		c.applyMobileHeaderOrder(req)
 		resp, err := c.Bundle.Client.Do(req)
 		if err != nil {
 			lastErr = err

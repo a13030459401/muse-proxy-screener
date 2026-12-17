@@ -1770,49 +1770,150 @@ var (
 		{"佐藤", "sato"}, {"鈴木", "suzuki"}, {"高橋", "takahashi"}, {"田中", "tanaka"},
 		{"渡辺", "watanabe"}, {"伊藤", "ito"}, {"山本", "yamamoto"}, {"中村", "nakamura"},
 		{"小林", "kobayashi"}, {"加藤", "kato"}, {"吉田", "yoshida"}, {"山田", "yamada"},
+		{"佐々木", "sasaki"}, {"山口", "yamaguchi"}, {"松本", "matsumoto"}, {"井上", "inoue"},
+		{"木村", "kimura"}, {"林", "hayashi"}, {"斎藤", "saito"}, {"清水", "shimizu"},
+		{"山崎", "yamazaki"}, {"森", "mori"}, {"池田", "ikeda"}, {"橋本", "hashimoto"},
+		{"阿部", "abe"}, {"石川", "ishikawa"}, {"山下", "yamashita"}, {"中島", "nakajima"},
 	}
 	jaFirst = []nameEntry{
 		{"翔太", "shota"}, {"蓮", "ren"}, {"陽翔", "haruto"}, {"大翔", "hiroto"},
 		{"悠真", "yuma"}, {"健太", "kenta"}, {"美咲", "misaki"}, {"結衣", "yui"},
 		{"葵", "aoi"}, {"陽菜", "hina"}, {"さくら", "sakura"}, {"凛", "rin"},
+		{"湊", "minato"}, {"樹", "itsuki"}, {"蒼", "ao"}, {"朝陽", "asahi"},
+		{"拓海", "takumi"}, {"海斗", "kaito"}, {"颯太", "sota"}, {"悠斗", "yuto"},
+		{"芽依", "mei"}, {"莉子", "riko"}, {"杏", "an"}, {"結菜", "yuna"},
+		{"心春", "koharu"}, {"朱莉", "akari"}, {"楓", "kaede"}, {"花", "hana"},
+	}
+	koLast = []nameEntry{
+		{"김", "kim"}, {"이", "lee"}, {"박", "park"}, {"최", "choi"},
+		{"정", "jung"}, {"강", "kang"}, {"조", "cho"}, {"윤", "yoon"},
+		{"장", "jang"}, {"임", "lim"}, {"한", "han"}, {"오", "oh"},
+		{"서", "seo"}, {"신", "shin"}, {"권", "kwon"}, {"황", "hwang"},
+		{"안", "ahn"}, {"송", "song"}, {"류", "ryu"}, {"홍", "hong"},
+	}
+	koFirst = []nameEntry{
+		{"민준", "minjun"}, {"서준", "seojun"}, {"도윤", "doyun"}, {"예준", "yejun"},
+		{"시우", "siwoo"}, {"하준", "hajun"}, {"지호", "jiho"}, {"주원", "juwon"},
+		{"지후", "jihu"}, {"준우", "junwoo"}, {"현우", "hyunwoo"}, {"건우", "geonwoo"},
+		{"우진", "woojin"}, {"선우", "seonwoo"}, {"유준", "yujun"}, {"서연", "seoyeon"},
+		{"서윤", "seoyun"}, {"지우", "jiwoo"}, {"서현", "seohyun"}, {"민서", "minseo"},
+		{"하은", "haeun"}, {"하윤", "hayun"}, {"윤서", "yunseo"}, {"지유", "jiyu"},
+		{"채원", "chaewon"}, {"수아", "sua"}, {"지아", "jia"}, {"다은", "daeun"},
+		{"은서", "eunseo"}, {"수빈", "subin"},
+	}
+	viLast = []nameEntry{
+		{"Nguyễn", "nguyen"}, {"Trần", "tran"}, {"Lê", "le"}, {"Phạm", "pham"},
+		{"Hoàng", "hoang"}, {"Huỳnh", "huynh"}, {"Phan", "phan"}, {"Vũ", "vu"},
+		{"Võ", "vo"}, {"Đặng", "dang"}, {"Bùi", "bui"}, {"Đỗ", "do"},
+		{"Hồ", "ho"}, {"Ngô", "ngo"}, {"Dương", "duong"},
+	}
+	viFirst = []nameEntry{
+		{"Minh", "minh"}, {"Anh", "anh"}, {"Huy", "huy"}, {"Khánh", "khanh"},
+		{"Duy", "duy"}, {"Nam", "nam"}, {"Tuấn", "tuan"}, {"Hùng", "hung"},
+		{"Đức", "duc"}, {"Quân", "quan"}, {"Hoàng", "hoang"}, {"Long", "long"},
+		{"Linh", "linh"}, {"Trang", "trang"}, {"Hương", "huong"}, {"Thảo", "thao"},
+		{"Ngọc", "ngoc"}, {"Hà", "ha"}, {"Chi", "chi"}, {"Mai", "mai"},
+		{"Lan", "lan"}, {"Vy", "vy"}, {"Nhi", "nhi"}, {"Phương", "phuong"},
+		{"Tú", "tu"},
+	}
+	thLast = []nameEntry{
+		{"สมบูรณ์", "somboon"}, {"สวัสดิ์", "sawat"}, {"วัฒนา", "wattana"}, {"ประเสริฐ", "prasert"},
+		{"เจริญ", "charoen"}, {"สุขสันต์", "suksan"}, {"ศรีสุข", "srisuk"}, {"วงศ์สุวรรณ", "wongsuwan"},
+		{"ชัยชนะ", "chaichana"}, {"บุญมี", "boonmee"}, {"พิมพ์ใจ", "pimjai"}, {"แก้วมณี", "kaewmanee"},
+		{"ทองดี", "thongdee"}, {"รุ่งเรือง", "rungruang"}, {"มั่งคั่ง", "mungkang"},
+	}
+	thFirst = []nameEntry{
+		{"ธนา", "thana"}, {"กิตติ", "kitti"}, {"ณัฐพล", "nattapol"}, {"อนันต์", "anan"},
+		{"ชัยวัฒน์", "chaiwat"}, {"วรพจน์", "worapot"}, {"ธีรภัทร", "theerapat"}, {"ภาคิน", "phakin"},
+		{"พิชญ์", "pitch"}, {"นนท์", "non"}, {"ปวีณา", "paweena"}, {"สุภาวดี", "suphawadee"},
+		{"พิมพ์ชนก", "pimchanok"}, {"ณัฐชา", "natcha"}, {"กมลชนก", "kamonchanok"}, {"วราภรณ์", "waraporn"},
+		{"อริสา", "arisa"}, {"ชลธิชา", "chonticha"}, {"แพรวา", "praewa"}, {"ธิดา", "thida"},
+		{"พลอย", "ploy"}, {"น้ำฝน", "namfon"}, {"มะลิ", "mali"}, {"จันทร์", "chan"},
+		{"ฟ้า", "fah"},
+	}
+	esLast = []nameEntry{
+		{"García", "garcia"}, {"Rodríguez", "rodriguez"}, {"Martínez", "martinez"}, {"Hernández", "hernandez"},
+		{"López", "lopez"}, {"González", "gonzalez"}, {"Pérez", "perez"}, {"Sánchez", "sanchez"},
+		{"Ramírez", "ramirez"}, {"Torres", "torres"}, {"Flores", "flores"}, {"Rivera", "rivera"},
+		{"Gómez", "gomez"}, {"Díaz", "diaz"}, {"Cruz", "cruz"}, {"Morales", "morales"},
+		{"Reyes", "reyes"}, {"Gutiérrez", "gutierrez"}, {"Ortiz", "ortiz"}, {"Chávez", "chavez"},
+	}
+	esFirst = []nameEntry{
+		{"Mateo", "mateo"}, {"Santiago", "santiago"}, {"Sebastián", "sebastian"}, {"Alejandro", "alejandro"},
+		{"Diego", "diego"}, {"Nicolás", "nicolas"}, {"Samuel", "samuel"}, {"Daniel", "daniel"},
+		{"Emiliano", "emiliano"}, {"Carlos", "carlos"}, {"Gabriel", "gabriel"}, {"Luis", "luis"},
+		{"Sofía", "sofia"}, {"Valentina", "valentina"}, {"Isabella", "isabella"}, {"Camila", "camila"},
+		{"Valeria", "valeria"}, {"Lucía", "lucia"}, {"Mariana", "mariana"}, {"Elena", "elena"},
+		{"Paula", "paula"}, {"Natalia", "natalia"}, {"Andrea", "andrea"}, {"Carmen", "carmen"},
+		{"Regina", "regina"},
 	}
 	twLast = []nameEntry{
 		{"陳", "chen"}, {"林", "lin"}, {"黃", "huang"}, {"張", "zhang"},
 		{"李", "li"}, {"王", "wang"}, {"吳", "wu"}, {"劉", "liu"},
 		{"蔡", "cai"}, {"楊", "yang"}, {"許", "xu"}, {"鄭", "zheng"},
+		{"謝", "xie"}, {"郭", "guo"}, {"洪", "hong"}, {"邱", "qiu"},
+		{"曾", "zeng"}, {"廖", "liao"}, {"賴", "lai"}, {"徐", "xu"},
+		{"周", "zhou"}, {"葉", "ye"}, {"蘇", "su"}, {"莊", "zhuang"},
 	}
 	twFirst = []nameEntry{
 		{"志明", "zhiming"}, {"冠宇", "guanyu"}, {"承翰", "chenghan"}, {"宗翰", "zonghan"},
 		{"家豪", "jiahao"}, {"宇軒", "yuxuan"}, {"怡君", "yijun"}, {"雅婷", "yating"},
 		{"佳穎", "jiaying"}, {"思妤", "siyu"}, {"宜臻", "yizhen"}, {"品妍", "pinyan"},
+		{"柏翰", "bohan"}, {"宥廷", "youting"}, {"子軒", "zixuan"}, {"冠廷", "guanting"},
+		{"建宏", "jianhong"}, {"俊傑", "junjie"}, {"佩珊", "peishan"}, {"惠雯", "huiwen"},
+		{"心怡", "xinyi"}, {"詩涵", "shihan"}, {"詠晴", "yongqing"}, {"子晴", "ziqing"},
 	}
 	deLast = []nameEntry{
 		{"Müller", "muller"}, {"Schmidt", "schmidt"}, {"Schneider", "schneider"}, {"Fischer", "fischer"},
 		{"Weber", "weber"}, {"Meyer", "meyer"}, {"Wagner", "wagner"}, {"Becker", "becker"},
-		{"Schulz", "schulz"}, {"Hoffmann", "hoffmann"},
+		{"Schulz", "schulz"}, {"Hoffmann", "hoffmann"}, {"Schäfer", "schafer"}, {"Koch", "koch"},
+		{"Bauer", "bauer"}, {"Richter", "richter"}, {"Klein", "klein"}, {"Wolf", "wolf"},
+		{"Schröder", "schroder"}, {"Neumann", "neumann"}, {"Schwarz", "schwarz"}, {"Zimmermann", "zimmermann"},
+		{"Braun", "braun"}, {"Krüger", "kruger"},
 	}
 	deFirst = []nameEntry{
 		{"Lukas", "lukas"}, {"Leon", "leon"}, {"Finn", "finn"}, {"Jonas", "jonas"},
 		{"Felix", "felix"}, {"Paul", "paul"}, {"Hannah", "hannah"}, {"Mia", "mia"},
 		{"Emma", "emma"}, {"Sofia", "sofia"}, {"Anna", "anna"}, {"Lena", "lena"},
+		{"Maximilian", "maximilian"}, {"Elias", "elias"}, {"Noah", "noah"}, {"Ben", "ben"},
+		{"Luis", "luis"}, {"Moritz", "moritz"}, {"Emilia", "emilia"}, {"Clara", "clara"},
+		{"Marie", "marie"}, {"Laura", "laura"},
 	}
 	enLast = []nameEntry{
 		{"Miller", "miller"}, {"Taylor", "taylor"}, {"Anderson", "anderson"}, {"Thomas", "thomas"},
 		{"Jackson", "jackson"}, {"White", "white"}, {"Harris", "harris"}, {"Martin", "martin"},
-		{"Clark", "clark"}, {"Lewis", "lewis"},
+		{"Clark", "clark"}, {"Lewis", "lewis"}, {"Walker", "walker"}, {"Hall", "hall"},
+		{"Allen", "allen"}, {"Young", "young"}, {"King", "king"}, {"Wright", "wright"},
+		{"Scott", "scott"}, {"Green", "green"}, {"Baker", "baker"}, {"Adams", "adams"},
+		{"Nelson", "nelson"}, {"Hill", "hill"}, {"Campbell", "campbell"}, {"Mitchell", "mitchell"},
+		{"Roberts", "roberts"}, {"Carter", "carter"}, {"Phillips", "phillips"}, {"Evans", "evans"},
+		{"Turner", "turner"}, {"Parker", "parker"}, {"Collins", "collins"}, {"Edwards", "edwards"},
+		{"Stewart", "stewart"}, {"Morris", "morris"}, {"Rogers", "rogers"},
 	}
 	enFirst = []nameEntry{
 		{"Liam", "liam"}, {"Noah", "noah"}, {"Ethan", "ethan"}, {"Lucas", "lucas"},
 		{"Mason", "mason"}, {"Olivia", "olivia"}, {"Emma", "emma"}, {"Sophia", "sophia"},
-		{"Hannah", "hannah"}, {"Grace", "grace"},
+		{"Hannah", "hannah"}, {"Grace", "grace"}, {"James", "james"}, {"Oliver", "oliver"},
+		{"Benjamin", "benjamin"}, {"Henry", "henry"}, {"Alexander", "alexander"}, {"Daniel", "daniel"},
+		{"Matthew", "matthew"}, {"Samuel", "samuel"}, {"David", "david"}, {"Joseph", "joseph"},
+		{"Owen", "owen"}, {"Jack", "jack"}, {"Ryan", "ryan"}, {"Nathan", "nathan"},
+		{"Charlotte", "charlotte"}, {"Amelia", "amelia"}, {"Harper", "harper"}, {"Evelyn", "evelyn"},
+		{"Abigail", "abigail"}, {"Emily", "emily"}, {"Chloe", "chloe"}, {"Ella", "ella"},
+		{"Lily", "lily"}, {"Aria", "aria"}, {"Mia", "mia"},
 	}
 )
 
-// NormalizePinyinASCII converts German umlauts/eszett and filters down to lowercase ASCII letters [a-z].
+// NormalizePinyinASCII converts European accents/umlauts/eszett and filters down to lowercase ASCII letters [a-z].
 func NormalizePinyinASCII(s string) string {
 	r := strings.NewReplacer(
 		"ä", "a", "ö", "o", "ü", "u", "ß", "ss",
 		"Ä", "a", "Ö", "o", "Ü", "u",
+		"á", "a", "à", "a", "â", "a", "ã", "a", "Á", "a", "À", "a", "Â", "a", "Ã", "a",
+		"é", "e", "è", "e", "ê", "e", "ë", "e", "É", "e", "È", "e", "Ê", "e", "Ë", "e",
+		"í", "i", "ì", "i", "î", "i", "ï", "i", "Í", "i", "Ì", "i", "Î", "i", "Ï", "i",
+		"ó", "o", "ò", "o", "ô", "o", "õ", "o", "Ó", "o", "Ò", "o", "Ô", "o", "Õ", "o",
+		"ú", "u", "ù", "u", "û", "u", "Ú", "u", "Ù", "u", "Û", "u",
+		"ñ", "n", "Ñ", "n", "ç", "c", "Ç", "c",
 	)
 	s = strings.ToLower(r.Replace(strings.TrimSpace(s)))
 	var b strings.Builder
@@ -1831,6 +1932,14 @@ func RandomNameWithPinyin(lang string) (first, last, firstPinyin, lastPinyin str
 	switch {
 	case strings.HasPrefix(p, "ja"):
 		fList, lList = jaFirst, jaLast
+	case strings.HasPrefix(p, "ko"):
+		fList, lList = koFirst, koLast
+	case strings.HasPrefix(p, "vi"):
+		fList, lList = viFirst, viLast
+	case strings.HasPrefix(p, "th"):
+		fList, lList = thFirst, thLast
+	case strings.HasPrefix(p, "es"):
+		fList, lList = esFirst, esLast
 	case strings.HasPrefix(p, "de"):
 		fList, lList = deFirst, deLast
 	case p == "zh-tw" || p == "zh-hk" || strings.HasPrefix(p, "zh-hant"):

@@ -53,6 +53,8 @@ func initSchema(db *sql.DB, driver string) error {
 			activation_dead_streak INT NOT NULL DEFAULT 0,
 			daily_reg_count INT NOT NULL DEFAULT 0,
 			daily_reg_date VARCHAR(16) NOT NULL DEFAULT '',
+			daily_act_count INT NOT NULL DEFAULT 0,
+			daily_act_date VARCHAR(16) NOT NULL DEFAULT '',
 			last_checked_at DATETIME NULL,
 			created_at %s,
 			updated_at %s
@@ -251,6 +253,8 @@ func initSchema(db *sql.DB, driver string) error {
 	ensureCol("muse_proxies", "activation_dead_streak", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
 	ensureCol("muse_proxies", "daily_reg_count", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
 	ensureCol("muse_proxies", "daily_reg_date", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
+	ensureCol("muse_proxies", "daily_act_count", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
+	ensureCol("muse_proxies", "daily_act_date", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
 
 	ensureCol("muse_accounts", "device_info_json", "TEXT", "LONGTEXT")
 	ensureCol("muse_accounts", "cookies_exp_json", "TEXT", "LONGTEXT")

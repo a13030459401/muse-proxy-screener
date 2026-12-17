@@ -77,6 +77,8 @@ type ProxyRecord struct {
 	ActivationDeadStreak int    `json:"activation_dead_streak"`
 	DailyRegCount        int    `json:"daily_reg_count"`
 	DailyRegDate         string `json:"daily_reg_date"`
+	DailyActCount        int    `json:"daily_act_count"`
+	DailyActDate         string `json:"daily_act_date"`
 	LastCheckedAt        string `json:"last_checked_at"`
 	CreatedAt            string `json:"created_at"`
 	UpdatedAt            string `json:"updated_at"`
@@ -127,6 +129,7 @@ type AccountListItem struct {
 	TOTPURL             string `json:"totp_url"`
 	HasWebCookies       bool   `json:"has_web_cookies"`
 	HasHatchSess        bool   `json:"has_hatch_sess"`
+	HasOneTap           bool   `json:"has_one_tap"`
 	WebCookiesLen       int    `json:"web_cookies_len"`
 	HasIOSKey           bool   `json:"has_ios_key"`
 	IOSKeyLen           int    `json:"ios_key_len"`
@@ -314,6 +317,10 @@ func Open(driver, dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := st.migrateV163Defaults(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -410,6 +417,8 @@ func (s *Store) ensureDefaultSettings() error {
 		"webhook_auto_register":           "true",
 		"webhook_auto_register_workers":   "2",
 		"webhook_daily_ip_limit":          "5",
+		"activation_same_country_only":    "true",
+		"activation_daily_ip_limit":       "3",
 		"max_concurrency":                 "2",
 		"github_workflow":                 "screen_proxies.yml",
 		"github_branch":                   "main",
@@ -505,6 +514,21 @@ func (s *Store) migrateV162Fixes() error {
 		  AND (keepalive_enabled <> 0 OR COALESCE(keepalive_status,'') <> 'stopped_dead')`)
 	_ = s.BackfillAccountCountriesFromProxies(false)
 	_ = s.SetSetting("migrated_defaults_v162", "1")
+	return nil
+}
+
+// migrateV163Defaults initializes v1.6.3 anti-ban activation defaults once on upgrade without overwriting user overrides.
+func (s *Store) migrateV163Defaults() error {
+	if v, ok := s.GetSetting("migrated_defaults_v163"); ok && v == "1" {
+		return nil
+	}
+	if _, ok := s.GetSetting("activation_same_country_only"); !ok {
+		_ = s.SetSetting("activation_same_country_only", "true")
+	}
+	if _, ok := s.GetSetting("activation_daily_ip_limit"); !ok {
+		_ = s.SetSetting("activation_daily_ip_limit", "3")
+	}
+	_ = s.SetSetting("migrated_defaults_v163", "1")
 	return nil
 }
 
@@ -930,7 +954,7 @@ func scanProxyRows(rows *sql.Rows) []ProxyRecord {
 			&p.ID, &p.DedupKey, &p.URI, &p.Protocol, &p.ExitIP, &p.CountryCode, &p.City, &p.ISP, &p.PTR,
 			&p.FraudScore, &p.FraudRisk, &p.LatencyMS, &p.Tier, &p.Source, &locked, &p.Remark, &p.LastError,
 			&p.SuccessCount, &p.FailCount, &p.RegSuccessCount, &p.WaitlistSuccessCount,
-			&p.ActivationDeadStreak, &p.DailyRegCount, &p.DailyRegDate,
+			&p.ActivationDeadStreak, &p.DailyRegCount, &p.DailyRegDate, &p.DailyActCount, &p.DailyActDate,
 			&p.LastCheckedAt, &p.CreatedAt, &p.UpdatedAt,
 		); err == nil {
 			p.LockedActivation = locked == 1
@@ -943,6 +967,7 @@ func scanProxyRows(rows *sql.Rows) []ProxyRecord {
 const proxySelectCols = `id, dedup_key, uri, protocol, exit_ip, country_code, city, isp, ptr, fraud_score, fraud_risk, latency_ms,
 	tier, source, locked_activation, remark, last_error, success_count, fail_count, reg_success_count, waitlist_success_count,
 	COALESCE(activation_dead_streak,0), COALESCE(daily_reg_count,0), COALESCE(daily_reg_date,''),
+	COALESCE(daily_act_count,0), COALESCE(daily_act_date,''),
 	COALESCE(last_checked_at,''), COALESCE(created_at,''), COALESCE(updated_at,'')`
 
 func (s *Store) ListProxies(tier string) ([]ProxyRecord, error) {
@@ -1012,7 +1037,7 @@ func (s *Store) GetProxyByID(id int64) (*ProxyRecord, error) {
 		&p.ID, &p.DedupKey, &p.URI, &p.Protocol, &p.ExitIP, &p.CountryCode, &p.City, &p.ISP, &p.PTR,
 		&p.FraudScore, &p.FraudRisk, &p.LatencyMS, &p.Tier, &p.Source, &locked, &p.Remark, &p.LastError,
 		&p.SuccessCount, &p.FailCount, &p.RegSuccessCount, &p.WaitlistSuccessCount,
-		&p.ActivationDeadStreak, &p.DailyRegCount, &p.DailyRegDate,
+		&p.ActivationDeadStreak, &p.DailyRegCount, &p.DailyRegDate, &p.DailyActCount, &p.DailyActDate,
 		&p.LastCheckedAt, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if err != nil {
@@ -1355,15 +1380,32 @@ func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountSta
 	}
 
 	if st == "live" {
+		today := time.Now().Format("2006-01-02")
 		if proxyID > 0 {
 			_, _ = s.DB.Exec(
-				`UPDATE muse_proxies SET success_count = success_count + 1, waitlist_success_count = waitlist_success_count + 1, activation_dead_streak = 0, last_checked_at = ?, updated_at = ? WHERE id = ?`,
-				now, now, proxyID,
+				`UPDATE muse_proxies
+				 SET success_count = success_count + 1,
+				     waitlist_success_count = waitlist_success_count + 1,
+				     activation_dead_streak = 0,
+				     daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 ELSE 1 END,
+				     daily_act_date = ?,
+				     last_checked_at = ?,
+				     updated_at = ?
+				 WHERE id = ?`,
+				today, today, now, now, proxyID,
 			)
 		} else if ip != "" {
 			_, _ = s.DB.Exec(
-				`UPDATE muse_proxies SET success_count = success_count + 1, waitlist_success_count = waitlist_success_count + 1, activation_dead_streak = 0, last_checked_at = ?, updated_at = ? WHERE exit_ip = ? AND tier = ?`,
-				now, now, ip, TierActivationOnly,
+				`UPDATE muse_proxies
+				 SET success_count = success_count + 1,
+				     waitlist_success_count = waitlist_success_count + 1,
+				     activation_dead_streak = 0,
+				     daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 ELSE 1 END,
+				     daily_act_date = ?,
+				     last_checked_at = ?,
+				     updated_at = ?
+				 WHERE exit_ip = ? AND tier = ?`,
+				today, today, now, now, ip, TierActivationOnly,
 			)
 		}
 		s.InvalidateSummaryCache()
@@ -1505,6 +1547,63 @@ func (s *Store) IncrementProxyDailyReg(proxyID int64, exitIP, today string) (int
 		}
 		var cnt int
 		_ = s.DB.QueryRow(`SELECT COALESCE(MAX(daily_reg_count),0) FROM muse_proxies WHERE exit_ip = ?`, ip).Scan(&cnt)
+		return cnt, nil
+	}
+	return 0, nil
+}
+
+// ProxyRemainingDailyActQuota returns how many activations remain today (CST date YYYY-MM-DD) for this proxy.
+// When maxPerDay <= 0, daily activation limit is disabled and a large quota is returned.
+func ProxyRemainingDailyActQuota(p ProxyRecord, maxPerDay int, today string) int {
+	if maxPerDay <= 0 {
+		return 999999
+	}
+	if today == "" {
+		today = time.Now().Format("2006-01-02")
+	}
+	if strings.TrimSpace(p.DailyActDate) != today {
+		return maxPerDay
+	}
+	rem := maxPerDay - p.DailyActCount
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// IncrementProxyDailyAct atomically increments today's activation counter for a proxy, resetting if date changed.
+func (s *Store) IncrementProxyDailyAct(proxyID int64, exitIP, today string) (int, error) {
+	if today == "" {
+		today = time.Now().Format("2006-01-02")
+	}
+	now := s.nowStr()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if proxyID > 0 {
+		_, err := s.DB.Exec(`UPDATE muse_proxies
+			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 ELSE 1 END,
+			    daily_act_date = ?,
+			    updated_at = ?
+			WHERE id = ?`, today, today, now, proxyID)
+		if err != nil {
+			return 0, err
+		}
+		var cnt int
+		_ = s.DB.QueryRow(`SELECT COALESCE(daily_act_count,0) FROM muse_proxies WHERE id = ?`, proxyID).Scan(&cnt)
+		return cnt, nil
+	}
+	ip := strings.TrimSpace(exitIP)
+	if ip != "" {
+		_, err := s.DB.Exec(`UPDATE muse_proxies
+			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 ELSE 1 END,
+			    daily_act_date = ?,
+			    updated_at = ?
+			WHERE exit_ip = ?`, today, today, now, ip)
+		if err != nil {
+			return 0, err
+		}
+		var cnt int
+		_ = s.DB.QueryRow(`SELECT COALESCE(MAX(daily_act_count),0) FROM muse_proxies WHERE exit_ip = ?`, ip).Scan(&cnt)
 		return cnt, nil
 	}
 	return 0, nil
@@ -2037,15 +2136,42 @@ func (s *Store) UpdateAccountKeepalive(id int64, enabled bool, incCount bool, st
 	return err
 }
 
-// UpdateAccountOriginalProxy manually reassigns an account's pinned original proxy/IP (used when an operator swaps a dead original proxy and resumes keepalive).
-func (s *Store) UpdateAccountOriginalProxy(id int64, proxyURI, exitIP string) error {
+// CountLiveAccountsByIP returns the number of live accounts currently pinned to each exit IP (effective original IP).
+func (s *Store) CountLiveAccountsByIP() map[string]int {
+	out := map[string]int{}
+	rows, err := s.DB.Query(`SELECT COALESCE(NULLIF(activation_ip,''), register_ip) AS ip, COUNT(1)
+		FROM muse_accounts
+		WHERE status = 'live' AND COALESCE(NULLIF(activation_ip,''), register_ip) <> ''
+		GROUP BY ip`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ip string
+		var cnt int
+		if rows.Scan(&ip, &cnt) == nil {
+			ip = strings.TrimSpace(ip)
+			if ip != "" {
+				out[ip] = cnt
+			}
+		}
+	}
+	return out
+}
+
+// UpdateAccountOriginalProxyWithCountry manually reassigns an account's pinned original proxy/IP and country code.
+func (s *Store) UpdateAccountOriginalProxyWithCountry(id int64, proxyURI, exitIP, countryCode string) error {
 	if id <= 0 {
 		return fmt.Errorf("invalid account id")
 	}
 	now := s.nowStr()
 	proxyURI = strings.TrimSpace(proxyURI)
 	exitIP = strings.TrimSpace(exitIP)
-	cc := s.LookupCachedIPCountry(exitIP)
+	cc := strings.ToUpper(strings.TrimSpace(countryCode))
+	if cc == "" && exitIP != "" {
+		cc = s.LookupCachedIPCountry(exitIP)
+	}
 	_, err := s.DB.Exec(`UPDATE muse_accounts SET
 		activation_proxy = ?,
 		activation_ip = CASE WHEN ? <> '' THEN ? ELSE activation_ip END,
@@ -2060,6 +2186,11 @@ func (s *Store) UpdateAccountOriginalProxy(id int64, proxyURI, exitIP string) er
 	)
 	s.InvalidateSummaryCache()
 	return err
+}
+
+// UpdateAccountOriginalProxy manually reassigns an account's pinned original proxy/IP (used when an operator swaps a dead original proxy and resumes keepalive).
+func (s *Store) UpdateAccountOriginalProxy(id int64, proxyURI, exitIP string) error {
+	return s.UpdateAccountOriginalProxyWithCountry(id, proxyURI, exitIP, "")
 }
 
 // UpdateAccountDeviceInfo persists the locked DeviceProfile JSON for an account.
@@ -2172,16 +2303,17 @@ func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus strin
 	}
 
 	hatchExpr := "CASE WHEN cookies LIKE '%hatch_sess=%' THEN 1 ELSE 0 END"
+	oneTapExpr := "CASE WHEN cookies LIKE '%__Host-hatch_one_tap=%' THEN 1 ELSE 0 END"
 	offset := (page - 1) * pageSize
 	selSQL := fmt.Sprintf(`SELECT id, email, password, totp_secret, totp_url,
-		LENGTH(TRIM(COALESCE(cookies, ''))), %s, LENGTH(TRIM(COALESCE(mobile_session, ''))),
+		LENGTH(TRIM(COALESCE(cookies, ''))), %s, %s, LENGTH(TRIM(COALESCE(mobile_session, ''))),
 		first_name, last_name, date_of_birth, status, status_detail, status_tag,
 		register_ip, activation_ip, COALESCE(register_country,''), COALESCE(activation_country,''),
 		vm_id, redeemed_invite_code, own_invite_code, account_id_meta,
 		COALESCE(device_info_json,''), COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0),
 		COALESCE(last_keepalive_at,''), COALESCE(keepalive_status,''), COALESCE(keepalive_note,''), COALESCE(keepalive_fail_streak,0),
 		COALESCE(created_at,''), COALESCE(updated_at,'')
-		FROM muse_accounts WHERE %s ORDER BY id DESC LIMIT ? OFFSET ?`, hatchExpr, whereSQL)
+		FROM muse_accounts WHERE %s ORDER BY id DESC LIMIT ? OFFSET ?`, hatchExpr, oneTapExpr, whereSQL)
 	qArgs := append(append([]any{}, args...), pageSize, offset)
 	rows, err := s.DB.Query(selSQL, qArgs...)
 	if err != nil {
@@ -2193,10 +2325,10 @@ func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus strin
 	ipSet := map[string]bool{}
 	for rows.Next() {
 		var a AccountListItem
-		var ckLen, hasHatchInt, msLen, kaEnInt int
+		var ckLen, hasHatchInt, hasOneTapInt, msLen, kaEnInt int
 		if err := rows.Scan(
 			&a.ID, &a.Email, &a.Password, &a.TOTPSecret, &a.TOTPURL,
-			&ckLen, &hasHatchInt, &msLen,
+			&ckLen, &hasHatchInt, &hasOneTapInt, &msLen,
 			&a.FirstName, &a.LastName, &a.DateOfBirth, &a.Status, &a.StatusDetail, &a.StatusTag,
 			&a.RegisterIP, &a.ActivationIP, &a.RegisterCountry, &a.ActivationCountry,
 			&a.VMID, &a.RedeemedInviteCode, &a.OwnInviteCode, &a.AccountIDMeta,
@@ -2207,6 +2339,7 @@ func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus strin
 			a.WebCookiesLen = ckLen
 			a.HasWebCookies = ckLen > 0
 			a.HasHatchSess = hasHatchInt == 1
+			a.HasOneTap = hasOneTapInt == 1
 			a.IOSKeyLen = msLen
 			a.HasIOSKey = msLen > 0
 			a.KeepaliveEnabled = kaEnInt == 1

@@ -716,3 +716,84 @@ func TestDeadAccountClassificationAndSessionProbe(t *testing.T) {
 		t.Fatalf("expected waitlisted -> waitlist, got cls=%+v retry=%v", cls, retry)
 	}
 }
+
+func TestV163MobileHeaderOrderMultiLocaleNamesAndDomains(t *testing.T) {
+	// 1. Mobile H2 header order sets PHeaderOrderKey & HeaderOrderKey without manual Accept-Encoding
+	for _, tc := range []struct {
+		platform   string
+		wantPHead0 string
+		wantPHead1 string
+		wantKey    string
+	}{
+		{ClientModeIOS, ":method", ":scheme", "x-hatch-region-hint"},
+		{ClientModeAndroid, ":method", ":authority", "x-android-id"},
+	} {
+		mc := &StefiMobileClient{
+			Platform:       tc.platform,
+			UserAgent:      "TestUA",
+			DeviceID:       "dev-1",
+			FamilyDeviceID: "FAM-1",
+			QPLJoinID:      "qpl-1",
+			Region:         "KR",
+			AndroidID:      "and-1",
+			AcceptLanguage: "ko-KR",
+		}
+		req, err := http.NewRequest("POST", "https://api.muse.ai/v1/test", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		for k, v := range mc.buildHeadersWithOpts(true, true, true, nil) {
+			req.Header.Set(k, v)
+		}
+		mc.applyMobileHeaderOrder(req)
+		if got := req.Header.Get("Accept-Encoding"); got != "" {
+			t.Fatalf("%s must not manually set Accept-Encoding (let fhttp auto-decompress), got %q", tc.platform, got)
+		}
+		pOrder := req.Header[http.PHeaderOrderKey]
+		if len(pOrder) != 4 || pOrder[0] != tc.wantPHead0 || pOrder[1] != tc.wantPHead1 {
+			t.Fatalf("%s unexpected PHeaderOrderKey: %v", tc.platform, pOrder)
+		}
+		hOrder := strings.Join(req.Header[http.HeaderOrderKey], ",")
+		if !strings.Contains(hOrder, "accept-encoding") || !strings.Contains(hOrder, tc.wantKey) {
+			t.Fatalf("%s missing expected HeaderOrderKey entries: %s", tc.platform, hOrder)
+		}
+	}
+
+	// 2. Multi-locale names produce distinct native names + pure lowercase ASCII pinyin/romanization
+	seenLocales := map[string]int{}
+	for _, lang := range []string{"ko-KR", "vi-VN", "th-TH", "es-MX", "ja-JP", "de-DE", "zh-TW", "en-US"} {
+		uniq := map[string]bool{}
+		for i := 0; i < 30; i++ {
+			fn, ln, fp, lp := RandomNameWithPinyin(lang)
+			if fn == "" || ln == "" || fp == "" || lp == "" {
+				t.Fatalf("empty name component for lang=%s: %q %q %q %q", lang, fn, ln, fp, lp)
+			}
+			if normFP := NormalizePinyinASCII(fp); normFP != fp || normFP == "" {
+				t.Fatalf("non-ASCII pinyin for lang=%s: %q (norm=%q)", lang, fp, normFP)
+			}
+			if normLP := NormalizePinyinASCII(lp); normLP != lp || normLP == "" {
+				t.Fatalf("non-ASCII pinyin for lang=%s: %q (norm=%q)", lang, lp, normLP)
+			}
+			uniq[fp+"_"+lp] = true
+		}
+		seenLocales[lang] = len(uniq)
+		if len(uniq) < 8 {
+			t.Fatalf("expected diverse name combinations for lang=%s, got only %d", lang, len(uniq))
+		}
+	}
+
+	// 3. Multi-domain rotation spreads generated emails across configured domains
+	eng := NewEngine(nil)
+	domainsSeen := map[string]bool{}
+	for i := 0; i < 40; i++ {
+		addr := eng.GenerateEmailFromName("d1.example.com, d2.example.org ; d3.example.net", "ko-KR", "minjun", "kim")
+		parts := strings.Split(addr, "@")
+		if len(parts) != 2 || parts[0] == "" {
+			t.Fatalf("invalid generated email: %q", addr)
+		}
+		domainsSeen[parts[1]] = true
+	}
+	if len(domainsSeen) < 2 {
+		t.Fatalf("expected multi-domain email rotation across d1/d2/d3, got %+v", domainsSeen)
+	}
+}

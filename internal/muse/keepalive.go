@@ -3,6 +3,7 @@ package muse
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -387,17 +388,26 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				}, nil
 			}
 
-			// Layer 2: VM Lease/Wake + DBLProvision on the exact locked device
-			if vms, vErr := mc.FetchVMs(); vErr == nil && vms != nil {
-				if eid := extractEnvID(vms); eid != "" {
-					_, _ = mc.EnableVM(eid)
-				}
-				if vid := extractVMID(vms); vid != "" {
-					acc.VMID = vid
+			// Layer 2: VM Lease/Wake (48h TTL -> wake when VMID missing or >=12h since last keepalive) + DBLProvision
+			needVMWake := strings.TrimSpace(acc.VMID) == ""
+			if !needVMWake {
+				lastKA, parseErr := time.ParseInLocation("2006-01-02 15:04:05", strings.TrimSpace(acc.LastKeepaliveAt), time.Local)
+				if parseErr != nil || time.Since(lastKA) >= 12*time.Hour {
+					needVMWake = true
 				}
 			}
-			if wokenID, wErr := mc.WakeVM(acc.VMID); wErr == nil && wokenID != "" {
-				acc.VMID = wokenID
+			if needVMWake {
+				if vms, vErr := mc.FetchVMs(); vErr == nil && vms != nil {
+					if eid := extractEnvID(vms); eid != "" {
+						_, _ = mc.EnableVM(eid)
+					}
+					if vid := extractVMID(vms); vid != "" {
+						acc.VMID = vid
+					}
+				}
+				if wokenID, wErr := mc.WakeVM(acc.VMID); wErr == nil && wokenID != "" {
+					acc.VMID = wokenID
+				}
 			}
 			if strings.TrimSpace(mc.DBLAccountCUID) == "" || strings.TrimSpace(mc.DBLNonce) == "" {
 				_, _ = mc.DBLProvision()
@@ -665,6 +675,465 @@ func (e *Engine) RescueSessionInvalidAccountWithSkip(ctx context.Context, accID 
 	if res != nil && res.Live {
 		_ = e.Store.UpdateAccountKeepalive(accID, true, false, "ok", "误杀抢救恢复为活号", 0, false)
 		e.log(logFn, "[误杀抢救] #%d %s 已恢复为活号", accID, res.Account.Email)
+	}
+	return res, nil
+}
+
+// SwapProxyCandidate describes a ranked healthy replacement proxy candidate for an account.
+type SwapProxyCandidate struct {
+	ProxyID     int64  `json:"proxy_id"`
+	URI         string `json:"uri"`
+	MaskedURI   string `json:"masked_uri"`
+	ExitIP      string `json:"exit_ip"`
+	CountryCode string `json:"country_code"`
+	Tier        string `json:"tier"`
+	FraudScore  int    `json:"fraud_score"`
+	LatencyMS   int    `json:"latency_ms"`
+	FailCount   int    `json:"fail_count"`
+	BoundLive   int    `json:"bound_live"`
+	SameCountry bool   `json:"same_country"`
+}
+
+// SwapProxyOptions controls auto vs manual replacement of an account's pinned original proxy.
+type SwapProxyOptions struct {
+	Mode              string // "auto" | "manual" (auto defaults to same-country pool pick)
+	ProxyID           int64
+	ProxyURI          string
+	ExitIP            string
+	AllowCrossCountry bool
+	SkipProbe         bool
+	VerifyNow         bool
+	ResumeKeepalive   *bool
+	MaxProbeAttempts  int
+	ExcludeProxyURIs  map[string]bool
+	ExcludeProxyIDs   map[int64]bool
+	ExcludeExitIPs    map[string]bool
+	LogFn             func(string)
+}
+
+// SwapProxyResult reports the replacement outcome and optional immediate keepalive verification result.
+type SwapProxyResult struct {
+	AccountID        int64  `json:"account_id"`
+	Email            string `json:"email"`
+	Mode             string `json:"mode"`
+	TargetCountry    string `json:"target_country"`
+	OldExitIP        string `json:"old_exit_ip"`
+	ProxyID          int64  `json:"proxy_id,omitempty"`
+	ProxyURI         string `json:"proxy_uri"`
+	ExitIP           string `json:"exit_ip"`
+	NewCountry       string `json:"new_country"`
+	KeepaliveEnabled bool   `json:"keepalive_enabled"`
+	KeepaliveStatus  string `json:"keepalive_status"`
+	Verified         bool   `json:"verified"`
+	VerifyOutcome    string `json:"verify_outcome,omitempty"`
+	VerifyDetail     string `json:"verify_detail,omitempty"`
+}
+
+func swapTierRank(tier string) int {
+	switch tier {
+	case store.TierActivationOnly:
+		return 0
+	case store.TierWaitlistOnly:
+		return 1
+	case store.TierCandidate:
+		return 2
+	default:
+		return 9
+	}
+}
+
+func effectiveAccountCurrentIP(acc *store.AccountRecord) string {
+	if acc == nil {
+		return ""
+	}
+	if ip := strings.TrimSpace(acc.ActivationIP); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(acc.RegisterIP)
+}
+
+// ListSwapProxyCandidates ranks healthy replacement proxies (activation_only then waitlist_only),
+// preferring same-country nodes with fewest bound live accounts, lowest fraud score, and lowest latency.
+func (e *Engine) ListSwapProxyCandidates(acc *store.AccountRecord, includeOtherCountries bool) (targetCountry string, candidates []SwapProxyCandidate, sameCount int, otherCount int, err error) {
+	if e == nil || e.Store == nil {
+		return "", nil, 0, 0, fmt.Errorf("store unavailable")
+	}
+	targetCountry = AccountTargetCountry(acc, e.Store)
+	curIP := effectiveAccountCurrentIP(acc)
+	curURI := ""
+	if acc != nil {
+		curURI = strings.TrimSpace(acc.ActivationProxy)
+		if curURI == "" {
+			curURI = strings.TrimSpace(acc.RegisterProxy)
+		}
+	}
+	liveCounts := e.Store.CountLiveAccountsByIP()
+
+	var pool []store.ProxyRecord
+	for _, tier := range []string{store.TierActivationOnly, store.TierWaitlistOnly} {
+		if list, lErr := e.Store.ListProxies(tier); lErr == nil {
+			pool = append(pool, list...)
+		}
+	}
+
+	seenURI := map[string]bool{}
+	var all []SwapProxyCandidate
+	for _, p := range pool {
+		u := strings.TrimSpace(p.URI)
+		if u == "" || strings.HasPrefix(u, "ip://") || seenURI[u] {
+			continue
+		}
+		if store.IsBlockedTier(p.Tier) || p.Tier == store.TierUnusable {
+			continue
+		}
+		if curURI != "" && u == curURI {
+			continue
+		}
+		eip := strings.TrimSpace(p.ExitIP)
+		if curIP != "" && eip != "" && strings.EqualFold(eip, curIP) {
+			continue
+		}
+		seenURI[u] = true
+		cc := strings.ToUpper(strings.TrimSpace(p.CountryCode))
+		if cc == "" && eip != "" {
+			cc = e.Store.LookupCachedIPCountry(eip)
+		}
+		same := targetCountry != "" && cc != "" && strings.EqualFold(cc, targetCountry)
+		if same {
+			sameCount++
+		} else {
+			otherCount++
+		}
+		all = append(all, SwapProxyCandidate{
+			ProxyID:     p.ID,
+			URI:         u,
+			MaskedURI:   mproxy.MaskProxyDisplay(u),
+			ExitIP:      eip,
+			CountryCode: cc,
+			Tier:        p.Tier,
+			FraudScore:  p.FraudScore,
+			LatencyMS:   p.LatencyMS,
+			FailCount:   p.FailCount,
+			BoundLive:   liveCounts[eip],
+			SameCountry: same,
+		})
+	}
+
+	fraudOf := func(c SwapProxyCandidate) int {
+		if c.FraudScore < 0 {
+			return 50
+		}
+		return c.FraudScore
+	}
+	latOf := func(c SwapProxyCandidate) int {
+		if c.LatencyMS <= 0 {
+			return 999999
+		}
+		return c.LatencyMS
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].SameCountry != all[j].SameCountry {
+			return all[i].SameCountry
+		}
+		ri, rj := swapTierRank(all[i].Tier), swapTierRank(all[j].Tier)
+		if ri != rj {
+			return ri < rj
+		}
+		if all[i].BoundLive != all[j].BoundLive {
+			return all[i].BoundLive < all[j].BoundLive
+		}
+		fi, fj := fraudOf(all[i]), fraudOf(all[j])
+		if fi != fj {
+			return fi < fj
+		}
+		if all[i].FailCount != all[j].FailCount {
+			return all[i].FailCount < all[j].FailCount
+		}
+		li, lj := latOf(all[i]), latOf(all[j])
+		if li != lj {
+			return li < lj
+		}
+		return all[i].ProxyID < all[j].ProxyID
+	})
+
+	if !includeOtherCountries && targetCountry != "" {
+		filtered := make([]SwapProxyCandidate, 0, sameCount)
+		for _, c := range all {
+			if c.SameCountry {
+				filtered = append(filtered, c)
+			}
+		}
+		return targetCountry, filtered, sameCount, otherCount, nil
+	}
+	return targetCountry, all, sameCount, otherCount, nil
+}
+
+func (e *Engine) probeSwapProxyCandidate(
+	ctx context.Context,
+	uri, targetCountry, oldIP string,
+	allowCrossCountry, allowSameIP bool,
+	blGuard map[string]bool,
+	timeoutSec int,
+) (*ExitIPInfo, error) {
+	if timeoutSec <= 0 {
+		timeoutSec = 12
+	}
+	pCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec+2)*time.Second)
+	defer cancel()
+
+	wc, err := NewClient(pCtx, uri, "safari260_ios", "auto", timeoutSec)
+	if err != nil {
+		return nil, fmt.Errorf("连接失败: %w", err)
+	}
+	defer wc.Close()
+
+	ipInfo, err := wc.InspectExitIP()
+	if err != nil || ipInfo == nil || strings.TrimSpace(ipInfo.IP) == "" {
+		if err == nil {
+			err = fmt.Errorf("未获取到出口 IP")
+		}
+		return nil, fmt.Errorf("探活失败: %w", err)
+	}
+	e.recordExitIPGeo(ipInfo)
+
+	actualIP := strings.TrimSpace(ipInfo.IP)
+	actualCC := strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+	if blGuard[actualIP] {
+		return nil, fmt.Errorf("出口 IP %s 处于黑名单或年龄验证隔离池", actualIP)
+	}
+	if ipInfo.Proxy {
+		return nil, fmt.Errorf("出口 IP %s (%s) 被风控库识别为 proxy=true", actualIP, actualCC)
+	}
+	if !allowSameIP && oldIP != "" && strings.EqualFold(actualIP, oldIP) {
+		return nil, fmt.Errorf("当前出口 IP %s 与原绑定 IP 一致，未能换成新 IP", actualIP)
+	}
+	if !allowCrossCountry && targetCountry != "" && actualCC != "" && !strings.EqualFold(actualCC, targetCountry) {
+		return nil, fmt.Errorf("实际出口国家 %s 与账号原国家 %s 不一致（防跨国封号拦截）", actualCC, targetCountry)
+	}
+	return ipInfo, nil
+}
+
+// SwapAccountOriginalProxy replaces an account's pinned original proxy using either automatic same-country
+// pool selection (default) or manual proxy ID/URI selection with live probe, blacklist, and country verification.
+func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts SwapProxyOptions) (*SwapProxyResult, error) {
+	if e == nil || e.Store == nil {
+		return nil, fmt.Errorf("engine store unavailable")
+	}
+	acc, err := e.Store.GetAccountByID(accID)
+	if err != nil {
+		return nil, fmt.Errorf("未找到账号 #%d", accID)
+	}
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		if opts.ProxyID > 0 || strings.TrimSpace(opts.ProxyURI) != "" {
+			mode = "manual"
+		} else {
+			mode = "auto"
+		}
+	}
+	if mode != "auto" && mode != "manual" {
+		return nil, fmt.Errorf("无效换IP模式 %q（仅支持 auto / manual）", mode)
+	}
+
+	targetCountry := AccountTargetCountry(acc, e.Store)
+	oldIP := effectiveAccountCurrentIP(acc)
+	blGuard := e.Store.GetBlacklistedIPSet()
+
+	var (
+		pickedID  int64
+		pickedURI string
+		finalIP   string
+		finalCC   string
+	)
+
+	if mode == "auto" {
+		if targetCountry == "" && !opts.AllowCrossCountry {
+			return nil, fmt.Errorf("账号 #%d 未知归属国家，请先执行「校准IP国家」、勾选跨国兜底，或改用手动模式指定代理", acc.ID)
+		}
+		_, cands, sameCnt, _, lErr := e.ListSwapProxyCandidates(acc, opts.AllowCrossCountry)
+		if lErr != nil {
+			return nil, lErr
+		}
+		if len(cands) == 0 {
+			if targetCountry != "" && !opts.AllowCrossCountry {
+				return nil, fmt.Errorf("代理池内暂无可用的 %s 同区健康候选节点 (activation_only / waitlist_only)", targetCountry)
+			}
+			return nil, fmt.Errorf("代理池内暂无可用的健康候选节点")
+		}
+
+		// Prefer un-excluded candidates first so batch swaps spread across distinct IPs,
+		// falling back to remaining candidates only if the pool has fewer nodes than accounts.
+		ordered := make([]SwapProxyCandidate, 0, len(cands))
+		var reused []SwapProxyCandidate
+		for _, c := range cands {
+			if blGuard[c.ExitIP] {
+				continue
+			}
+			if (opts.ExcludeProxyURIs != nil && opts.ExcludeProxyURIs[c.URI]) ||
+				(opts.ExcludeProxyIDs != nil && opts.ExcludeProxyIDs[c.ProxyID]) ||
+				(opts.ExcludeExitIPs != nil && c.ExitIP != "" && opts.ExcludeExitIPs[c.ExitIP]) {
+				reused = append(reused, c)
+				continue
+			}
+			ordered = append(ordered, c)
+		}
+		ordered = append(ordered, reused...)
+		if len(ordered) == 0 {
+			return nil, fmt.Errorf("同区候选节点均处于黑名单或无可拨号候选 (同区=%d)", sameCnt)
+		}
+
+		maxAttempts := opts.MaxProbeAttempts
+		if maxAttempts <= 0 {
+			maxAttempts = 6
+		}
+		if maxAttempts > len(ordered) {
+			maxAttempts = len(ordered)
+		}
+		var failMsgs []string
+		for i := 0; i < maxAttempts; i++ {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			cand := ordered[i]
+			ipInfo, pErr := e.probeSwapProxyCandidate(ctx, cand.URI, targetCountry, oldIP, opts.AllowCrossCountry, false, blGuard, 12)
+			if pErr != nil {
+				e.log(opts.LogFn, "[换IP] [自动探测 %d/%d] 代理 #%d (%s) 跳过: %v", i+1, maxAttempts, cand.ProxyID, cand.MaskedURI, pErr)
+				failMsgs = append(failMsgs, fmt.Sprintf("#%d(%s): %v", cand.ProxyID, cand.ExitIP, pErr))
+				continue
+			}
+			pickedID = cand.ProxyID
+			pickedURI = cand.URI
+			finalIP = strings.TrimSpace(ipInfo.IP)
+			finalCC = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+			if cand.ProxyID > 0 {
+				_ = e.Store.UpdateProxyProbeResult(cand.ProxyID, finalIP, finalCC, ipInfo.City, ipInfo.ISP, ipInfo.PTR, -1, "", cand.LatencyMS, "", "", true)
+			}
+			e.log(opts.LogFn, "[换IP] [自动同区命中] #%d %s 新代理 #%d 出口=%s (%s)", acc.ID, acc.Email, pickedID, finalIP, finalCC)
+			break
+		}
+		if pickedURI == "" {
+			lastReason := "候选探活全部失败"
+			if len(failMsgs) > 0 {
+				lastReason = strings.Join(failMsgs, "; ")
+			}
+			return nil, fmt.Errorf("自动挑选 %s 替换节点探测 %d 个均未通过: %s", targetCountry, maxAttempts, lastReason)
+		}
+	} else {
+		pickedID = opts.ProxyID
+		pickedURI = strings.TrimSpace(opts.ProxyURI)
+		finalIP = strings.TrimSpace(opts.ExitIP)
+		storedCC := ""
+		if pickedID > 0 {
+			p, pErr := e.Store.GetProxyByID(pickedID)
+			if pErr != nil {
+				return nil, fmt.Errorf("未找到代理 #%d", pickedID)
+			}
+			if store.IsBlockedTier(p.Tier) {
+				return nil, fmt.Errorf("代理 #%d 处于隔离/黑名单 (%s)，禁止绑定", p.ID, p.Tier)
+			}
+			pickedURI = strings.TrimSpace(p.URI)
+			if finalIP == "" {
+				finalIP = strings.TrimSpace(p.ExitIP)
+			}
+			storedCC = strings.ToUpper(strings.TrimSpace(p.CountryCode))
+		}
+		if pickedURI == "" {
+			return nil, fmt.Errorf("手动换IP需填写代理 URI 或选择代理池节点")
+		}
+		if finalIP != "" && blGuard[finalIP] {
+			return nil, fmt.Errorf("目标 IP %s 处于黑名单或年龄验证隔离池，禁止绑定", finalIP)
+		}
+		if opts.SkipProbe {
+			if storedCC == "" && finalIP != "" {
+				storedCC = e.Store.LookupCachedIPCountry(finalIP)
+			}
+			if !opts.AllowCrossCountry && targetCountry != "" && storedCC != "" && !strings.EqualFold(storedCC, targetCountry) {
+				return nil, fmt.Errorf("目标代理国家 %s 与账号原国家 %s 不一致，请勾选「允许跨国」确认或选择同区节点", storedCC, targetCountry)
+			}
+			finalCC = storedCC
+		} else {
+			ipInfo, pErr := e.probeSwapProxyCandidate(ctx, pickedURI, targetCountry, oldIP, opts.AllowCrossCountry, true, blGuard, 15)
+			if pErr != nil {
+				return nil, fmt.Errorf("手动节点探活校验未通过: %w", pErr)
+			}
+			finalIP = strings.TrimSpace(ipInfo.IP)
+			finalCC = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+			if pickedID > 0 {
+				_ = e.Store.UpdateProxyProbeResult(pickedID, finalIP, finalCC, ipInfo.City, ipInfo.ISP, ipInfo.PTR, -1, "", 0, "", "", true)
+			}
+		}
+	}
+
+	if finalCC == "" && finalIP != "" {
+		finalCC = e.Store.LookupCachedIPCountry(finalIP)
+	}
+	if err := e.Store.UpdateAccountOriginalProxyWithCountry(acc.ID, pickedURI, finalIP, finalCC); err != nil {
+		return nil, err
+	}
+
+	var (
+		nextEnabled bool
+		nextStatus  string
+		note        string
+	)
+	modeLabel := "自动同区"
+	if mode == "manual" {
+		modeLabel = "手动"
+	}
+	if acc.Status == StatusDeadCheckpoint || acc.Status == StatusDeadAgeVerification {
+		nextEnabled = false
+		nextStatus = "stopped_dead"
+		note = fmt.Sprintf("死号禁止启用保活（已%s绑定代理 IP=%s %s）", modeLabel, finalIP, finalCC)
+	} else {
+		globalAuto := e.Store.GetSettingDefault("keepalive_enabled", "false") == "true"
+		nextEnabled = globalAuto && acc.Status == StatusLive
+		if opts.ResumeKeepalive != nil && acc.Status == StatusLive {
+			nextEnabled = *opts.ResumeKeepalive
+		}
+		if acc.Status != StatusLive {
+			nextEnabled = false
+			nextStatus = "paused"
+		} else {
+			nextStatus = "idle"
+		}
+		note = fmt.Sprintf("已%s更换原IP为 %s (%s)", modeLabel, finalIP, finalCC)
+		if opts.AllowCrossCountry && targetCountry != "" && finalCC != "" && !strings.EqualFold(finalCC, targetCountry) {
+			note += fmt.Sprintf(" [跨国 %s->%s]", targetCountry, finalCC)
+		}
+	}
+	_ = e.Store.UpdateAccountKeepalive(acc.ID, nextEnabled, false, nextStatus, note, 0, false)
+
+	res := &SwapProxyResult{
+		AccountID:        acc.ID,
+		Email:            acc.Email,
+		Mode:             mode,
+		TargetCountry:    targetCountry,
+		OldExitIP:        oldIP,
+		ProxyID:          pickedID,
+		ProxyURI:         mproxy.MaskProxyDisplay(pickedURI),
+		ExitIP:           finalIP,
+		NewCountry:       finalCC,
+		KeepaliveEnabled: nextEnabled,
+		KeepaliveStatus:  nextStatus,
+	}
+
+	if opts.VerifyNow && acc.Status == StatusLive {
+		kaRes, kaErr := e.KeepaliveAccount(ctx, acc.ID, KeepaliveOptions{
+			Force: true,
+			LogFn: opts.LogFn,
+		})
+		res.Verified = true
+		if kaErr != nil {
+			res.VerifyOutcome = "error"
+			res.VerifyDetail = kaErr.Error()
+		} else if kaRes != nil {
+			res.VerifyOutcome = kaRes.Outcome
+			res.VerifyDetail = kaRes.Detail
+			if freshAcc, gErr := e.Store.GetAccountByID(acc.ID); gErr == nil && freshAcc != nil {
+				res.KeepaliveEnabled = freshAcc.KeepaliveEnabled
+				res.KeepaliveStatus = freshAcc.KeepaliveStatus
+			}
+		}
 	}
 	return res, nil
 }

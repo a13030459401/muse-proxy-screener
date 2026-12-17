@@ -28,6 +28,7 @@ type Engine struct {
 
 	actRotMu         sync.Mutex
 	actUseCount      map[int64]int
+	actDailyUsed     map[string]int
 	actLastFirstID   int64
 	actCooldownUntil map[int64]time.Time
 	actFailStreak    map[int64]int
@@ -38,6 +39,7 @@ func NewEngine(st *store.Store) *Engine {
 	return &Engine{
 		Store:            st,
 		actUseCount:      map[int64]int{},
+		actDailyUsed:     map[string]int{},
 		actCooldownUntil: map[int64]time.Time{},
 		actFailStreak:    map[int64]int{},
 	}
@@ -61,6 +63,9 @@ func (e *Engine) waitOTPSendSlot(ctx context.Context) error {
 func (e *Engine) ensureActivationMapsLocked() {
 	if e.actUseCount == nil {
 		e.actUseCount = map[int64]int{}
+	}
+	if e.actDailyUsed == nil {
+		e.actDailyUsed = map[string]int{}
 	}
 	if e.actCooldownUntil == nil {
 		e.actCooldownUntil = map[int64]time.Time{}
@@ -199,6 +204,140 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 	return out
 }
 
+func (e *Engine) activationPolicySettings() (sameCountryOnly bool, maxDailyAct int) {
+	sameCountryOnly = true
+	maxDailyAct = 3
+	if e == nil || e.Store == nil {
+		return sameCountryOnly, maxDailyAct
+	}
+	sameCountryOnly = e.Store.GetSettingDefault("activation_same_country_only", "true") == "true"
+	raw := strings.TrimSpace(e.Store.GetSettingDefault("activation_daily_ip_limit", "3"))
+	if raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n <= 0 {
+				maxDailyAct = 0
+			} else {
+				maxDailyAct = n
+			}
+		}
+	}
+	return sameCountryOnly, maxDailyAct
+}
+
+func (e *Engine) effectiveProxyDailyActRem(p store.ProxyRecord, maxDailyAct int, today string) int {
+	if maxDailyAct <= 0 {
+		return 999999
+	}
+	if today == "" {
+		today = time.Now().Format("2006-01-02")
+	}
+	dbRem := store.ProxyRemainingDailyActQuota(p, maxDailyAct, today)
+	e.actRotMu.Lock()
+	memUsed := 0
+	if e.actDailyUsed != nil && p.ID > 0 {
+		memUsed = e.actDailyUsed[today+"#"+strconv.FormatInt(p.ID, 10)]
+	}
+	e.actRotMu.Unlock()
+	dbUsed := 0
+	if strings.TrimSpace(p.DailyActDate) == today {
+		dbUsed = p.DailyActCount
+	}
+	effectiveUsed := dbUsed
+	if memUsed > effectiveUsed {
+		effectiveUsed = memUsed
+	}
+	rem := maxDailyAct - effectiveUsed
+	if rem < dbRem {
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+	return dbRem
+}
+
+// FilterActivationProxies filters activation_only candidates by same-country policy and daily activation quota,
+// then applies OrderActivationProxies load-balanced rotation.
+func (e *Engine) FilterActivationProxies(list []store.ProxyRecord, targetCountry string, sameCountryOnly bool, maxDailyAct int, today string) (ordered []store.ProxyRecord, skippedCrossCountry int, skippedQuota int) {
+	if len(list) == 0 {
+		return nil, 0, 0
+	}
+	if today == "" {
+		today = time.Now().Format("2006-01-02")
+	}
+	target := strings.ToUpper(strings.TrimSpace(targetCountry))
+	quotaOK := make([]store.ProxyRecord, 0, len(list))
+	for _, p := range list {
+		if store.IsBlockedTier(p.Tier) || p.Tier == store.TierUnusable {
+			continue
+		}
+		if maxDailyAct > 0 && e.effectiveProxyDailyActRem(p, maxDailyAct, today) <= 0 {
+			skippedQuota++
+			continue
+		}
+		quotaOK = append(quotaOK, p)
+	}
+	if target == "" {
+		return e.OrderActivationProxies(quotaOK), 0, skippedQuota
+	}
+	sameCC := make([]store.ProxyRecord, 0, len(quotaOK))
+	otherCC := make([]store.ProxyRecord, 0)
+	for _, p := range quotaOK {
+		if strings.EqualFold(strings.TrimSpace(p.CountryCode), target) {
+			sameCC = append(sameCC, p)
+		} else {
+			otherCC = append(otherCC, p)
+		}
+	}
+	if sameCountryOnly {
+		return e.OrderActivationProxies(sameCC), len(otherCC), skippedQuota
+	}
+	orderedSame := e.OrderActivationProxies(sameCC)
+	orderedOther := e.OrderActivationProxies(otherCC)
+	out := make([]store.ProxyRecord, 0, len(orderedSame)+len(orderedOther))
+	out = append(out, orderedSame...)
+	out = append(out, orderedOther...)
+	return out, 0, skippedQuota
+}
+
+// AccountTargetCountry resolves the effective country code of an account, preferring its real locked device_region
+// (while ignoring legacy US/en-US placeholders when explicit country fields specify another region).
+func AccountTargetCountry(acc *store.AccountRecord, st *store.Store) string {
+	if acc == nil {
+		return ""
+	}
+	rc := strings.ToUpper(strings.TrimSpace(acc.RegisterCountry))
+	ac := strings.ToUpper(strings.TrimSpace(acc.ActivationCountry))
+	dr, dl := store.ParseDeviceRegionAndLangJSON(acc.DeviceInfoJSON)
+	dr = strings.ToUpper(strings.TrimSpace(dr))
+	dl = strings.TrimSpace(dl)
+	if dr != "" {
+		isLegacyPlaceholderUS := dr == "US" && (dl == "" || dl == "en-US") && ((rc != "" && rc != "US") || (ac != "" && ac != "US"))
+		if !isLegacyPlaceholderUS {
+			return dr
+		}
+	}
+	if ac != "" {
+		return ac
+	}
+	if rc != "" {
+		return rc
+	}
+	if st != nil {
+		if acc.ActivationIP != "" {
+			if c := st.LookupCachedIPCountry(acc.ActivationIP); c != "" {
+				return c
+			}
+		}
+		if acc.RegisterIP != "" {
+			if c := st.LookupCachedIPCountry(acc.RegisterIP); c != "" {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
 func (e *Engine) markActivationProxyTried(proxyID int64, exitIP string, activated bool) {
 	if activated {
 		e.markActivationProxyOutcome(proxyID, exitIP, StatusLive, nil)
@@ -209,12 +348,14 @@ func (e *Engine) markActivationProxyTried(proxyID int64, exitIP string, activate
 
 func (e *Engine) markActivationProxyOutcome(proxyID int64, exitIP, accountStatus string, logFn func(string)) bool {
 	if proxyID > 0 {
+		today := time.Now().Format("2006-01-02")
 		e.actRotMu.Lock()
-		if e.actUseCount == nil {
-			e.actUseCount = map[int64]int{}
-		}
+		e.ensureActivationMapsLocked()
 		e.actUseCount[proxyID]++
 		e.actLastFirstID = proxyID
+		if accountStatus == StatusLive {
+			e.actDailyUsed[today+"#"+strconv.FormatInt(proxyID, 10)]++
+		}
 		e.actRotMu.Unlock()
 	}
 	if e.Store == nil {
@@ -352,8 +493,31 @@ var (
 	dePrefixes = []string{"lukas", "leon", "finn", "jonas", "felix", "paul", "hannah", "mia", "anna", "lena", "max", "ben", "tim", "marie", "sofia"}
 )
 
+func pickMailDomain(raw string) string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	domains := make([]string, 0, len(fields))
+	for _, f := range fields {
+		d := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(f), "@")))
+		if d != "" {
+			domains = append(domains, d)
+		}
+	}
+	if len(domains) == 0 {
+		return ""
+	}
+	if len(domains) == 1 {
+		return domains[0]
+	}
+	return domains[rand.Intn(len(domains))]
+}
+
 func (e *Engine) GenerateRandomEmail(domain, lang string) string {
-	domain = strings.TrimSpace(strings.TrimPrefix(domain, "@"))
+	dom := pickMailDomain(domain)
+	if dom == "" {
+		dom = strings.TrimSpace(strings.TrimPrefix(domain, "@"))
+	}
 	pool := enPrefixes
 	low := strings.ToLower(lang)
 	if strings.HasPrefix(low, "ja") {
@@ -364,37 +528,41 @@ func (e *Engine) GenerateRandomEmail(domain, lang string) string {
 	for i := 0; i < 30; i++ {
 		p := pool[rand.Intn(len(pool))]
 		num := 1000 + rand.Intn(900000)
-		addr := fmt.Sprintf("%s%d@%s", p, num, domain)
+		addr := fmt.Sprintf("%s%d@%s", p, num, dom)
 		if e.Store == nil || !e.Store.AccountExists(addr) {
 			return addr
 		}
 	}
-	return fmt.Sprintf("u%d@%s", time.Now().UnixNano()%100000000, domain)
+	return fmt.Sprintf("u%d@%s", time.Now().UnixNano()%100000000, dom)
 }
 
-// GenerateEmailFromName generates an email local-part from the account name's pinyin/romaji plus random digits.
+// GenerateEmailFromName generates an email local-part from the account name's pinyin/romaji plus varied separators and digits,
+// rotating across comma-separated mail domains when configured.
 func (e *Engine) GenerateEmailFromName(domain, lang, firstPinyin, lastPinyin string) string {
-	domain = strings.TrimSpace(strings.TrimPrefix(domain, "@"))
+	dom := pickMailDomain(domain)
+	if dom == "" {
+		return e.GenerateRandomEmail(domain, lang)
+	}
 	fp := NormalizePinyinASCII(firstPinyin)
 	lp := NormalizePinyinASCII(lastPinyin)
 	low := strings.ToLower(lang)
 	var base string
-	if strings.HasPrefix(low, "ja") || strings.HasPrefix(low, "zh") {
+	if strings.HasPrefix(low, "ja") || strings.HasPrefix(low, "zh") || strings.HasPrefix(low, "ko") || strings.HasPrefix(low, "vi") {
 		base = lp + fp
 	} else {
 		base = fp + lp
 	}
 	if base == "" {
-		return e.GenerateRandomEmail(domain, lang)
+		return e.GenerateRandomEmail(dom, lang)
 	}
 	for i := 0; i < 30; i++ {
-		num := 100 + rand.Intn(9900)
-		addr := fmt.Sprintf("%s%d@%s", base, num, domain)
+		num := 100 + rand.Intn(99900)
+		addr := fmt.Sprintf("%s%d@%s", base, num, dom)
 		if e.Store == nil || !e.Store.AccountExists(addr) {
 			return addr
 		}
 	}
-	return fmt.Sprintf("%s%d@%s", base, time.Now().UnixNano()%1000000, domain)
+	return fmt.Sprintf("%s%d@%s", base, time.Now().UnixNano()%1000000, dom)
 }
 
 type ProbeResult struct {
@@ -1497,6 +1665,14 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 	modeTag string,
 ) mobileActivationEval {
 	ev := mobileActivationEval{ExitIP: exitIP, ProxyURI: proxyURI}
+	sameCountryOnly, maxDailyAct := e.activationPolicySettings()
+	targetCountry := ""
+	if c != nil {
+		targetCountry = strings.ToUpper(strings.TrimSpace(c.Region))
+	}
+	if targetCountry == "" && e != nil && e.Store != nil && exitIP != "" {
+		targetCountry = e.Store.LookupCachedIPCountry(exitIP)
+	}
 	// Run ActivateAndRedeem without inviteCode first so pre-wake VM on has_hatch_access=false runs automatically.
 	actRes := c.ActivateAndRedeem("")
 	if actRes.PreWakeAttempted {
@@ -1589,7 +1765,7 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 						if retries <= 0 {
 							retries = 5
 						}
-						sw := e.retryMobileWaitlistWithProxySwitch(ctx, c, proxyURI, fallbacks, retries, allowActivationIP, logFn, modeTag)
+						sw := e.retryMobileWaitlistWithProxySwitch(ctx, c, proxyURI, fallbacks, retries, allowActivationIP, targetCountry, sameCountryOnly, logFn, modeTag)
 						if sw.ok {
 							ev.SwitchedClient = sw.client
 							if sw.exitIP != "" {
@@ -1623,7 +1799,12 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 	}
 	if !ev.Live && !ev.AgeRequired && ev.ChkType == "" && e.Store.GetSettingDefault("auto_refresh_waitlist_activation_ip", "true") == "true" {
 		if rawActProxies, err := e.Store.ListProxies(store.TierActivationOnly); err == nil && len(rawActProxies) > 0 {
-			actProxies := e.OrderActivationProxies(rawActProxies)
+			actProxies, skipCC, skipQ := e.FilterActivationProxies(rawActProxies, targetCountry, sameCountryOnly, maxDailyAct, time.Now().Format("2006-01-02"))
+			if len(actProxies) == 0 {
+				e.log(logFn, "[%s] [激活IP刷新] 无符合条件的激活节点 (目标国家=%s, 仅同国=%v, 日上限=%d, 跳过跨国=%d, 跳过满额=%d)，保持等待名单防止跨国/超载封号",
+					modeTag, targetCountry, sameCountryOnly, maxDailyAct, skipCC, skipQ)
+				return ev
+			}
 			rotateAll := e.Store.GetSettingDefault("rotate_activation_proxies", "true") == "true"
 			blGuard := e.Store.GetBlacklistedIPSet()
 			baseClient := c
@@ -1670,6 +1851,11 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 				}
 				e.recordExitIPGeo(ipInfo)
 				if blGuard[ipInfo.IP] || ipInfo.Proxy {
+					alt.Close()
+					continue
+				}
+				if sameCountryOnly && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+					e.log(logFn, "[%s] [激活IP刷新] 代理 #%d 实际出口国家=%s 与账号注册国家=%s 不一致，跳过防止跨国封号", modeTag, ap.ID, ipInfo.CountryCode, targetCountry)
 					alt.Close()
 					continue
 				}
@@ -1736,6 +1922,8 @@ func (e *Engine) retryMobileWaitlistWithProxySwitch(
 	fallbacks []store.ProxyRecord,
 	maxRetries int,
 	allowActivationIP bool,
+	targetCountry string,
+	sameCountryOnly bool,
 	logFn func(string),
 	modeTag string,
 ) mobileWaitlistSwitchResult {
@@ -1763,6 +1951,9 @@ func (e *Engine) retryMobileWaitlistWithProxySwitch(
 		if store.IsBlockedTier(fb.Tier) || blGuard[fb.ExitIP] {
 			continue
 		}
+		if sameCountryOnly && targetCountry != "" && fb.CountryCode != "" && !strings.EqualFold(fb.CountryCode, targetCountry) {
+			continue
+		}
 		attempts++
 		e.log(logFn, "[%s] [等待名单-切IP重试 %d/%d] 切换备用代理 #%d (%s)", modeTag, attempts, maxRetries, fb.ID, mproxy.MaskProxyDisplay(fb.URI))
 		alt, err := NewStefiMobileClientFromSession(ctx, sess, fb.URI, base.Profile, base.Lang, 35)
@@ -1780,6 +1971,11 @@ func (e *Engine) retryMobileWaitlistWithProxySwitch(
 			continue
 		}
 		if blGuard[ipInfo.IP] || ipInfo.Proxy {
+			alt.Close()
+			continue
+		}
+		if sameCountryOnly && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+			e.log(logFn, "[%s] [等待名单-切IP重试] 备用代理 #%d 实际出口国家=%s 与原国家=%s 不一致，跳过", modeTag, fb.ID, ipInfo.CountryCode, targetCountry)
 			alt.Close()
 			continue
 		}
@@ -1967,32 +2163,6 @@ func (e *Engine) completeLiveMobileAccount(ctx context.Context, c *StefiMobileCl
 	}
 
 	hasWebSess := activeClient != nil && HasWebSessionCookies(activeClient.ExportCookiesHeader())
-	if !hasWebSess && strings.TrimSpace(c.FRLAccessToken) != "" && !HasWebSessionCookies(acc.Cookies) {
-		if activeClient == nil {
-			if tmpWC, wcErr := c.CompanionWebClient(ctx); wcErr == nil {
-				wc = tmpWC
-				activeClient = wc
-			}
-		}
-		if activeClient != nil {
-			if bootURL, bErr := activeClient.BootstrapAuthMeta(c.FRLAccessToken); bErr == nil {
-				_, _ = activeClient.SaveAccount(bootURL)
-				hdr, exps := activeClient.ExportCookiesWithExpiry()
-				if HasWebSessionCookies(hdr) {
-					hasWebSess = true
-					acc.Cookies = hdr
-					if expRaw := ExportCookiesExpJSON(exps); expRaw != "" {
-						acc.CookiesExpJSON = expRaw
-					}
-					if acc.AccountIDMeta == "" && activeClient.AccountID != "" {
-						acc.AccountIDMeta = activeClient.AccountID
-					}
-					e.log(opt.LogFn, "[%s] [Web-Cookies] 已同步导出 hatch_sess Cookie", modeTag)
-					saveProgress()
-				}
-			}
-		}
-	}
 
 	if hasWebSess {
 		if acc.VMID == "" {
@@ -2062,7 +2232,7 @@ func (e *Engine) completeLiveMobileAccount(ctx context.Context, c *StefiMobileCl
 		if locale := e.Store.GetSettingDefault("default_ui_locale", "zh_CN"); locale != "" && hasWebSess {
 			activeClient.SetUILocale(locale)
 		}
-		if hdr, exps := activeClient.ExportCookiesWithExpiry(); hdr != "" && (HasWebSessionCookies(hdr) || strings.TrimSpace(acc.Cookies) == "") {
+		if hdr, exps := activeClient.ExportCookiesWithExpiry(); HasWebSessionCookies(hdr) {
 			acc.Cookies = hdr
 			if expRaw := ExportCookiesExpJSON(exps); expRaw != "" {
 				acc.CookiesExpJSON = expRaw
@@ -2385,7 +2555,14 @@ func (e *Engine) ResolveRecheckProxies(acc *store.AccountRecord, opts RecheckOpt
 	if err != nil || len(list) == 0 {
 		return nil, fmt.Errorf("激活专用代理池 (activation_only) 为空，请先将确认可激活的 IP 归类到激活专用池")
 	}
-	return e.OrderActivationProxies(list), nil
+	sameCountryOnly, maxDailyAct := e.activationPolicySettings()
+	targetCountry := AccountTargetCountry(acc, e.Store)
+	ordered, skipCC, skipQ := e.FilterActivationProxies(list, targetCountry, sameCountryOnly, maxDailyAct, time.Now().Format("2006-01-02"))
+	if len(ordered) == 0 {
+		return nil, fmt.Errorf("无符合条件的同国激活专用代理 (目标国家=%s, 仅同国=%v, 日上限=%d, 跳过跨国=%d, 跳过今日满额=%d)",
+			targetCountry, sameCountryOnly, maxDailyAct, skipCC, skipQ)
+	}
+	return ordered, nil
 }
 
 // RecheckWaitlistAccount uses ONLY activation_only proxies to recheck and activate a waitlist/pending account.
@@ -2440,6 +2617,8 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 	if err != nil {
 		return nil, err
 	}
+	targetCountry := AccountTargetCountry(acc, e.Store)
+	sameCountryOnly, _ := e.activationPolicySettings()
 
 	enable2FA := e.Store.GetSettingDefault("enable_2fa", "false") == "true"
 	setPwd := e.Store.GetSettingDefault("set_password_after_activation", "false") == "true"
@@ -2500,10 +2679,17 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 				e.clearActivationDialFailure(p.ID)
 			}
 			e.recordExitIPGeo(ipInfo)
-			attempted = true
-			if opts.UseOriginalIP && strings.TrimSpace(acc.RegisterIP) != "" && ipInfo.IP != "" && !strings.EqualFold(ipInfo.IP, strings.TrimSpace(acc.RegisterIP)) {
-				e.log(logFn, "[%s] [提示] 原代理当前出口IP=%s 与注册原IP=%s 不一致（动态IP漂移），继续复核", modeTag, ipInfo.IP, acc.RegisterIP)
+			if opts.UseOriginalIP && opts.ExplicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+				mc.Close()
+				e.log(logFn, "[%s] [原IP漂移拦截] 原代理 %s 当前出口IP=%s 与原IP (%s) 不一致，拒绝切IP复核", modeTag, mproxy.MaskProxyDisplay(p.URI), ipInfo.IP, expectedAccountOriginalIP(acc))
+				continue
 			}
+			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && sameCountryOnly && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+				mc.Close()
+				e.log(logFn, "[%s] [同国激活拦截] 代理 #%d 出口国家=%s 与账号目标国家=%s 不一致，跳过防止跨国封号", modeTag, p.ID, ipInfo.CountryCode, targetCountry)
+				continue
+			}
+			attempted = true
 			if !mc.DeviceLocked && ipInfo.CountryCode != "" {
 				mc.SetLang(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
 			}
@@ -2695,10 +2881,17 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			e.clearActivationDialFailure(p.ID)
 		}
 		e.recordExitIPGeo(ipInfo)
-		attempted = true
-		if opts.UseOriginalIP && strings.TrimSpace(acc.RegisterIP) != "" && ipInfo.IP != "" && !strings.EqualFold(ipInfo.IP, strings.TrimSpace(acc.RegisterIP)) {
-			e.log(logFn, "[提示] 原代理当前出口IP=%s 与注册原IP=%s 不一致（动态IP漂移），继续复核", ipInfo.IP, acc.RegisterIP)
+		if opts.UseOriginalIP && opts.ExplicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+			c.Close()
+			e.log(logFn, "[原IP漂移拦截] 原代理 %s 当前出口IP=%s 与原IP (%s) 不一致，拒绝切IP复核", mproxy.MaskProxyDisplay(p.URI), ipInfo.IP, expectedAccountOriginalIP(acc))
+			continue
 		}
+		if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && sameCountryOnly && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+			c.Close()
+			e.log(logFn, "[同国激活拦截] 代理 #%d 出口国家=%s 与账号目标国家=%s 不一致，跳过防止跨国封号", p.ID, ipInfo.CountryCode, targetCountry)
+			continue
+		}
+		attempted = true
 		if ipInfo.CountryCode != "" {
 			c.SetLangWithRegion(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
 		}
@@ -3844,17 +4037,18 @@ func (e *Engine) retryWaitlistWithProxySwitch(
 	return out
 }
 
-// SyncWebOptions configures proxy strictness and batch dead-proxy skipping when exchanging Web Cookies.
+// SyncWebOptions configures proxy strictness, renewal mode, and batch dead-proxy skipping when exchanging Web Cookies.
 type SyncWebOptions struct {
 	ExplicitProxyID int64
 	UseOriginalIP   bool
+	SilentOnly      bool
 	SkipProxyURIs   *sync.Map
 	LogFn           func(string)
 }
 
 // SyncWebCookies exchanges an iOS/Android mobile_session or email credentials into Web hatch_sess cookies via CompanionWebClient.
-// Proxy fallback only advances on proxy dial/IP-probe/network failures; on the first healthy proxy it tries FRL bootstrap,
-// One-Tap renewal (when __Host-hatch_one_tap exists), or genuine Web muse.ai login (fail-fast on bad password) + harvests /api/session.
+// Proxy fallback only advances on proxy dial/IP-probe/network failures; on the first healthy proxy it renews One-Tap
+// (when __Host-hatch_one_tap exists) or performs genuine Web muse.ai login + harvests /api/session.
 func (e *Engine) SyncWebCookies(ctx context.Context, accID, explicitProxyID int64, logFn func(string)) (*store.AccountRecord, error) {
 	return e.SyncWebCookiesWithOptions(ctx, accID, SyncWebOptions{
 		ExplicitProxyID: explicitProxyID,
@@ -3863,7 +4057,7 @@ func (e *Engine) SyncWebCookies(ctx context.Context, accID, explicitProxyID int6
 	})
 }
 
-// SyncWebCookiesWithOptions exchanges mobile credentials into Web hatch_sess cookies with configurable original-IP enforcement.
+// SyncWebCookiesWithOptions renews Web cookies silently (One-Tap / existing session) or executes full Web re-login.
 func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opts SyncWebOptions) (*store.AccountRecord, error) {
 	logFn := opts.LogFn
 	acc, err := e.Store.GetAccountByID(accID)
@@ -3872,6 +4066,10 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 	}
 	if strings.TrimSpace(acc.Email) == "" {
 		return nil, fmt.Errorf("账号 #%d 缺少邮箱，无法换取 Web-Cookies", accID)
+	}
+	hasExistingWeb := HasWebSessionCookies(acc.Cookies) || HasOneTapCookie(acc.Cookies)
+	if opts.SilentOnly && !hasExistingWeb {
+		return nil, fmt.Errorf("账号 %s 仅有 iOS-Key 或裸辅助Cookie（无 hatch_sess / __Host-hatch_one_tap），无法免登续签；纯 iOS 账号无法协议转换 Web CK，建议直接使用 iOS-Key 或显式选择「Web重登取CK」", acc.Email)
 	}
 	mobSess, hasMob := e.resolveMobileSessionAndDevice(acc)
 	lockedDP, dpErr := ParseDeviceProfile(acc.DeviceInfoJSON)
@@ -3985,22 +4183,58 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 			}
 		}
 
-		// 1) Try FRL token bootstrap or existing One-Tap cookie first
-		if mobSess != nil && strings.TrimSpace(mobSess.FRLAccessToken) != "" {
-			if bootURL, bErr := wc.BootstrapAuthMeta(mobSess.FRLAccessToken); bErr == nil {
-				_, _ = wc.SaveAccount(bootURL)
+		// 1) Try existing Web session (/api/session) and __Host-hatch_one_tap passwordless renewal first.
+		// (AuthMeta BootstrapAuthMeta never issues muse.ai hatch_sess for pure iOS tokens, so do not call it standalone.)
+		var hdr string
+		exps := ParseCookiesExpJSON(acc.CookiesExpJSON)
+		if hasExistingWeb {
+			wc.LoadCookiesHeader(acc.Cookies)
+			sc, sm, _ := wc.SessionStatus()
+			if acc.VMID == "" && sm != nil {
+				if vid := extractVMID(sm); vid != "" {
+					acc.VMID = vid
+				}
 			}
-		}
-		hdr, exps := wc.ExportCookiesWithExpiry()
-		if !HasWebSessionCookies(hdr) && HasOneTapCookie(acc.Cookies) {
-			if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, ParseCookiesExpJSON(acc.CookiesExpJSON)); otErr == nil && HasWebSessionCookies(otHdr) {
-				hdr = otHdr
-				exps = otExps
-				e.log(logFn, "[Web-Cookies] 账号 %s 已通过 __Host-hatch_one_tap 免密续签获取 hatch_sess", acc.Email)
+			var freshExps map[string]int64
+			hdr, freshExps = wc.ExportCookiesWithExpiry()
+			exps = mergeCookieExpiryMaps(exps, freshExps)
+			if sc == 401 {
+				hdr = ""
+			}
+			nowUnix := time.Now().Unix()
+			sessExp := exps["hatch_sess"]
+			needOneTap := HasOneTapCookie(acc.Cookies) && (!HasWebSessionCookies(hdr) || sc == 401 || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec)
+			if needOneTap {
+				if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
+					hdr = otHdr
+					exps = mergeCookieExpiryMaps(exps, otExps)
+					e.log(logFn, "[Web-Cookies] 账号 %s 已通过 __Host-hatch_one_tap 免密续签获取 hatch_sess", acc.Email)
+				}
 			}
 		}
 
-		// 2) Full Web auth flow on muse.ai when BootstrapAuthMeta / One-Tap didn't emit hatch_sess=
+		if opts.SilentOnly {
+			wc.Close()
+			if mc != nil {
+				e.syncMobileClientToAccount(acc, mc)
+				mc.Close()
+			}
+			if HasWebSessionCookies(hdr) {
+				acc.Cookies = hdr
+				if ej := ExportCookiesExpJSON(exps); ej != "" {
+					acc.CookiesExpJSON = ej
+				}
+				if acc.AccountIDMeta == "" && wc.AccountID != "" {
+					acc.AccountIDMeta = wc.AccountID
+				}
+				_, _ = e.Store.UpsertAccount(acc)
+				e.log(logFn, "[Web-Cookies] [免登续签] 账号 %s 成功刷新 hatch_sess (IP=%s, 长度=%dB)", acc.Email, ipInfo.IP, len(hdr))
+				return acc, nil
+			}
+			return nil, fmt.Errorf("账号 %s Web 会话与 One-Tap 均已失效，免登续签未拿到 hatch_sess，需使用「Web重登取CK」重新登录", acc.Email)
+		}
+
+		// 2) Full Web auth flow on muse.ai when existing session / One-Tap didn't emit hatch_sess=
 		if !HasWebSessionCookies(hdr) {
 			if _, hErr := wc.OpenHome(); hErr != nil {
 				lastErr = fmt.Errorf("Web 首页初始化失败: %w", hErr)
@@ -4197,9 +4431,26 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 	return nil, fmt.Errorf("换取 Web-Cookies 未拿到 hatch_sess，请检查代理节点状态")
 }
 
+// SyncMobileOptions configures proxy strictness for SyncMobileSession.
+type SyncMobileOptions struct {
+	ExplicitProxyID int64
+	UseOriginalIP   bool
+	LogFn           func(string)
+}
+
 // SyncMobileSession renews an existing iOS/Android MobileSession or upgrades a Web/email account into a full
-// device-locked iOS MobileSession (iOS-Key) using original IP first with activation-pool fallback unless explicitProxyID is set.
+// device-locked iOS MobileSession (iOS-Key), enforcing strict original IP by default unless ExplicitProxyID is set.
 func (e *Engine) SyncMobileSession(ctx context.Context, accID, explicitProxyID int64, logFn func(string)) (*store.AccountRecord, error) {
+	return e.SyncMobileSessionWithOptions(ctx, accID, SyncMobileOptions{
+		ExplicitProxyID: explicitProxyID,
+		UseOriginalIP:   explicitProxyID == 0,
+		LogFn:           logFn,
+	})
+}
+
+// SyncMobileSessionWithOptions renews or exchanges an iOS-Key with configurable original-IP enforcement.
+func (e *Engine) SyncMobileSessionWithOptions(ctx context.Context, accID int64, opts SyncMobileOptions) (*store.AccountRecord, error) {
+	logFn := opts.LogFn
 	acc, err := e.Store.GetAccountByID(accID)
 	if err != nil {
 		return nil, err
@@ -4209,29 +4460,9 @@ func (e *Engine) SyncMobileSession(ctx context.Context, accID, explicitProxyID i
 		return nil, fmt.Errorf("账号 #%d 缺少邮箱且无原生 MobileSession，无法换取 iOS-Key", accID)
 	}
 
-	var candidates []string
-	seen := map[string]bool{}
-	add := func(u string) {
-		u = strings.TrimSpace(u)
-		if u != "" && !seen[u] {
-			seen[u] = true
-			candidates = append(candidates, u)
-		}
-	}
-	if explicitProxyID > 0 {
-		p, err := e.Store.GetProxyByID(explicitProxyID)
-		if err != nil {
-			return nil, fmt.Errorf("未找到代理 #%d", explicitProxyID)
-		}
-		add(p.URI)
-	} else {
-		add(acc.ActivationProxy)
-		add(acc.RegisterProxy)
-		if list, _ := e.Store.ListProxies(store.TierActivationOnly); len(list) > 0 {
-			for _, p := range e.OrderActivationProxies(list) {
-				add(p.URI)
-			}
-		}
+	candidates, cErr := e.resolveAccountProxyCandidates(acc, opts.ExplicitProxyID, opts.UseOriginalIP, false)
+	if cErr != nil {
+		return nil, cErr
 	}
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("未找到可用代理节点换取 iOS-Key")
@@ -4263,6 +4494,12 @@ func (e *Engine) SyncMobileSession(ctx context.Context, accID, explicitProxyID i
 				continue
 			}
 			e.recordExitIPGeo(ipInfo)
+			if opts.UseOriginalIP && opts.ExplicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+				lastErr = fmt.Errorf("原代理 %s 出口IP已漂移 (%s -> %s)，拒绝续签 iOS-Key", mproxy.MaskProxyDisplay(uri), expectedAccountOriginalIP(acc), ipInfo.IP)
+				e.log(logFn, "[iOS-Key] [原IP漂移拦截] #%d %s (%s -> %s)", acc.ID, mproxy.MaskProxyDisplay(uri), expectedAccountOriginalIP(acc), ipInfo.IP)
+				mc.Close()
+				continue
+			}
 			_, actErr := mc.ActivationStatuses()
 			needRelogin := false
 			if actErr != nil {
@@ -4344,6 +4581,12 @@ func (e *Engine) SyncMobileSession(ctx context.Context, accID, explicitProxyID i
 			continue
 		}
 		e.recordExitIPGeo(ipInfo)
+		if opts.UseOriginalIP && opts.ExplicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+			lastErr = fmt.Errorf("原代理 %s 出口IP已漂移 (%s -> %s)，拒绝换取 iOS-Key", mproxy.MaskProxyDisplay(uri), expectedAccountOriginalIP(acc), ipInfo.IP)
+			e.log(logFn, "[iOS-Key] [原IP漂移拦截] #%d %s (%s -> %s)", acc.ID, mproxy.MaskProxyDisplay(uri), expectedAccountOriginalIP(acc), ipInfo.IP)
+			mc.Close()
+			continue
+		}
 		if acc.DeviceInfoJSON == "" && !mc.DeviceLocked && ipInfo.CountryCode != "" {
 			mc.SetLang(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
 			mc.DeviceLocked = true

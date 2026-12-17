@@ -3,6 +3,7 @@ package store
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestV160Activation2StrikeBlacklist(t *testing.T) {
@@ -333,5 +334,102 @@ func TestV162DeadAccountStoppedDeadAndCountryPersistence(t *testing.T) {
 	fixedAcc, _ := st.GetAccountByID(noCountryID)
 	if fixedAcc.RegisterCountry != "DE" {
 		t.Fatalf("expected FR overwritten to DE, got %q", fixedAcc.RegisterCountry)
+	}
+}
+
+func TestV163StoreDailyActQuotaLiveCountSwapCountryAndOneTap(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "s_v163.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	// v1.6.3 default settings
+	if st.GetSettingDefault("activation_same_country_only", "") != "true" ||
+		st.GetSettingDefault("activation_daily_ip_limit", "") != "3" ||
+		st.GetSettingDefault("migrated_defaults_v163", "") != "1" {
+		t.Fatalf("unexpected v1.6.3 defaults: same=%q limit=%q mig=%q",
+			st.GetSettingDefault("activation_same_country_only", ""),
+			st.GetSettingDefault("activation_daily_ip_limit", ""),
+			st.GetSettingDefault("migrated_defaults_v163", ""))
+	}
+
+	_, err = st.UpsertProxies([]ProxyRecord{
+		{URI: "socks5://act1:1080", Protocol: "socks5", ExitIP: "198.51.100.10", CountryCode: "JP", Tier: TierActivationOnly, LockedActivation: true},
+	}, true)
+	if err != nil {
+		t.Fatalf("upsert proxy: %v", err)
+	}
+	list, _ := st.ListProxies(TierActivationOnly)
+	p := list[0]
+	today := time.Now().Format("2006-01-02")
+
+	if rem := ProxyRemainingDailyActQuota(p, 3, today); rem != 3 {
+		t.Fatalf("expected initial daily act rem=3, got %d", rem)
+	}
+	if remUnlim := ProxyRemainingDailyActQuota(p, 0, today); remUnlim != 999999 {
+		t.Fatalf("expected unlimited daily act quota when maxPerDay=0, got %d", remUnlim)
+	}
+
+	// RecordActivationOutcome live increments daily_act_count for today
+	st.RecordActivationOutcome(p.ID, p.ExitIP, "live")
+	st.RecordActivationOutcome(p.ID, p.ExitIP, "live")
+	cnt3, err := st.IncrementProxyDailyAct(p.ID, p.ExitIP, today)
+	if err != nil || cnt3 != 3 {
+		t.Fatalf("expected daily_act_count=3, got %d err=%v", cnt3, err)
+	}
+	pNow, _ := st.GetProxyByID(p.ID)
+	if rem := ProxyRemainingDailyActQuota(*pNow, 3, today); rem != 0 {
+		t.Fatalf("expected daily act rem=0 after 3 uses, got %d", rem)
+	}
+	if remNext := ProxyRemainingDailyActQuota(*pNow, 3, "2099-01-01"); remNext != 3 {
+		t.Fatalf("expected next day daily act rem=3, got %d", remNext)
+	}
+
+	// Live account count per effective exit IP + UpdateAccountOriginalProxyWithCountry + HasOneTap listing
+	id1, _ := st.UpsertAccount(&AccountRecord{
+		Email:        "one@example.com",
+		Status:       "live",
+		RegisterIP:   "198.51.100.1",
+		ActivationIP: "198.51.100.10",
+		Cookies:      "datr=abc; __Host-hatch_one_tap=ot123; ps_n=1",
+	})
+	_, _ = st.UpsertAccount(&AccountRecord{
+		Email:        "two@example.com",
+		Status:       "live",
+		RegisterIP:   "198.51.100.10",
+		ActivationIP: "198.51.100.10",
+		Cookies:      "datr=bareonly",
+	})
+	_, _ = st.UpsertAccount(&AccountRecord{
+		Email:        "dead@example.com",
+		Status:       "dead_checkpoint",
+		RegisterIP:   "198.51.100.10",
+		ActivationIP: "198.51.100.10",
+	})
+
+	counts := st.CountLiveAccountsByIP()
+	if counts["198.51.100.10"] != 2 {
+		t.Fatalf("expected 2 live accounts bound to 198.51.100.10 (dead excluded), got %d", counts["198.51.100.10"])
+	}
+
+	if err := st.UpdateAccountOriginalProxyWithCountry(id1, "socks5://new-kr:1080", "203.0.113.77", "KR"); err != nil {
+		t.Fatalf("UpdateAccountOriginalProxyWithCountry: %v", err)
+	}
+	accUpdated, _ := st.GetAccountByID(id1)
+	if accUpdated.ActivationIP != "203.0.113.77" || accUpdated.ActivationCountry != "KR" {
+		t.Fatalf("expected new activation IP/country 203.0.113.77/KR, got %s/%s", accUpdated.ActivationIP, accUpdated.ActivationCountry)
+	}
+
+	items, total, _, err := st.ListAccountsPagedFiltered("live", "", "all", "all", 1, 20)
+	if err != nil || total != 2 {
+		t.Fatalf("ListAccountsPagedFiltered: total=%d err=%v", total, err)
+	}
+	oneTapByEmail := map[string]bool{}
+	for _, it := range items {
+		oneTapByEmail[it.Email] = it.HasOneTap
+	}
+	if !oneTapByEmail["one@example.com"] || oneTapByEmail["two@example.com"] {
+		t.Fatalf("unexpected HasOneTap flags: %+v", oneTapByEmail)
 	}
 }

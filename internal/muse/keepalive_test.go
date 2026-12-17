@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"muse-go/internal/store"
 )
@@ -216,4 +217,152 @@ func TestV162OriginalIPDriftGuardAndSetLangRegion(t *testing.T) {
 	if len(cands) != 4 || cands[0] != "socks5://healthy-act:1080" || cands[1] != acc.ActivationProxy || cands[2] != acc.RegisterProxy || cands[3] != "socks5://blocked-reg:1080" {
 		t.Fatalf("unexpected strict original proxy candidate order: %+v", cands)
 	}
+}
+
+func TestV163SameCountryActivationDailyCapSwapCandidatesAndSplitCK(t *testing.T) {
+	st, err := store.Open("sqlite", t.TempDir()+"/v163_ka.db")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	eng := NewEngine(st)
+
+	today := time.Now().Format("2006-01-02")
+	_, _ = st.UpsertProxies([]store.ProxyRecord{
+		{URI: "socks5://jp-act-full:1080", Protocol: "socks5", ExitIP: "198.51.100.1", CountryCode: "JP", Tier: store.TierActivationOnly, LockedActivation: true, LatencyMS: 20},
+		{URI: "socks5://jp-act-ok:1080", Protocol: "socks5", ExitIP: "198.51.100.2", CountryCode: "JP", Tier: store.TierActivationOnly, LockedActivation: true, FraudScore: 0, LatencyMS: 50},
+		{URI: "socks5://kr-act-ok:1080", Protocol: "socks5", ExitIP: "198.51.100.3", CountryCode: "KR", Tier: store.TierActivationOnly, LockedActivation: true, FraudScore: 0, LatencyMS: 10},
+		{URI: "socks5://kr-wl-low:1080", Protocol: "socks5", ExitIP: "198.51.100.4", CountryCode: "KR", Tier: store.TierWaitlistOnly, FraudScore: 10, LatencyMS: 30},
+		{URI: "socks5://kr-blocked:1080", Protocol: "socks5", ExitIP: "198.51.100.5", CountryCode: "KR", Tier: store.TierBlacklisted, FraudScore: 0, LatencyMS: 5},
+	}, true)
+	for i := 0; i < 3; i++ {
+		_, _ = st.IncrementProxyDailyAct(0, "198.51.100.1", today)
+	}
+	_, _ = st.IncrementProxyDailyAct(0, "198.51.100.2", today)
+
+	// 1. FilterActivationProxies enforces sameCountryOnly + daily cap
+	actList, _ := st.ListProxies(store.TierActivationOnly)
+	filteredKR, skipCC, skipQ := eng.FilterActivationProxies(actList, "KR", true, 3, today)
+	if len(filteredKR) != 1 || filteredKR[0].ExitIP != "198.51.100.3" || skipCC != 1 || skipQ != 1 {
+		t.Fatalf("unexpected KR FilterActivationProxies result: len=%d skipCC=%d skipQ=%d list=%+v",
+			len(filteredKR), skipCC, skipQ, filteredKR)
+	}
+	filteredJP, skipCCJP, skipQJP := eng.FilterActivationProxies(actList, "JP", true, 3, today)
+	if len(filteredJP) != 1 || filteredJP[0].ExitIP != "198.51.100.2" || skipCCJP != 1 || skipQJP != 1 {
+		t.Fatalf("unexpected JP FilterActivationProxies result: len=%d skipCC=%d skipQ=%d list=%+v",
+			len(filteredJP), skipCCJP, skipQJP, filteredJP)
+	}
+
+	// 2. AccountTargetCountry ignores legacy placeholder US/en-US when real RegisterCountry=KR
+	accKR := &store.AccountRecord{
+		Email:             "kr_user@example.com",
+		Status:            StatusWaitlist,
+		RegisterCountry:   "KR",
+		RegisterIP:        "198.51.100.99",
+		RegisterProxy:     "socks5://kr-orig:1080",
+		DeviceInfoJSON:    `{"region":"US","lang":"en-US"}`,
+		KeepaliveStatus:   "stopped_proxy",
+		ActivationIP:      "198.51.100.99",
+		ActivationProxy:   "socks5://kr-orig:1080",
+		ActivationCountry: "KR",
+	}
+	if tc := AccountTargetCountry(accKR, st); tc != "KR" {
+		t.Fatalf("expected AccountTargetCountry=KR ignoring US/en-US placeholder, got %q", tc)
+	}
+	recheckKR, err := eng.ResolveRecheckProxies(accKR, RecheckOptions{UseOriginalIP: false})
+	if err != nil || len(recheckKR) != 1 || recheckKR[0].CountryCode != "KR" {
+		t.Fatalf("expected ResolveRecheckProxies to pick only KR activation proxy, got %+v err=%v", recheckKR, err)
+	}
+
+	// 3. ListSwapProxyCandidates ranks same-country (activation_only then waitlist_only), fewest bound live accounts, excludes blacklisted
+	_, _ = st.UpsertAccount(&store.AccountRecord{
+		Email:        "bound@example.com",
+		Status:       StatusLive,
+		ActivationIP: "198.51.100.3",
+	})
+	idSwapAcc, _ := st.UpsertAccount(&store.AccountRecord{
+		Email:             "swap_kr@example.com",
+		Status:            StatusLive,
+		RegisterCountry:   "KR",
+		ActivationCountry: "KR",
+		RegisterIP:        "198.51.100.88",
+		ActivationIP:      "198.51.100.88",
+		ActivationProxy:   "socks5://old-dead:1080",
+		KeepaliveEnabled:  false,
+		KeepaliveStatus:   "stopped_proxy",
+	})
+	swapAcc, _ := st.GetAccountByID(idSwapAcc)
+	tc, swapSame, sameCnt, otherCnt, err := eng.ListSwapProxyCandidates(swapAcc, false)
+	if err != nil || tc != "KR" || sameCnt != 2 || otherCnt != 2 || len(swapSame) != 2 {
+		t.Fatalf("unexpected ListSwapProxyCandidates: tc=%q same=%d other=%d len=%d err=%v", tc, sameCnt, otherCnt, len(swapSame), err)
+	}
+	for _, c := range swapSame {
+		if c.ExitIP == "198.51.100.5" {
+			t.Fatalf("blacklisted IP leaked into swap candidates: %+v", c)
+		}
+	}
+
+	// Manual swap with skip_probe=true rejects cross-country unless allow_cross_country=true,
+	// rejects blacklisted IP, and respects global keepalive_enabled=false (manual-only mode).
+	if _, err := eng.SwapAccountOriginalProxy(context.Background(), idSwapAcc, SwapProxyOptions{
+		Mode:      "manual",
+		ProxyURI:  "socks5://198.51.100.2:1080",
+		ExitIP:    "198.51.100.2",
+		SkipProbe: true,
+	}); err == nil || !strings.Contains(err.Error(), "跨国") {
+		t.Fatalf("expected cross-country manual swap rejection, got err=%v", err)
+	}
+	if _, err := eng.SwapAccountOriginalProxy(context.Background(), idSwapAcc, SwapProxyOptions{
+		Mode:      "manual",
+		ProxyURI:  "socks5://kr-blocked:1080",
+		ExitIP:    "198.51.100.5",
+		SkipProbe: true,
+	}); err == nil || !strings.Contains(err.Error(), "黑名单") {
+		t.Fatalf("expected blacklisted IP swap rejection, got err=%v", err)
+	}
+	swRes, err := eng.SwapAccountOriginalProxy(context.Background(), idSwapAcc, SwapProxyOptions{
+		Mode:      "manual",
+		ProxyURI:  "socks5://kr-wl-low:1080",
+		ExitIP:    "198.51.100.4",
+		SkipProbe: true,
+	})
+	if err != nil {
+		t.Fatalf("expected same-country manual swap to succeed, got %v", err)
+	}
+	if swRes.ExitIP != "198.51.100.4" || swRes.NewCountry != "KR" || swRes.KeepaliveEnabled || swRes.KeepaliveStatus != "idle" {
+		t.Fatalf("unexpected SwapProxyResult (should keep manual mode idle, enabled=false): %+v", swRes)
+	}
+
+	// 4. SyncWebCookiesWithOptions(SilentOnly: true) refuses pure iOS / bare-datr account without dialing any proxy
+	idPureIOS, _ := st.UpsertAccount(&store.AccountRecord{
+		Email:         "pure_ios@example.com",
+		Status:        StatusLive,
+		RegisterIP:    "198.51.100.2",
+		RegisterProxy: "socks5://198.51.100.2:1080",
+		Cookies:       "datr=onlydatr; ps_n=1",
+		MobileSession: `{"platform":"ios","frl_access_token":"frl1"}`,
+	})
+	if _, err := eng.SyncWebCookiesWithOptions(context.Background(), idPureIOS, SyncWebOptions{
+		UseOriginalIP: true,
+		SilentOnly:    true,
+	}); err == nil || !strings.Contains(err.Error(), "免登续签") {
+		t.Fatalf("expected SilentOnly rejection for bare-datr account, got %v", err)
+	}
+
+	// 5. SyncMobileSession defaults UseOriginalIP=true and refuses missing original proxy instead of leaking activation_only pool
+	if _, err := eng.SyncMobileSession(context.Background(), boundNoProxyAccount(t, st), 0, nil); err == nil || !strings.Contains(err.Error(), "未记录原代理") {
+		t.Fatalf("expected SyncMobileSession strict original IP failure when no original proxy bound, got %v", err)
+	}
+}
+
+func boundNoProxyAccount(t *testing.T, st *store.Store) int64 {
+	t.Helper()
+	id, err := st.UpsertAccount(&store.AccountRecord{
+		Email:  "noorig_ios@example.com",
+		Status: StatusLive,
+	})
+	if err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	return id
 }
