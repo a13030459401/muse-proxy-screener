@@ -75,6 +75,8 @@ func initSchema(db *sql.DB, driver string) error {
 			register_proxy VARCHAR(512) NOT NULL DEFAULT '',
 			activation_ip VARCHAR(64) NOT NULL DEFAULT '',
 			activation_proxy VARCHAR(512) NOT NULL DEFAULT '',
+			register_country VARCHAR(16) NOT NULL DEFAULT '',
+			activation_country VARCHAR(16) NOT NULL DEFAULT '',
 			vm_id VARCHAR(64) NOT NULL DEFAULT '',
 			redeemed_invite_code VARCHAR(64) NOT NULL DEFAULT '',
 			own_invite_code VARCHAR(64) NOT NULL DEFAULT '',
@@ -258,5 +260,7 @@ func initSchema(db *sql.DB, driver string) error {
 	ensureCol("muse_accounts", "keepalive_status", "VARCHAR(32) NOT NULL DEFAULT ''", "VARCHAR(32) NOT NULL DEFAULT ''")
 	ensureCol("muse_accounts", "keepalive_note", "VARCHAR(512) NOT NULL DEFAULT ''", "VARCHAR(512) NOT NULL DEFAULT ''")
 	ensureCol("muse_accounts", "keepalive_fail_streak", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
+	ensureCol("muse_accounts", "register_country", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "activation_country", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
 	return nil
 }

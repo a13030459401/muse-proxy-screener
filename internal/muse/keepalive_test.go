@@ -168,3 +168,52 @@ func TestV161RegBlockedClassificationOrderAndStrictOriginal(t *testing.T) {
 		t.Fatalf("expected fresh same-IP URI first then stored URI, got %+v", cands)
 	}
 }
+
+func TestV162OriginalIPDriftGuardAndSetLangRegion(t *testing.T) {
+	accPinned := &store.AccountRecord{RegisterIP: "198.51.100.1", ActivationIP: "203.0.113.2"}
+	if !matchesAccountOriginalIP(accPinned, "203.0.113.2") || !matchesAccountOriginalIP(accPinned, "198.51.100.1") {
+		t.Fatalf("expected original IPs to match")
+	}
+	if matchesAccountOriginalIP(accPinned, "192.0.2.99") || matchesAccountOriginalIP(accPinned, "") {
+		t.Fatalf("expected drifted/empty IP to fail original IP check")
+	}
+	if !matchesAccountOriginalIP(&store.AccountRecord{}, "192.0.2.99") {
+		t.Fatalf("expected account with no recorded IPs to allow initial resolved IP")
+	}
+
+	c := &Client{}
+	c.SetLangWithRegion("ja-JP", "JP")
+	if c.Lang != "ja-JP" || c.Region != "JP" || !strings.Contains(c.AcceptLanguage, "ja-JP") {
+		t.Fatalf("unexpected SetLangWithRegion ja-JP/JP: Lang=%q Region=%q AcceptLanguage=%q", c.Lang, c.Region, c.AcceptLanguage)
+	}
+	c.SetLangWithRegion("en-US", "de")
+	if c.Region != "DE" {
+		t.Fatalf("expected explicit region DE override for en-US, got %q", c.Region)
+	}
+
+	st, err := store.Open("sqlite", t.TempDir()+"/orig_cands.db")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.UpsertProxies([]store.ProxyRecord{
+		{URI: "socks5://healthy-act:1080", Protocol: "socks5", ExitIP: "203.0.113.55", Tier: store.TierActivationOnly, LockedActivation: true},
+		{URI: "socks5://blocked-reg:1080", Protocol: "socks5", ExitIP: "198.51.100.77", Tier: store.TierBlacklisted},
+		{URI: "socks5://other-act:1080", Protocol: "socks5", ExitIP: "203.0.113.88", Tier: store.TierActivationOnly, LockedActivation: true},
+	}, true)
+	eng := NewEngine(st)
+	acc := &store.AccountRecord{
+		Email:           "cands@example.com",
+		ActivationIP:    "203.0.113.55",
+		ActivationProxy: "ovpn://vpn:vpn@203.0.113.55:1194?proto=tcp",
+		RegisterIP:      "198.51.100.77",
+		RegisterProxy:   "ovpn://vpn:vpn@198.51.100.77:1194?proto=tcp",
+	}
+	cands, err := eng.resolveAccountProxyCandidates(acc, 0, true, false)
+	if err != nil {
+		t.Fatalf("resolveAccountProxyCandidates: %v", err)
+	}
+	if len(cands) != 4 || cands[0] != "socks5://healthy-act:1080" || cands[1] != acc.ActivationProxy || cands[2] != acc.RegisterProxy || cands[3] != "socks5://blocked-reg:1080" {
+		t.Fatalf("unexpected strict original proxy candidate order: %+v", cands)
+	}
+}

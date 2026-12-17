@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,8 @@ type Store struct {
 	metricsUnred     int
 	metricsRedeemed  int
 	metricsCacheAt   time.Time
+
+	ipGeoCache sync.Map
 }
 
 const unredeemedLiveSQL = "status = 'live' AND TRIM(COALESCE(redeemed_invite_code, '')) = '' AND (TRIM(COALESCE(cookies, '')) <> '' OR TRIM(COALESCE(mobile_session, '')) <> '')"
@@ -96,6 +99,8 @@ type AccountRecord struct {
 	RegisterProxy       string `json:"register_proxy"`
 	ActivationIP        string `json:"activation_ip"`
 	ActivationProxy     string `json:"activation_proxy"`
+	RegisterCountry     string `json:"register_country"`
+	ActivationCountry   string `json:"activation_country"`
 	VMID                string `json:"vm_id"`
 	RedeemedInviteCode  string `json:"redeemed_invite_code"`
 	OwnInviteCode       string `json:"own_invite_code"`
@@ -141,6 +146,8 @@ type AccountListItem struct {
 	AccountIDMeta       string `json:"account_id_meta"`
 	DeviceInfoJSON      string `json:"device_info_json"`
 	DeviceSummary       string `json:"device_summary"`
+	DeviceRegion        string `json:"device_region"`
+	DeviceLang          string `json:"device_lang"`
 	KeepaliveEnabled    bool   `json:"keepalive_enabled"`
 	KeepaliveCount      int    `json:"keepalive_count"`
 	LastKeepaliveAt     string `json:"last_keepalive_at"`
@@ -300,6 +307,10 @@ func Open(driver, dsn string) (*Store, error) {
 		return nil, err
 	}
 	if err := st.migrateV161Defaults(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := st.migrateV162Fixes(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -483,6 +494,199 @@ func (s *Store) migrateV161Defaults() error {
 	return nil
 }
 
+// migrateV162Fixes cleans up dead accounts whose keepalive_status remained non-stopped_dead and backfills persisted account countries from proxies.
+func (s *Store) migrateV162Fixes() error {
+	if v, ok := s.GetSetting("migrated_defaults_v162"); ok && v == "1" {
+		return nil
+	}
+	_, _ = s.DB.Exec(`UPDATE muse_accounts
+		SET keepalive_enabled = 0, keepalive_status = 'stopped_dead'
+		WHERE status IN ('dead_checkpoint', 'dead_age_verification')
+		  AND (keepalive_enabled <> 0 OR COALESCE(keepalive_status,'') <> 'stopped_dead')`)
+	_ = s.BackfillAccountCountriesFromProxies(false)
+	_ = s.SetSetting("migrated_defaults_v162", "1")
+	return nil
+}
+
+// RememberIPCountry caches a resolved country code for an exit IP in memory.
+func (s *Store) RememberIPCountry(ip, cc string) {
+	if s == nil {
+		return
+	}
+	ip = strings.TrimSpace(ip)
+	cc = strings.ToUpper(strings.TrimSpace(cc))
+	if ip != "" && cc != "" {
+		s.ipGeoCache.Store(ip, cc)
+	}
+}
+
+// LookupCachedIPCountry returns a cached or DB-recorded country code for an exit IP.
+func (s *Store) LookupCachedIPCountry(ip string) string {
+	if s == nil {
+		return ""
+	}
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return ""
+	}
+	if v, ok := s.ipGeoCache.Load(ip); ok {
+		if str, ok2 := v.(string); ok2 && str != "" {
+			return str
+		}
+	}
+	var cc string
+	if err := s.DB.QueryRow(
+		"SELECT country_code FROM muse_proxies WHERE exit_ip = ? AND country_code <> '' ORDER BY updated_at DESC, id DESC LIMIT 1",
+		ip,
+	).Scan(&cc); err == nil {
+		cc = strings.ToUpper(strings.TrimSpace(cc))
+		if cc != "" {
+			s.ipGeoCache.Store(ip, cc)
+			return cc
+		}
+	}
+	return ""
+}
+
+// BackfillProxyGeoByExitIP fills empty country/city/isp metadata on muse_proxies rows matching exitIP.
+func (s *Store) BackfillProxyGeoByExitIP(exitIP, cc, city, isp string) int64 {
+	return s.UpdateProxyGeoByExitIP(exitIP, cc, city, isp, false)
+}
+
+// UpdateProxyGeoByExitIP updates country/city/isp metadata on muse_proxies rows matching exitIP.
+// When overwriteCountry is false, only empty country_code values are filled.
+func (s *Store) UpdateProxyGeoByExitIP(exitIP, cc, city, isp string, overwriteCountry bool) int64 {
+	if s == nil {
+		return 0
+	}
+	ip := strings.TrimSpace(exitIP)
+	cc = strings.ToUpper(strings.TrimSpace(cc))
+	city = strings.TrimSpace(city)
+	isp = strings.TrimSpace(isp)
+	if ip == "" || cc == "" {
+		return 0
+	}
+	s.RememberIPCountry(ip, cc)
+	now := s.nowStr()
+	var (
+		res sql.Result
+		err error
+	)
+	if overwriteCountry {
+		res, err = s.DB.Exec(`UPDATE muse_proxies SET
+			country_code = ?,
+			city = CASE WHEN COALESCE(city,'') = '' AND ? <> '' THEN ? ELSE city END,
+			isp = CASE WHEN COALESCE(isp,'') = '' AND ? <> '' THEN ? ELSE isp END,
+			updated_at = ?
+			WHERE exit_ip = ? AND (UPPER(COALESCE(country_code,'')) <> ? OR (COALESCE(city,'') = '' AND ? <> '') OR (COALESCE(isp,'') = '' AND ? <> ''))`,
+			cc, city, city, isp, isp, now, ip, cc, city, isp,
+		)
+	} else {
+		res, err = s.DB.Exec(`UPDATE muse_proxies SET
+			country_code = CASE WHEN COALESCE(country_code,'') = '' THEN ? ELSE country_code END,
+			city = CASE WHEN COALESCE(city,'') = '' AND ? <> '' THEN ? ELSE city END,
+			isp = CASE WHEN COALESCE(isp,'') = '' AND ? <> '' THEN ? ELSE isp END,
+			updated_at = ?
+			WHERE exit_ip = ? AND (COALESCE(country_code,'') = '' OR (COALESCE(city,'') = '' AND ? <> '') OR (COALESCE(isp,'') = '' AND ? <> ''))`,
+			cc, city, city, isp, isp, now, ip, city, isp,
+		)
+	}
+	if err != nil {
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return n
+}
+
+// BackfillAccountCountriesFromProxies populates persisted register_country and activation_country on muse_accounts from muse_proxies.
+func (s *Store) BackfillAccountCountriesFromProxies(overwrite bool) int {
+	if s == nil {
+		return 0
+	}
+	countryByIP := map[string]string{}
+	if rows, err := s.DB.Query("SELECT exit_ip, country_code FROM muse_proxies WHERE exit_ip <> '' AND country_code <> '' ORDER BY updated_at ASC, id ASC"); err == nil {
+		for rows.Next() {
+			var eip, cc string
+			if rows.Scan(&eip, &cc) == nil {
+				eip = strings.TrimSpace(eip)
+				cc = strings.ToUpper(strings.TrimSpace(cc))
+				if eip != "" && cc != "" {
+					countryByIP[eip] = cc
+					s.RememberIPCountry(eip, cc)
+				}
+			}
+		}
+		rows.Close()
+	}
+	if len(countryByIP) == 0 {
+		return 0
+	}
+	type accGeoRow struct {
+		id  int64
+		rip string
+		rcc string
+		aip string
+		acc string
+	}
+	var toUpdate []accGeoRow
+	if rows, err := s.DB.Query("SELECT id, COALESCE(register_ip,''), COALESCE(register_country,''), COALESCE(activation_ip,''), COALESCE(activation_country,'') FROM muse_accounts"); err == nil {
+		for rows.Next() {
+			var r accGeoRow
+			if rows.Scan(&r.id, &r.rip, &r.rcc, &r.aip, &r.acc) == nil {
+				newRC := strings.ToUpper(strings.TrimSpace(r.rcc))
+				newAC := strings.ToUpper(strings.TrimSpace(r.acc))
+				if cc := countryByIP[strings.TrimSpace(r.rip)]; cc != "" && (newRC == "" || (overwrite && newRC != cc)) {
+					newRC = cc
+				}
+				if cc := countryByIP[strings.TrimSpace(r.aip)]; cc != "" && (newAC == "" || (overwrite && newAC != cc)) {
+					newAC = cc
+				}
+				if newRC != strings.TrimSpace(r.rcc) || newAC != strings.TrimSpace(r.acc) {
+					r.rcc = newRC
+					r.acc = newAC
+					toUpdate = append(toUpdate, r)
+				}
+			}
+		}
+		rows.Close()
+	}
+	updated := 0
+	for _, r := range toUpdate {
+		if _, err := s.DB.Exec("UPDATE muse_accounts SET register_country = ?, activation_country = ? WHERE id = ?", r.rcc, r.acc, r.id); err == nil {
+			updated++
+		}
+	}
+	return updated
+}
+
+// ListDistinctAccountCountries returns sorted unique non-empty country codes present on accounts or fallback proxies.
+func (s *Store) ListDistinctAccountCountries() []string {
+	set := map[string]bool{}
+	collect := func(q string) {
+		if rows, err := s.DB.Query(q); err == nil {
+			for rows.Next() {
+				var c string
+				if rows.Scan(&c) == nil {
+					c = strings.ToUpper(strings.TrimSpace(c))
+					if c != "" {
+						set[c] = true
+					}
+				}
+			}
+			rows.Close()
+		}
+	}
+	collect("SELECT DISTINCT register_country FROM muse_accounts WHERE COALESCE(register_country,'') <> ''")
+	collect("SELECT DISTINCT activation_country FROM muse_accounts WHERE COALESCE(activation_country,'') <> ''")
+	collect("SELECT DISTINCT country_code FROM muse_proxies WHERE COALESCE(country_code,'') <> ''")
+	out := make([]string, 0, len(set))
+	for c := range set {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (s *Store) VerifyPassword(plain string) bool {
 	hash, ok := s.GetSetting("admin_password_hash")
 	if !ok || hash == "" {
@@ -614,6 +818,12 @@ func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*Upser
 		}
 		if p.Source == "" {
 			p.Source = "manual"
+		}
+		p.CountryCode = strings.ToUpper(strings.TrimSpace(p.CountryCode))
+		if p.CountryCode == "" && strings.TrimSpace(p.ExitIP) != "" {
+			p.CountryCode = s.LookupCachedIPCountry(p.ExitIP)
+		} else if p.CountryCode != "" && strings.TrimSpace(p.ExitIP) != "" {
+			s.RememberIPCountry(p.ExitIP, p.CountryCode)
 		}
 
 		// Check if an existing row matches dedup_key OR exit_ip
@@ -862,6 +1072,72 @@ func (s *Store) UpdateProxyProbeResult(id int64, exitIP, cc, city, isp, ptr stri
 		fraudScore, fraudScore, fraudRisk, fraudRisk,
 		latencyMS, tier, tier, tier, lastErr, now, now, id,
 	)
+	if err == nil && strings.TrimSpace(exitIP) != "" && strings.TrimSpace(cc) != "" {
+		s.RememberIPCountry(exitIP, cc)
+	}
+	return err
+}
+
+// ListKeepaliveBlacklistedProxies returns dialable proxies historically blacklisted by keepalive on session_invalid errors (excluding revoked/age_verification).
+func (s *Store) ListKeepaliveBlacklistedProxies() ([]ProxyRecord, error) {
+	rows, err := s.DB.Query(
+		"SELECT "+proxySelectCols+` FROM muse_proxies
+		WHERE tier = ?
+		  AND uri NOT LIKE 'ip://%'
+		  AND last_error LIKE '%保活死号自动拉黑%'
+		  AND last_error LIKE '%session_invalid%'
+		  AND source <> 'auto_age_verification'
+		ORDER BY reg_success_count DESC, waitlist_success_count DESC, id DESC`,
+		TierBlacklisted,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanProxyRows(rows), nil
+}
+
+// RestoreProbedProxyFromKeepaliveBlacklist restores a verified-healthy proxy out of blacklisted into targetTier.
+func (s *Store) RestoreProbedProxyFromKeepaliveBlacklist(id int64, exitIP, cc, city, isp, ptr string, fraudScore int, fraudRisk string, latencyMS int, targetTier string, lockActivation bool) error {
+	now := s.nowStr()
+	locked := 0
+	if lockActivation || targetTier == TierActivationOnly {
+		locked = 1
+	}
+	_, err := s.DB.Exec(`UPDATE muse_proxies SET
+		exit_ip = CASE WHEN ? <> '' THEN ? ELSE exit_ip END,
+		country_code = CASE WHEN ? <> '' THEN ? ELSE country_code END,
+		city = CASE WHEN ? <> '' THEN ? ELSE city END,
+		isp = CASE WHEN ? <> '' THEN ? ELSE isp END,
+		ptr = CASE WHEN ? <> '' THEN ? ELSE ptr END,
+		fraud_score = CASE WHEN ? >= 0 THEN ? ELSE fraud_score END,
+		fraud_risk = CASE WHEN ? <> '' THEN ? ELSE fraud_risk END,
+		latency_ms = CASE WHEN ? > 0 THEN ? ELSE latency_ms END,
+		tier = ?,
+		locked_activation = ?,
+		activation_dead_streak = 0,
+		fail_count = 0,
+		success_count = success_count + 1,
+		last_error = '',
+		last_checked_at = ?,
+		updated_at = ?
+		WHERE id = ?`,
+		exitIP, exitIP, cc, cc, city, city, isp, isp, ptr, ptr,
+		fraudScore, fraudScore, fraudRisk, fraudRisk, latencyMS, latencyMS,
+		targetTier, locked, now, now, id,
+	)
+	if err == nil {
+		if ip := strings.TrimSpace(exitIP); ip != "" {
+			_, _ = s.DB.Exec(
+				"DELETE FROM muse_proxies WHERE tier = ? AND uri = ? AND last_error LIKE '%保活死号自动拉黑%' AND last_error LIKE '%session_invalid%'",
+				TierBlacklisted, "ip://"+ip,
+			)
+			if strings.TrimSpace(cc) != "" {
+				s.RememberIPCountry(ip, cc)
+			}
+		}
+		s.InvalidateSummaryCache()
+	}
 	return err
 }
 
@@ -1382,8 +1658,28 @@ func SummarizeDeviceInfoJSON(raw string) string {
 	return strings.Join(parts, " · ")
 }
 
+// ParseDeviceRegionAndLangJSON extracts the uppercased region and lang fields from a serialized DeviceProfile JSON blob.
+func ParseDeviceRegionAndLangJSON(raw string) (region, lang string) {
+	s := strings.TrimSpace(raw)
+	if s == "" || !strings.HasPrefix(s, "{") {
+		return "", ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		return "", ""
+	}
+	if r, ok := m["region"].(string); ok {
+		region = strings.ToUpper(strings.TrimSpace(r))
+	}
+	if l, ok := m["lang"].(string); ok {
+		lang = strings.TrimSpace(l)
+	}
+	return region, lang
+}
+
 const accountSelectCols = `id, email, password, totp_secret, totp_url, cookies, first_name, last_name, date_of_birth,
 	status, status_detail, status_tag, register_ip, register_proxy, activation_ip, activation_proxy,
+	COALESCE(register_country,''), COALESCE(activation_country,''),
 	vm_id, redeemed_invite_code, own_invite_code, account_id_meta, COALESCE(mobile_session,''),
 	COALESCE(device_info_json,''), COALESCE(cookies_exp_json,''),
 	COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0), COALESCE(last_keepalive_at,''),
@@ -1397,6 +1693,18 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 	a.Email = strings.TrimSpace(strings.ToLower(a.Email))
 	if a.Email == "" {
 		return 0, fmt.Errorf("email is empty")
+	}
+	a.RegisterCountry = strings.ToUpper(strings.TrimSpace(a.RegisterCountry))
+	a.ActivationCountry = strings.ToUpper(strings.TrimSpace(a.ActivationCountry))
+	if a.RegisterCountry == "" && strings.TrimSpace(a.RegisterIP) != "" {
+		a.RegisterCountry = s.LookupCachedIPCountry(a.RegisterIP)
+	} else if a.RegisterCountry != "" && strings.TrimSpace(a.RegisterIP) != "" {
+		s.RememberIPCountry(a.RegisterIP, a.RegisterCountry)
+	}
+	if a.ActivationCountry == "" && strings.TrimSpace(a.ActivationIP) != "" {
+		a.ActivationCountry = s.LookupCachedIPCountry(a.ActivationIP)
+	} else if a.ActivationCountry != "" && strings.TrimSpace(a.ActivationIP) != "" {
+		s.RememberIPCountry(a.ActivationIP, a.ActivationCountry)
 	}
 
 	var existID int64
@@ -1418,19 +1726,21 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 		if a.Status == "live" && kaStatus == "" {
 			kaEnabled = 1
 			kaStatus = "active"
-		} else if (a.Status == "dead_checkpoint" || a.Status == "dead_age_verification") && kaStatus == "" {
+		} else if a.Status == "dead_checkpoint" || a.Status == "dead_age_verification" {
 			kaEnabled = 0
 			kaStatus = "stopped_dead"
 		}
 		res, err := s.DB.Exec(`INSERT INTO muse_accounts
 			(email, password, totp_secret, totp_url, cookies, first_name, last_name, date_of_birth,
 			 status, status_detail, status_tag, register_ip, register_proxy, activation_ip, activation_proxy,
+			 register_country, activation_country,
 			 vm_id, redeemed_invite_code, own_invite_code, account_id_meta, mobile_session,
 			 device_info_json, cookies_exp_json, keepalive_enabled, keepalive_count, last_keepalive_at,
 			 keepalive_status, keepalive_note, keepalive_fail_streak, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			a.Email, a.Password, a.TOTPSecret, a.TOTPURL, a.Cookies, a.FirstName, a.LastName, a.DateOfBirth,
 			a.Status, a.StatusDetail, a.StatusTag, a.RegisterIP, a.RegisterProxy, a.ActivationIP, a.ActivationProxy,
+			a.RegisterCountry, a.ActivationCountry,
 			a.VMID, a.RedeemedInviteCode, a.OwnInviteCode, a.AccountIDMeta, a.MobileSession,
 			a.DeviceInfoJSON, a.CookiesExpJSON, kaEnabled, a.KeepaliveCount, a.LastKeepaliveAt,
 			kaStatus, a.KeepaliveNote, a.KeepaliveFailStreak, createdAt, now,
@@ -1465,12 +1775,13 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 	} else if a.Status == "live" && prevKAStatus == "" && prevKAEnabled == 0 {
 		nextKAEnabled = 1
 		nextKAStatus = "active"
-	} else if a.Status == "dead_checkpoint" || a.Status == "dead_age_verification" {
-		nextKAEnabled = 0
-		nextKAStatus = "stopped_dead"
 	}
 	if strings.TrimSpace(a.KeepaliveStatus) != "" {
 		nextKAStatus = strings.TrimSpace(a.KeepaliveStatus)
+	}
+	if a.Status == "dead_checkpoint" || a.Status == "dead_age_verification" {
+		nextKAEnabled = 0
+		nextKAStatus = "stopped_dead"
 	}
 
 	_, err = s.DB.Exec(fmt.Sprintf(`UPDATE muse_accounts SET
@@ -1488,6 +1799,8 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 		register_proxy = CASE WHEN ? <> '' THEN ? ELSE register_proxy END,
 		activation_ip = CASE WHEN ? <> '' THEN ? ELSE activation_ip END,
 		activation_proxy = CASE WHEN ? <> '' THEN ? ELSE activation_proxy END,
+		register_country = CASE WHEN ? <> '' THEN ? ELSE register_country END,
+		activation_country = CASE WHEN ? <> '' THEN ? ELSE activation_country END,
 		vm_id = CASE WHEN ? <> '' THEN ? ELSE vm_id END,
 		redeemed_invite_code = CASE WHEN ? <> '' THEN ? ELSE redeemed_invite_code END,
 		own_invite_code = CASE WHEN ? <> '' THEN ? ELSE own_invite_code END,
@@ -1497,6 +1810,7 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 		cookies_exp_json = CASE WHEN ? <> '' THEN ? ELSE cookies_exp_json END,
 		keepalive_enabled = ?,
 		keepalive_status = ?,
+		keepalive_note = CASE WHEN ? <> '' THEN ? ELSE keepalive_note END,
 		keepalive_fail_streak = %s,
 		updated_at = ?
 		WHERE id = ?`, nextKAFailStreakSQL),
@@ -1514,6 +1828,8 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 		a.RegisterProxy, a.RegisterProxy,
 		a.ActivationIP, a.ActivationIP,
 		a.ActivationProxy, a.ActivationProxy,
+		a.RegisterCountry, a.RegisterCountry,
+		a.ActivationCountry, a.ActivationCountry,
 		a.VMID, a.VMID,
 		a.RedeemedInviteCode, a.RedeemedInviteCode,
 		a.OwnInviteCode, a.OwnInviteCode,
@@ -1522,6 +1838,7 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 		a.DeviceInfoJSON, a.DeviceInfoJSON,
 		a.CookiesExpJSON, a.CookiesExpJSON,
 		nextKAEnabled, nextKAStatus,
+		a.KeepaliveNote, a.KeepaliveNote,
 		now, existID,
 	)
 	a.ID = existID
@@ -1538,6 +1855,7 @@ func scanAccountRow(scan func(dest ...any) error) (AccountRecord, error) {
 		&a.ID, &a.Email, &a.Password, &a.TOTPSecret, &a.TOTPURL, &a.Cookies,
 		&a.FirstName, &a.LastName, &a.DateOfBirth, &a.Status, &a.StatusDetail, &a.StatusTag,
 		&a.RegisterIP, &a.RegisterProxy, &a.ActivationIP, &a.ActivationProxy,
+		&a.RegisterCountry, &a.ActivationCountry,
 		&a.VMID, &a.RedeemedInviteCode, &a.OwnInviteCode, &a.AccountIDMeta, &a.MobileSession,
 		&a.DeviceInfoJSON, &a.CookiesExpJSON,
 		&kaEnabled, &a.KeepaliveCount, &a.LastKeepaliveAt,
@@ -1727,15 +2045,18 @@ func (s *Store) UpdateAccountOriginalProxy(id int64, proxyURI, exitIP string) er
 	now := s.nowStr()
 	proxyURI = strings.TrimSpace(proxyURI)
 	exitIP = strings.TrimSpace(exitIP)
+	cc := s.LookupCachedIPCountry(exitIP)
 	_, err := s.DB.Exec(`UPDATE muse_accounts SET
 		activation_proxy = ?,
 		activation_ip = CASE WHEN ? <> '' THEN ? ELSE activation_ip END,
+		activation_country = CASE WHEN ? <> '' THEN ? ELSE activation_country END,
 		register_proxy = CASE WHEN COALESCE(register_proxy,'') = '' THEN ? ELSE register_proxy END,
 		register_ip = CASE WHEN COALESCE(register_ip,'') = '' AND ? <> '' THEN ? ELSE register_ip END,
+		register_country = CASE WHEN COALESCE(register_country,'') = '' AND ? <> '' THEN ? ELSE register_country END,
 		keepalive_fail_streak = 0,
 		updated_at = ?
 		WHERE id = ?`,
-		proxyURI, exitIP, exitIP, proxyURI, exitIP, exitIP, now, id,
+		proxyURI, exitIP, exitIP, cc, cc, proxyURI, exitIP, exitIP, cc, cc, now, id,
 	)
 	s.InvalidateSummaryCache()
 	return err
@@ -1783,6 +2104,12 @@ func (s *Store) BatchDeleteAccounts(ids []int64) (int64, error) {
 
 // ListAccountsPaged returns lightweight paginated accounts without fetching multi-KB cookies/mobile_session blobs.
 func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]AccountListItem, int, error) {
+	items, total, _, err := s.ListAccountsPagedFiltered(status, query, "", "", page, pageSize)
+	return items, total, err
+}
+
+// ListAccountsPagedFiltered returns filtered & page-clamped paginated accounts along with total count and clamped page number.
+func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus string, page, pageSize int) ([]AccountListItem, int, int, error) {
 	if page <= 0 {
 		page = 1
 	}
@@ -1801,17 +2128,47 @@ func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]A
 		whereParts = append(whereParts, "status = ?")
 		args = append(args, st)
 	}
+	if c := strings.ToUpper(strings.TrimSpace(country)); c != "" && c != "ALL" {
+		if c == "EMPTY" || c == "-" {
+			whereParts = append(whereParts, "(COALESCE(register_country,'') = '' AND COALESCE(activation_country,'') = '')")
+		} else {
+			whereParts = append(whereParts, "(UPPER(COALESCE(register_country,'')) = ? OR UPPER(COALESCE(activation_country,'')) = ?)")
+			args = append(args, c, c)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(kaStatus)) {
+	case "", "all":
+	case "ok_active":
+		whereParts = append(whereParts, "COALESCE(keepalive_enabled,0) = 1 AND COALESCE(keepalive_status,'') IN ('ok','active','idle','')")
+	case "stopped_proxy":
+		whereParts = append(whereParts, "COALESCE(keepalive_status,'') = 'stopped_proxy'")
+	case "proxy_retry":
+		whereParts = append(whereParts, "COALESCE(keepalive_status,'') = 'proxy_retry'")
+	case "stopped_dead":
+		whereParts = append(whereParts, "COALESCE(keepalive_status,'') = 'stopped_dead'")
+	case "error":
+		whereParts = append(whereParts, "COALESCE(keepalive_status,'') = 'error'")
+	case "paused":
+		whereParts = append(whereParts, "COALESCE(keepalive_enabled,0) = 0 AND COALESCE(keepalive_status,'') NOT IN ('stopped_proxy','stopped_dead')")
+	}
 	qStr := strings.TrimSpace(strings.ToLower(query))
 	if qStr != "" {
 		like := "%" + qStr + "%"
-		whereParts = append(whereParts, "(LOWER(email) LIKE ? OR LOWER(register_ip) LIKE ? OR LOWER(activation_ip) LIKE ? OR LOWER(own_invite_code) LIKE ? OR LOWER(redeemed_invite_code) LIKE ?)")
-		args = append(args, like, like, like, like, like)
+		whereParts = append(whereParts, "(LOWER(email) LIKE ? OR LOWER(register_ip) LIKE ? OR LOWER(activation_ip) LIKE ? OR LOWER(COALESCE(register_country,'')) LIKE ? OR LOWER(COALESCE(activation_country,'')) LIKE ? OR LOWER(own_invite_code) LIKE ? OR LOWER(redeemed_invite_code) LIKE ?)")
+		args = append(args, like, like, like, like, like, like, like)
 	}
 	whereSQL := strings.Join(whereParts, " AND ")
 
 	var total int
 	if err := s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE "+whereSQL, args...).Scan(&total); err != nil {
-		return nil, 0, err
+		return nil, 0, 1, err
+	}
+	totalPages := (total + pageSize - 1) / pageSize
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	if page > totalPages {
+		page = totalPages
 	}
 
 	hatchExpr := "CASE WHEN cookies LIKE '%hatch_sess=%' THEN 1 ELSE 0 END"
@@ -1819,7 +2176,8 @@ func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]A
 	selSQL := fmt.Sprintf(`SELECT id, email, password, totp_secret, totp_url,
 		LENGTH(TRIM(COALESCE(cookies, ''))), %s, LENGTH(TRIM(COALESCE(mobile_session, ''))),
 		first_name, last_name, date_of_birth, status, status_detail, status_tag,
-		register_ip, activation_ip, vm_id, redeemed_invite_code, own_invite_code, account_id_meta,
+		register_ip, activation_ip, COALESCE(register_country,''), COALESCE(activation_country,''),
+		vm_id, redeemed_invite_code, own_invite_code, account_id_meta,
 		COALESCE(device_info_json,''), COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0),
 		COALESCE(last_keepalive_at,''), COALESCE(keepalive_status,''), COALESCE(keepalive_note,''), COALESCE(keepalive_fail_streak,0),
 		COALESCE(created_at,''), COALESCE(updated_at,'')
@@ -1827,7 +2185,7 @@ func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]A
 	qArgs := append(append([]any{}, args...), pageSize, offset)
 	rows, err := s.DB.Query(selSQL, qArgs...)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, page, err
 	}
 	defer rows.Close()
 
@@ -1840,7 +2198,8 @@ func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]A
 			&a.ID, &a.Email, &a.Password, &a.TOTPSecret, &a.TOTPURL,
 			&ckLen, &hasHatchInt, &msLen,
 			&a.FirstName, &a.LastName, &a.DateOfBirth, &a.Status, &a.StatusDetail, &a.StatusTag,
-			&a.RegisterIP, &a.ActivationIP, &a.VMID, &a.RedeemedInviteCode, &a.OwnInviteCode, &a.AccountIDMeta,
+			&a.RegisterIP, &a.ActivationIP, &a.RegisterCountry, &a.ActivationCountry,
+			&a.VMID, &a.RedeemedInviteCode, &a.OwnInviteCode, &a.AccountIDMeta,
 			&a.DeviceInfoJSON, &kaEnInt, &a.KeepaliveCount,
 			&a.LastKeepaliveAt, &a.KeepaliveStatus, &a.KeepaliveNote, &a.KeepaliveFailStreak,
 			&a.CreatedAt, &a.UpdatedAt,
@@ -1852,11 +2211,18 @@ func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]A
 			a.HasIOSKey = msLen > 0
 			a.KeepaliveEnabled = kaEnInt == 1
 			a.DeviceSummary = SummarizeDeviceInfoJSON(a.DeviceInfoJSON)
-			if ip := strings.TrimSpace(a.RegisterIP); ip != "" {
-				ipSet[ip] = true
+			a.DeviceRegion, a.DeviceLang = ParseDeviceRegionAndLangJSON(a.DeviceInfoJSON)
+			a.RegisterCountry = strings.ToUpper(strings.TrimSpace(a.RegisterCountry))
+			a.ActivationCountry = strings.ToUpper(strings.TrimSpace(a.ActivationCountry))
+			if a.RegisterCountry == "" {
+				if ip := strings.TrimSpace(a.RegisterIP); ip != "" {
+					ipSet[ip] = true
+				}
 			}
-			if ip := strings.TrimSpace(a.ActivationIP); ip != "" {
-				ipSet[ip] = true
+			if a.ActivationCountry == "" {
+				if ip := strings.TrimSpace(a.ActivationIP); ip != "" {
+					ipSet[ip] = true
+				}
 			}
 			out = append(out, a)
 		}
@@ -1869,25 +2235,29 @@ func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]A
 			ipArgs = append(ipArgs, ip)
 		}
 		countryByIP := map[string]string{}
-		if cRows, cErr := s.DB.Query("SELECT exit_ip, country_code FROM muse_proxies WHERE exit_ip IN ("+strings.Join(placeholders, ",")+") AND country_code <> ''", ipArgs...); cErr == nil {
+		if cRows, cErr := s.DB.Query("SELECT exit_ip, country_code FROM muse_proxies WHERE exit_ip IN ("+strings.Join(placeholders, ",")+") AND country_code <> '' ORDER BY updated_at ASC, id ASC", ipArgs...); cErr == nil {
 			for cRows.Next() {
 				var eip, cc string
 				if cRows.Scan(&eip, &cc) == nil && cc != "" {
-					countryByIP[strings.TrimSpace(eip)] = strings.TrimSpace(cc)
+					countryByIP[strings.TrimSpace(eip)] = strings.ToUpper(strings.TrimSpace(cc))
 				}
 			}
 			cRows.Close()
 		}
 		for i := range out {
-			if rip := strings.TrimSpace(out[i].RegisterIP); rip != "" {
-				out[i].RegisterCountry = countryByIP[rip]
+			if out[i].RegisterCountry == "" {
+				if rip := strings.TrimSpace(out[i].RegisterIP); rip != "" {
+					out[i].RegisterCountry = countryByIP[rip]
+				}
 			}
-			if aip := strings.TrimSpace(out[i].ActivationIP); aip != "" {
-				out[i].ActivationCountry = countryByIP[aip]
+			if out[i].ActivationCountry == "" {
+				if aip := strings.TrimSpace(out[i].ActivationIP); aip != "" {
+					out[i].ActivationCountry = countryByIP[aip]
+				}
 			}
 		}
 	}
-	return out, total, nil
+	return out, total, page, nil
 }
 
 // KeepaliveSummary returns counts of live accounts and their keepalive state distribution.
@@ -1972,6 +2342,13 @@ func (s *Store) ListProxiesPaged(tier, query, protocol string, page, pageSize in
 	var total int
 	if err := s.DB.QueryRow("SELECT COUNT(1) FROM muse_proxies WHERE "+whereSQL, args...).Scan(&total); err != nil {
 		return nil, 0, err
+	}
+	totalPages := (total + pageSize - 1) / pageSize
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	if page > totalPages {
+		page = totalPages
 	}
 	offset := (page - 1) * pageSize
 	q := "SELECT " + proxySelectCols + " FROM muse_proxies WHERE " + whereSQL + " ORDER BY " + orderSQL + " LIMIT ? OFFSET ?"

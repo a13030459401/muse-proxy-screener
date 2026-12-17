@@ -86,6 +86,34 @@ func (e *Engine) ResolveStrictOriginalProxy(acc *store.AccountRecord) ([]string,
 	return candidates, nil
 }
 
+// matchesAccountOriginalIP enforces strict original-IP pinning against DDNS host drift (e.g. opengw.net).
+// If neither ActivationIP nor RegisterIP was recorded yet, any resolved IP is permitted.
+func matchesAccountOriginalIP(acc *store.AccountRecord, actualIP string) bool {
+	if acc == nil {
+		return false
+	}
+	rip := strings.TrimSpace(acc.RegisterIP)
+	aip := strings.TrimSpace(acc.ActivationIP)
+	if rip == "" && aip == "" {
+		return true
+	}
+	got := strings.TrimSpace(actualIP)
+	if got == "" {
+		return false
+	}
+	return (aip != "" && strings.EqualFold(got, aip)) || (rip != "" && strings.EqualFold(got, rip))
+}
+
+func expectedAccountOriginalIP(acc *store.AccountRecord) string {
+	if acc == nil {
+		return ""
+	}
+	if aip := strings.TrimSpace(acc.ActivationIP); aip != "" {
+		return aip
+	}
+	return strings.TrimSpace(acc.RegisterIP)
+}
+
 func (e *Engine) resolveKeepaliveFailThreshold(opts KeepaliveOptions) int {
 	thresh := opts.FailThreshold
 	if thresh <= 0 && e != nil && e.Store != nil {
@@ -258,6 +286,23 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				e.log(logFn, "[%s] [保活] 原代理探活失败 (%s): %v", modeTag, mproxy.MaskProxyDisplay(uri), err)
 				continue
 			}
+			e.recordExitIPGeo(ipInfo)
+			if !matchesAccountOriginalIP(acc, ipInfo.IP) {
+				expectedIP := expectedAccountOriginalIP(acc)
+				lastDialErr = fmt.Errorf("原代理 %s 出口IP已漂移 (%s -> %s)，严格拒绝切IP", mproxy.MaskProxyDisplay(uri), expectedIP, ipInfo.IP)
+				mc.Close()
+				e.log(logFn, "[%s] [原IP漂移拦截] %s 当前出口 IP=%s 与账号原IP (注=%s / 活=%s) 不一致，拒绝发请求",
+					modeTag, mproxy.MaskProxyDisplay(uri), ipInfo.IP, acc.RegisterIP, acc.ActivationIP)
+				continue
+			}
+			if ipInfo.CountryCode != "" {
+				if acc.ActivationCountry == "" && acc.ActivationIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.ActivationIP)) {
+					acc.ActivationCountry = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+				}
+				if acc.RegisterCountry == "" && acc.RegisterIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.RegisterIP)) {
+					acc.RegisterCountry = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+				}
+			}
 
 			tokenRefreshed := false
 			if mc.TokenRefreshedAt == 0 || time.Since(time.Unix(mc.TokenRefreshedAt, 0)) >= proactiveTokenRefreshAge {
@@ -323,9 +368,12 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				acc.Status = cls.Status
 				acc.StatusDetail = fmt.Sprintf("[%s-保活探测] %s", modeTag, cls.Label)
 				acc.StatusTag = cls.Tag
-				note := fmt.Sprintf("当前非活号 (%s: %s)，暂不递增保活计数", cls.Status, cls.Label)
+				note := fmt.Sprintf("当前非活号 (%s: %s)，已暂停保活", cls.Status, cls.Label)
+				acc.KeepaliveEnabled = false
+				acc.KeepaliveStatus = "paused"
+				acc.KeepaliveNote = note
 				_, _ = e.Store.UpsertAccount(acc)
-				_ = e.Store.UpdateAccountKeepalive(acc.ID, true, false, "error", note, 0, false)
+				_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "paused", note, 0, false)
 				return &KeepaliveResult{
 					AccountID:      acc.ID,
 					Email:          acc.Email,
@@ -453,6 +501,23 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			e.log(logFn, "[WEB] [保活] 原代理探活失败 (%s): %v", mproxy.MaskProxyDisplay(uri), err)
 			continue
 		}
+		e.recordExitIPGeo(ipInfo)
+		if !matchesAccountOriginalIP(acc, ipInfo.IP) {
+			expectedIP := expectedAccountOriginalIP(acc)
+			lastDialErr = fmt.Errorf("原代理 %s 出口IP已漂移 (%s -> %s)，严格拒绝切IP", mproxy.MaskProxyDisplay(uri), expectedIP, ipInfo.IP)
+			wc.Close()
+			e.log(logFn, "[WEB] [原IP漂移拦截] %s 当前出口 IP=%s 与账号原IP (注=%s / 活=%s) 不一致，拒绝发请求",
+				mproxy.MaskProxyDisplay(uri), ipInfo.IP, acc.RegisterIP, acc.ActivationIP)
+			continue
+		}
+		if ipInfo.CountryCode != "" {
+			if acc.ActivationCountry == "" && acc.ActivationIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.ActivationIP)) {
+				acc.ActivationCountry = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+			}
+			if acc.RegisterCountry == "" && acc.RegisterIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.RegisterIP)) {
+				acc.RegisterCountry = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+			}
+		}
 		wc.LoadCookiesHeader(acc.Cookies)
 		exps := ParseCookiesExpJSON(acc.CookiesExpJSON)
 		cls, netRetry := e.checkWebSessionStatus(wc, logFn)
@@ -487,6 +552,28 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				AccountID:      acc.ID,
 				Email:          acc.Email,
 				Outcome:        "dead",
+				Detail:         note,
+				ExitIP:         ipInfo.IP,
+				ProxyURI:       mproxy.MaskProxyDisplay(uri),
+				KeepaliveCount: acc.KeepaliveCount,
+				AccountStatus:  acc.Status,
+			}, nil
+		}
+		if cls.Status != StatusLive {
+			wc.Close()
+			acc.Status = cls.Status
+			acc.StatusDetail = "[WEB-保活探测] " + cls.Label
+			acc.StatusTag = cls.Tag
+			note := fmt.Sprintf("当前非活号 (%s: %s)，已暂停保活", cls.Status, cls.Label)
+			acc.KeepaliveEnabled = false
+			acc.KeepaliveStatus = "paused"
+			acc.KeepaliveNote = note
+			_, _ = e.Store.UpsertAccount(acc)
+			_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "paused", note, 0, false)
+			return &KeepaliveResult{
+				AccountID:      acc.ID,
+				Email:          acc.Email,
+				Outcome:        "error",
 				Detail:         note,
 				ExitIP:         ipInfo.IP,
 				ProxyURI:       mproxy.MaskProxyDisplay(uri),

@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	stdhttp "net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -219,13 +220,21 @@ func (c *Client) Close() {
 }
 
 func (c *Client) SetLang(lang string) string {
+	return c.SetLangWithRegion(lang, "")
+}
+
+func (c *Client) SetLangWithRegion(lang, region string) string {
 	norm := strings.TrimSpace(lang)
 	if norm == "" || strings.EqualFold(norm, "auto") {
 		norm = "en-US"
 	}
 	c.Lang = norm
 	c.AcceptLanguage = FormatAcceptLanguage(norm)
-	c.Region = regionFromLang(norm)
+	if reg := strings.ToUpper(strings.TrimSpace(region)); reg != "" {
+		c.Region = reg
+	} else {
+		c.Region = regionFromLang(norm)
+	}
 	return norm
 }
 
@@ -792,7 +801,25 @@ func inspectExitIPWithGet(getFn func(targetURL, step, accept string) (*rawResp, 
 		}
 	}
 	if info.IP == "" {
-		endpoints := []string{"https://api.ipify.org?format=json", "https://api.myip.com", "https://ifconfig.me/ip"}
+		if wr, wErr := getFn("https://ipwho.is/", "inspect_exit_ip_ipwho", "application/json"); wErr == nil && wr != nil && wr.StatusCode == 200 {
+			m := parseJSONMap(wr.Body)
+			if okVal, _ := m["success"].(bool); okVal {
+				info.IP, _ = m["ip"].(string)
+				info.Country, _ = m["country"].(string)
+				cc, _ := m["country_code"].(string)
+				info.CountryCode = strings.ToUpper(strings.TrimSpace(cc))
+				info.Region, _ = m["region"].(string)
+				info.City, _ = m["city"].(string)
+				if conn, ok := m["connection"].(map[string]any); ok {
+					info.ISP, _ = conn["isp"].(string)
+					info.Org, _ = conn["org"].(string)
+				}
+				info.Source = "ipwho"
+			}
+		}
+	}
+	if info.IP == "" {
+		endpoints := []string{"https://api.myip.com", "https://api.ipify.org?format=json", "https://ifconfig.me/ip"}
 		for _, ep := range endpoints {
 			rr, e := getFn(ep, "exit_ip", "*/*")
 			if e != nil || rr == nil || rr.StatusCode != 200 {
@@ -809,6 +836,12 @@ func inspectExitIPWithGet(getFn func(targetURL, step, accept string) (*rawResp, 
 				m := parseJSONMap(rr.Body)
 				if ip, _ := m["ip"].(string); ip != "" {
 					info.IP = strings.TrimSpace(ip)
+					if cc, _ := m["cc"].(string); cc != "" && info.CountryCode == "" {
+						info.CountryCode = strings.ToUpper(strings.TrimSpace(cc))
+					}
+					if ctry, _ := m["country"].(string); ctry != "" && info.Country == "" {
+						info.Country = strings.TrimSpace(ctry)
+					}
 					info.Source = "fallback"
 					break
 				}
@@ -822,6 +855,84 @@ func inspectExitIPWithGet(getFn func(targetURL, step, accept string) (*rawResp, 
 		info.PTR = strings.TrimSuffix(names[0], ".")
 	}
 	return info, nil
+}
+
+// LookupIPGeoBatch resolves country/city/ISP metadata for up to 100 IPs per request via ip-api.com batch API.
+func LookupIPGeoBatch(ctx context.Context, ips []string) map[string]ExitIPInfo {
+	out := map[string]ExitIPInfo{}
+	seen := map[string]bool{}
+	clean := make([]string, 0, len(ips))
+	for _, raw := range ips {
+		ip := strings.TrimSpace(raw)
+		if ip == "" || seen[ip] || net.ParseIP(ip) == nil {
+			continue
+		}
+		seen[ip] = true
+		clean = append(clean, ip)
+	}
+	if len(clean) == 0 {
+		return out
+	}
+	hc := &stdhttp.Client{Timeout: 20 * time.Second}
+	for i := 0; i < len(clean); i += 100 {
+		if ctx.Err() != nil {
+			break
+		}
+		end := i + 100
+		if end > len(clean) {
+			end = len(clean)
+		}
+		chunk := clean[i:end]
+		payload, err := json.Marshal(chunk)
+		if err != nil {
+			continue
+		}
+		req, err := stdhttp.NewRequestWithContext(ctx, stdhttp.MethodPost,
+			"http://ip-api.com/batch?fields=status,query,country,countryCode,city,isp",
+			bytes.NewReader(payload))
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := hc.Do(req)
+		if err == nil && resp != nil {
+			if resp.StatusCode == 200 {
+				var rows []struct {
+					Status      string `json:"status"`
+					Query       string `json:"query"`
+					Country     string `json:"country"`
+					CountryCode string `json:"countryCode"`
+					City        string `json:"city"`
+					ISP         string `json:"isp"`
+				}
+				if decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rows); decErr == nil {
+					for _, r := range rows {
+						ip := strings.TrimSpace(r.Query)
+						cc := strings.ToUpper(strings.TrimSpace(r.CountryCode))
+						if r.Status == "success" && ip != "" && cc != "" {
+							out[ip] = ExitIPInfo{
+								IP:          ip,
+								Country:     strings.TrimSpace(r.Country),
+								CountryCode: cc,
+								City:        strings.TrimSpace(r.City),
+								ISP:         strings.TrimSpace(r.ISP),
+								Source:      "ip-api-batch",
+							}
+						}
+					}
+				}
+			}
+			resp.Body.Close()
+		}
+		if end < len(clean) {
+			select {
+			case <-ctx.Done():
+				return out
+			case <-time.After(1200 * time.Millisecond):
+			}
+		}
+	}
+	return out
 }
 
 var (

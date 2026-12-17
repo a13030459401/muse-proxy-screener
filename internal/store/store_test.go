@@ -238,3 +238,100 @@ func TestV161KeepaliveDefaultsSummaryAndRevokedFilter(t *testing.T) {
 		t.Fatalf("unexpected KeepaliveSummary: %+v", sum)
 	}
 }
+
+func TestV162DeadAccountStoppedDeadAndCountryPersistence(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "s_v162.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	id, err := st.UpsertAccount(&AccountRecord{
+		Email:             "deadcheck@example.com",
+		Status:            "live",
+		KeepaliveEnabled:  true,
+		KeepaliveStatus:   "ok",
+		RegisterIP:        "198.51.100.1",
+		ActivationIP:      "198.51.100.2",
+		RegisterCountry:   "jp",
+		ActivationCountry: "sg",
+	})
+	if err != nil {
+		t.Fatalf("UpsertAccount initial: %v", err)
+	}
+	got, err := st.GetAccountByID(id)
+	if err != nil || got.RegisterCountry != "JP" || got.ActivationCountry != "SG" {
+		t.Fatalf("expected JP/SG persisted countries, got %+v err=%v", got, err)
+	}
+
+	// Marking account dead on re-upsert must disable keepalive and set stopped_dead
+	_, err = st.UpsertAccount(&AccountRecord{
+		Email:        "deadcheck@example.com",
+		Status:       "dead_checkpoint",
+		StatusDetail: "dead_checkpoint",
+		StatusTag:    "DEAD:checkpoint",
+	})
+	if err != nil {
+		t.Fatalf("UpsertAccount dead: %v", err)
+	}
+	gotDead, err := st.GetAccountByID(id)
+	if err != nil {
+		t.Fatalf("GetAccountByID dead: %v", err)
+	}
+	if gotDead.KeepaliveEnabled || gotDead.KeepaliveStatus != "stopped_dead" {
+		t.Fatalf("expected keepalive_enabled=false & stopped_dead, got enabled=%v status=%q", gotDead.KeepaliveEnabled, gotDead.KeepaliveStatus)
+	}
+
+	// Keepalive-blacklisted rescreen helper skips ip:// placeholders & age_verification, and cleans placeholder after restore
+	_, _ = st.UpsertProxies([]ProxyRecord{
+		{URI: "socks5://ka-restore:1080", Protocol: "socks5", ExitIP: "203.0.113.10", Tier: TierBlacklisted, LastError: "[保活死号自动拉黑] session_invalid"},
+		{URI: "socks5://age-ver:1080", Protocol: "socks5", ExitIP: "203.0.113.11", Tier: TierBlacklisted, Source: "auto_age_verification", LastError: "age_verification"},
+	}, true)
+	if _, dbErr := st.DB.Exec(
+		`INSERT INTO muse_proxies (dedup_key, uri, protocol, exit_ip, tier, source, last_error) VALUES (?, ?, 'ip', '203.0.113.10', ?, 'auto_blacklist', ?)`,
+		"synthetic:ip:203.0.113.10", "ip://203.0.113.10", TierBlacklisted, "[保活死号自动拉黑] session_invalid",
+	); dbErr != nil {
+		t.Fatalf("insert synthetic ip:// row: %v", dbErr)
+	}
+	cands, err := st.ListKeepaliveBlacklistedProxies()
+	if err != nil || len(cands) != 1 || cands[0].URI != "socks5://ka-restore:1080" {
+		t.Fatalf("expected only dialable keepalive-blacklisted proxy, got %+v err=%v", cands, err)
+	}
+	if err := st.RestoreProbedProxyFromKeepaliveBlacklist(cands[0].ID, "203.0.113.10", "DE", "Frankfurt", "TestISP", "", 10, "low", 120, TierWaitlistOnly, false); err != nil {
+		t.Fatalf("RestoreProbedProxyFromKeepaliveBlacklist: %v", err)
+	}
+	if st.GetBlacklistedIPSet()["203.0.113.10"] {
+		t.Fatalf("expected synthetic ip://203.0.113.10 keepalive blacklist placeholder to be cleaned on restore")
+	}
+	restoredPx, err := st.GetProxyByID(cands[0].ID)
+	if err != nil || restoredPx.Tier != TierWaitlistOnly || restoredPx.CountryCode != "DE" {
+		t.Fatalf("unexpected restored proxy state: %+v err=%v", restoredPx, err)
+	}
+
+	noCountryID, _ := st.UpsertAccount(&AccountRecord{
+		Email:        "nocountry@example.com",
+		Status:       "live",
+		RegisterIP:   "203.0.113.10",
+		ActivationIP: "203.0.113.10",
+	})
+	// Simulate pre-v1.6.2 legacy account row with empty country columns
+	if _, dbErr := st.DB.Exec("UPDATE muse_accounts SET register_country = '', activation_country = '' WHERE id = ?", noCountryID); dbErr != nil {
+		t.Fatalf("clear legacy countries: %v", dbErr)
+	}
+	if updated := st.BackfillAccountCountriesFromProxies(false); updated < 1 {
+		t.Fatalf("expected BackfillAccountCountriesFromProxies to update >= 1 account, got %d", updated)
+	}
+	filledAcc, _ := st.GetAccountByID(noCountryID)
+	if filledAcc.RegisterCountry != "DE" || filledAcc.ActivationCountry != "DE" {
+		t.Fatalf("expected DE/DE backfilled on account, got %q/%q", filledAcc.RegisterCountry, filledAcc.ActivationCountry)
+	}
+	// Overwrite wrong country when overwrite=true
+	_, _ = st.DB.Exec("UPDATE muse_accounts SET register_country = 'FR' WHERE id = ?", noCountryID)
+	if updated := st.BackfillAccountCountriesFromProxies(true); updated < 1 {
+		t.Fatalf("expected BackfillAccountCountriesFromProxies(overwrite=true) to overwrite wrong FR -> DE, got %d", updated)
+	}
+	fixedAcc, _ := st.GetAccountByID(noCountryID)
+	if fixedAcc.RegisterCountry != "DE" {
+		t.Fatalf("expected FR overwritten to DE, got %q", fixedAcc.RegisterCountry)
+	}
+}
