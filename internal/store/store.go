@@ -2251,11 +2251,24 @@ func (s *Store) ListAccountsByIDs(ids []int64) ([]AccountRecord, error) {
 }
 
 // ListUnredeemedLiveAccounts returns live accounts with cookies or mobile_session and no redeemed invite code, excluding the target invite owner.
+// Accounts are prioritized by keepalive health (ok/active first, stopped_proxy last) and newest ID descending so batch redeem matches active fresh accounts.
 func (s *Store) ListUnredeemedLiveAccounts(excludeAccountID int64, excludeCode, excludeOwnerEmail string) ([]AccountRecord, error) {
 	rows, err := s.DB.Query("SELECT " + accountSelectCols + `
 		FROM muse_accounts
 		WHERE ` + unredeemedLiveSQL + `
-		ORDER BY id ASC`)
+		ORDER BY CASE COALESCE(keepalive_status, '')
+			WHEN 'ok' THEN 0
+			WHEN 'active' THEN 0
+			WHEN 'idle' THEN 1
+			WHEN '' THEN 1
+			WHEN 'proxy_retry' THEN 2
+			WHEN 'error' THEN 3
+			WHEN 'paused' THEN 4
+			WHEN 'stopped_proxy' THEN 5
+			ELSE 6
+		END ASC,
+		COALESCE(keepalive_fail_streak, 0) ASC,
+		id DESC`)
 	if err != nil {
 		return nil, err
 	}

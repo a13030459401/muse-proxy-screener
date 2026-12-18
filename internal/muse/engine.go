@@ -3737,6 +3737,7 @@ type RedeemOptions struct {
 	ClientMode         string
 	ExplicitProxyID    int64
 	AllowFallbackProxy bool
+	SkipProxyURIs      *sync.Map
 	LogFn              func(string)
 }
 
@@ -3815,7 +3816,35 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 	}
 
 	profile := e.defaultWebTLSProfile(reqMode)
+	var lockedWebDP *DeviceProfile
+	if parsedDP, dpErr := ParseDeviceProfile(acc.DeviceInfoJSON); dpErr == nil && parsedDP != nil {
+		lockedWebDP = parsedDP
+	} else if mobSess != nil && mobSess.Device != nil {
+		lockedWebDP = mobSess.Device
+	}
+	if lockedWebDP != nil && (reqMode == ClientModeIOS || reqMode == ClientModeIOSSafari) && strings.Contains(strings.ToLower(lockedWebDP.TLSProfile), "ios") {
+		profile = lockedWebDP.TLSProfile
+	}
+	markDeadAccount := func(status, detail, tag, notePrefix string) {
+		acc.Status = status
+		acc.StatusDetail = detail
+		acc.StatusTag = tag
+		if status == StatusDeadCheckpoint || status == StatusDeadAgeVerification {
+			acc.KeepaliveEnabled = false
+			acc.KeepaliveStatus = "stopped_dead"
+			acc.KeepaliveNote = fmt.Sprintf("%s (%s)，已停止保活", notePrefix, detail)
+		}
+	}
 	for _, uri := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if opts.SkipProxyURIs != nil {
+			if _, bad := opts.SkipProxyURIs.Load(uri); bad {
+				e.log(logFn, "[跳过本轮已失效代理] %s", mproxy.MaskProxyDisplay(uri))
+				continue
+			}
+		}
 		e.log(logFn, "账号 %s 准备兑换邀请码 %s，尝试代理 %s", acc.Email, code, mproxy.MaskProxyDisplay(uri))
 		if useMobile {
 			sess := *mobSess
@@ -3825,12 +3854,18 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 			modeTag := strings.ToUpper(sess.Platform)
 			mc, err := NewStefiMobileClientFromSession(ctx, sess, uri, "", "auto", 45)
 			if err != nil {
+				if opts.SkipProxyURIs != nil {
+					opts.SkipProxyURIs.Store(uri, err.Error())
+				}
 				e.log(logFn, "[%s] 代理连接失败 (%s): %v", modeTag, mproxy.MaskProxyDisplay(uri), err)
 				continue
 			}
 			ipInfo, err := mc.InspectExitIP(ctx)
 			if err != nil {
 				mc.Close()
+				if opts.SkipProxyURIs != nil {
+					opts.SkipProxyURIs.Store(uri, err.Error())
+				}
 				e.log(logFn, "[%s] 代理探活失败 (%s): %v", modeTag, mproxy.MaskProxyDisplay(uri), err)
 				continue
 			}
@@ -3855,9 +3890,7 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 			}
 			if cls.Status != StatusLive {
 				mc.Close()
-				acc.Status = cls.Status
-				acc.StatusDetail = fmt.Sprintf("[%s-兑前测号] %s", modeTag, cls.Label)
-				acc.StatusTag = cls.Tag
+				markDeadAccount(cls.Status, fmt.Sprintf("[%s-兑前测号] %s", modeTag, cls.Label), cls.Tag, "兑码前测号确认死号")
 				_, _ = e.Store.UpsertAccount(acc)
 				isDead := cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification
 				e.log(logFn, "[%s] [兑前测号] 账号 #%d %s 已更新为 %s (%s)，跳过刷码", modeTag, acc.ID, acc.Email, cls.Status, cls.Label)
@@ -3881,6 +3914,12 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 				}
 			}
 			ok, reason, rErr := mc.Redeem(code)
+			if rErr == nil && !ok && strings.HasPrefix(reason, "http-401:") {
+				if okRef, _, _ := mc.EnsureFreshMobileSession(logFn); okRef {
+					e.syncMobileClientToAccount(acc, mc)
+					ok, reason, rErr = mc.Redeem(code)
+				}
+			}
 			if rErr != nil {
 				mc.Close()
 				if isTransientCheckHTTPError(rErr) {
@@ -3914,9 +3953,7 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 				}, nil
 			}
 			if deadSt, deadLbl := ClassifyRedeemFailureDead(reason); deadSt != "" {
-				acc.Status = deadSt
-				acc.StatusDetail = fmt.Sprintf("[%s-兑码定性] %s", modeTag, deadLbl)
-				acc.StatusTag = "DEAD:" + deadSt + ":" + time.Now().Format("2006-01-02")
+				markDeadAccount(deadSt, fmt.Sprintf("[%s-兑码定性] %s", modeTag, deadLbl), "DEAD:"+deadSt+":"+time.Now().Format("2006-01-02"), "兑码风控确认死号")
 				_, _ = e.Store.UpsertAccount(acc)
 				e.log(logFn, "[%s] [兑码定性] 账号 #%d %s 触发风控/死号 (%s)，已改为 %s", modeTag, acc.ID, acc.Email, reason, deadSt)
 				return &RedeemResult{
@@ -3951,12 +3988,18 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 
 		c, err := NewClient(ctx, uri, profile, "auto", 45)
 		if err != nil {
+			if opts.SkipProxyURIs != nil {
+				opts.SkipProxyURIs.Store(uri, err.Error())
+			}
 			e.log(logFn, "代理连接失败 (%s): %v", mproxy.MaskProxyDisplay(uri), err)
 			continue
 		}
 		ipInfo, err := c.InspectExitIP()
 		if err != nil {
 			c.Close()
+			if opts.SkipProxyURIs != nil {
+				opts.SkipProxyURIs.Store(uri, err.Error())
+			}
 			e.log(logFn, "代理探活失败 (%s): %v", mproxy.MaskProxyDisplay(uri), err)
 			continue
 		}
@@ -3967,7 +4010,13 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 				mproxy.MaskProxyDisplay(uri), ipInfo.IP, acc.RegisterIP, acc.ActivationIP)
 			continue
 		}
-		if ipInfo.CountryCode != "" {
+		if lockedWebDP != nil && strings.TrimSpace(lockedWebDP.Lang) != "" {
+			reg := strings.TrimSpace(lockedWebDP.Region)
+			if reg == "" {
+				reg = ipInfo.CountryCode
+			}
+			c.SetLangWithRegion(lockedWebDP.Lang, reg)
+		} else if ipInfo.CountryCode != "" {
 			c.SetLangWithRegion(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
 		}
 		loaded := c.LoadCookiesHeader(acc.Cookies)
@@ -3986,9 +4035,7 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 		}
 		if cls.Status != StatusLive {
 			c.Close()
-			acc.Status = cls.Status
-			acc.StatusDetail = fmt.Sprintf("[WEB-兑前测号] %s", cls.Label)
-			acc.StatusTag = cls.Tag
+			markDeadAccount(cls.Status, fmt.Sprintf("[WEB-兑前测号] %s", cls.Label), cls.Tag, "兑码前测号确认死号")
 			_, _ = e.Store.UpsertAccount(acc)
 			isDead := cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification
 			e.log(logFn, "[WEB] [兑前测号] 账号 #%d %s 已更新为 %s (%s)，跳过刷码", acc.ID, acc.Email, cls.Status, cls.Label)
@@ -4036,9 +4083,7 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 			}, nil
 		}
 		if deadSt, deadLbl := ClassifyRedeemFailureDead(reason); deadSt != "" {
-			acc.Status = deadSt
-			acc.StatusDetail = fmt.Sprintf("[WEB-兑码定性] %s", deadLbl)
-			acc.StatusTag = "DEAD:" + deadSt + ":" + time.Now().Format("2006-01-02")
+			markDeadAccount(deadSt, fmt.Sprintf("[WEB-兑码定性] %s", deadLbl), "DEAD:"+deadSt+":"+time.Now().Format("2006-01-02"), "兑码风控确认死号")
 			_, _ = e.Store.UpsertAccount(acc)
 			e.log(logFn, "[WEB] [兑码定性] 账号 #%d %s 触发风控/死号 (%s)，已改为 %s", acc.ID, acc.Email, reason, deadSt)
 			return &RedeemResult{
