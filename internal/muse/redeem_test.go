@@ -52,6 +52,27 @@ func TestRedeemStatusParsing(t *testing.T) {
 			wantOK:     false,
 			wantReason: "used_up",
 		},
+		{
+			name:       "429 rate limit reached must NOT mark invite used_up",
+			statusCode: 429,
+			body:       `{"detail":"Rate limit reached, please try again later"}`,
+			wantOK:     false,
+			wantReason: "http-429:Rate limit reached, please try again later",
+		},
+		{
+			name:       "401 session invalid Japanese must NOT mark invite invalid",
+			statusCode: 401,
+			body:       `{"detail":"セッションが無効またはアカウントが存在しません"}`,
+			wantOK:     false,
+			wantReason: "http-401:セッションが無効またはアカウントが存在しません",
+		},
+		{
+			name:       "400 daily rate limit reached must NOT mark invite used_up",
+			statusCode: 400,
+			body:       `{"detail":"Daily limit reached for this account"}`,
+			wantOK:     false,
+			wantReason: "http-400:Daily limit reached for this account",
+		},
 	}
 
 	for _, tc := range cases {

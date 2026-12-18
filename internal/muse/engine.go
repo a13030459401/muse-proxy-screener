@@ -33,6 +33,9 @@ type Engine struct {
 	actCooldownUntil map[int64]time.Time
 	actFailStreak    map[int64]int
 	actRRCursor      uint64
+
+	kaInFlightMu sync.Mutex
+	kaInFlight   map[int64]chan struct{}
 }
 
 func NewEngine(st *store.Store) *Engine {
@@ -346,15 +349,53 @@ func (e *Engine) markActivationProxyTried(proxyID int64, exitIP string, activate
 	e.markActivationProxyOutcome(proxyID, exitIP, StatusWaitlist, nil)
 }
 
+func (e *Engine) acquireAccountKeepaliveSlot(ctx context.Context, accID int64) (func(), error) {
+	if e == nil || accID <= 0 {
+		return func() {}, nil
+	}
+	for {
+		e.kaInFlightMu.Lock()
+		if e.kaInFlight == nil {
+			e.kaInFlight = map[int64]chan struct{}{}
+		}
+		waitCh, busy := e.kaInFlight[accID]
+		if !busy {
+			doneCh := make(chan struct{})
+			e.kaInFlight[accID] = doneCh
+			e.kaInFlightMu.Unlock()
+			return func() {
+				e.kaInFlightMu.Lock()
+				if cur, ok := e.kaInFlight[accID]; ok && cur == doneCh {
+					delete(e.kaInFlight, accID)
+				}
+				e.kaInFlightMu.Unlock()
+				close(doneCh)
+			}, nil
+		}
+		e.kaInFlightMu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 func (e *Engine) markActivationProxyOutcome(proxyID int64, exitIP, accountStatus string, logFn func(string)) bool {
 	if proxyID > 0 {
 		today := time.Now().Format("2006-01-02")
+		prefix := today + "#"
 		e.actRotMu.Lock()
 		e.ensureActivationMapsLocked()
+		for k := range e.actDailyUsed {
+			if !strings.HasPrefix(k, prefix) {
+				delete(e.actDailyUsed, k)
+			}
+		}
 		e.actUseCount[proxyID]++
 		e.actLastFirstID = proxyID
 		if accountStatus == StatusLive {
-			e.actDailyUsed[today+"#"+strconv.FormatInt(proxyID, 10)]++
+			e.actDailyUsed[prefix+strconv.FormatInt(proxyID, 10)]++
 		}
 		e.actRotMu.Unlock()
 	}
@@ -581,6 +622,51 @@ type ProbeResult struct {
 	Error       string `json:"error"`
 }
 
+func (e *Engine) tryReserveActivationSlot(p store.ProxyRecord, maxDailyAct int) bool {
+	if p.ID <= 0 {
+		return true
+	}
+	today := time.Now().Format("2006-01-02")
+	prefix := today + "#"
+	key := prefix + strconv.FormatInt(p.ID, 10)
+	e.actRotMu.Lock()
+	defer e.actRotMu.Unlock()
+	e.ensureActivationMapsLocked()
+	for k := range e.actDailyUsed {
+		if !strings.HasPrefix(k, prefix) {
+			delete(e.actDailyUsed, k)
+		}
+	}
+	if maxDailyAct > 0 {
+		dbUsed := 0
+		if strings.TrimSpace(p.DailyActDate) == today {
+			dbUsed = p.DailyActCount
+		}
+		memUsed := e.actDailyUsed[key]
+		if dbUsed > memUsed {
+			memUsed = dbUsed
+		}
+		if memUsed >= maxDailyAct {
+			return false
+		}
+		e.actDailyUsed[key] = memUsed + 1
+	}
+	e.actUseCount[p.ID]++
+	return true
+}
+
+func (e *Engine) releaseReservedActivationSlot(proxyID int64, maxDailyAct int) {
+	if proxyID <= 0 || maxDailyAct <= 0 {
+		return
+	}
+	key := time.Now().Format("2006-01-02") + "#" + strconv.FormatInt(proxyID, 10)
+	e.actRotMu.Lock()
+	if cur := e.actDailyUsed[key]; cur > 0 {
+		e.actDailyUsed[key] = cur - 1
+	}
+	e.actRotMu.Unlock()
+}
+
 // ProbeProxy tests a single proxy for exit IP, cleanliness, Scamalytics, and muse.ai open_home + consent + restart.
 func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudScore int, allowHosting bool, targetTierOnPass string) ProbeResult {
 	res := ProbeResult{
@@ -595,13 +681,23 @@ func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudSc
 	if targetTierOnPass == "" {
 		targetTierOnPass = store.TierWaitlistOnly
 	}
+	saveProbe := func(tier, errMsg string, museOK bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = e.Store.UpdateProxyProbeResult(p.ID, res.ExitIP, res.CountryCode, res.City, res.ISP, res.PTR, res.FraudScore, res.FraudRisk, res.LatencyMS, tier, errMsg, museOK)
+	}
+	if ctx.Err() != nil {
+		res.Error = ctx.Err().Error()
+		return res
+	}
 	t0 := time.Now()
 	profile := e.defaultWebTLSProfile(ClientModeIOSSafari)
 	c, err := NewClient(ctx, p.URI, profile, "auto", 30)
 	if err != nil {
 		res.Error = err.Error()
 		res.LatencyMS = int(time.Since(t0).Milliseconds())
-		_ = e.Store.UpdateProxyProbeResult(p.ID, "", "", "", "", "", -1, "", res.LatencyMS, store.TierUnusable, res.Error, false)
+		saveProbe(store.TierUnusable, res.Error, false)
 		return res
 	}
 	defer c.Close()
@@ -610,7 +706,7 @@ func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudSc
 	if err != nil {
 		res.Error = "出口IP探测失败: " + err.Error()
 		res.LatencyMS = int(time.Since(t0).Milliseconds())
-		_ = e.Store.UpdateProxyProbeResult(p.ID, "", "", "", "", "", -1, "", res.LatencyMS, store.TierUnusable, res.Error, false)
+		saveProbe(store.TierUnusable, res.Error, false)
 		return res
 	}
 	res.ExitIP = ipInfo.IP
@@ -625,7 +721,7 @@ func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudSc
 	if ipInfo.Proxy || (!allowHosting && ipInfo.Hosting) {
 		res.Error = fmt.Sprintf("脏IP标记 (proxy=%v, hosting=%v)", ipInfo.Proxy, ipInfo.Hosting)
 		res.LatencyMS = int(time.Since(t0).Milliseconds())
-		_ = e.Store.UpdateProxyProbeResult(p.ID, res.ExitIP, res.CountryCode, res.City, res.ISP, res.PTR, -1, "", res.LatencyMS, store.TierUnusable, res.Error, false)
+		saveProbe(store.TierUnusable, res.Error, false)
 		return res
 	}
 
@@ -637,13 +733,13 @@ func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudSc
 		if sc.AnonVPN || sc.PublicProx {
 			res.Error = fmt.Sprintf("Scamalytics 标记匿名VPN/公开代理 (vpn=%v, proxy=%v)", sc.AnonVPN, sc.PublicProx)
 			res.LatencyMS = int(time.Since(t0).Milliseconds())
-			_ = e.Store.UpdateProxyProbeResult(p.ID, res.ExitIP, res.CountryCode, res.City, res.ISP, res.PTR, res.FraudScore, res.FraudRisk, res.LatencyMS, store.TierUnusable, res.Error, false)
+			saveProbe(store.TierUnusable, res.Error, false)
 			return res
 		}
 		if sc.HasScore && sc.Score > maxFraudScore {
 			res.Error = fmt.Sprintf("Scamalytics 欺诈分过高 (%d > %d)", sc.Score, maxFraudScore)
 			res.LatencyMS = int(time.Since(t0).Milliseconds())
-			_ = e.Store.UpdateProxyProbeResult(p.ID, res.ExitIP, res.CountryCode, res.City, res.ISP, res.PTR, res.FraudScore, res.FraudRisk, res.LatencyMS, store.TierUnusable, res.Error, false)
+			saveProbe(store.TierUnusable, res.Error, false)
 			return res
 		}
 	}
@@ -656,13 +752,13 @@ func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudSc
 			res.Error = fmt.Sprintf("muse.ai 首页 HTTP %d", home.StatusCode)
 		}
 		res.LatencyMS = int(time.Since(t0).Milliseconds())
-		_ = e.Store.UpdateProxyProbeResult(p.ID, res.ExitIP, res.CountryCode, res.City, res.ISP, res.PTR, res.FraudScore, res.FraudRisk, res.LatencyMS, store.TierUnusable, res.Error, false)
+		saveProbe(store.TierUnusable, res.Error, false)
 		return res
 	}
 	if _, err := c.ConsentStatus(); err != nil {
 		res.Error = "consent/status 失败: " + err.Error()
 		res.LatencyMS = int(time.Since(t0).Milliseconds())
-		_ = e.Store.UpdateProxyProbeResult(p.ID, res.ExitIP, res.CountryCode, res.City, res.ISP, res.PTR, res.FraudScore, res.FraudRisk, res.LatencyMS, store.TierUnusable, res.Error, false)
+		saveProbe(store.TierUnusable, res.Error, false)
 		return res
 	}
 	csrf, err := c.Restart()
@@ -673,7 +769,7 @@ func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudSc
 			res.Error = "native/restart 未返回 csrf"
 		}
 		res.LatencyMS = int(time.Since(t0).Milliseconds())
-		_ = e.Store.UpdateProxyProbeResult(p.ID, res.ExitIP, res.CountryCode, res.City, res.ISP, res.PTR, res.FraudScore, res.FraudRisk, res.LatencyMS, store.TierUnusable, res.Error, false)
+		saveProbe(store.TierUnusable, res.Error, false)
 		return res
 	}
 
@@ -687,7 +783,7 @@ func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudSc
 	} else {
 		res.Tier = targetTierOnPass
 	}
-	_ = e.Store.UpdateProxyProbeResult(p.ID, res.ExitIP, res.CountryCode, res.City, res.ISP, res.PTR, res.FraudScore, res.FraudRisk, res.LatencyMS, res.Tier, "", true)
+	saveProbe(res.Tier, "", true)
 	return res
 }
 
@@ -1211,6 +1307,9 @@ func (e *Engine) RegisterOnce(ctx context.Context, opt RegisterOptions) (*store.
 
 	ckHdr, ckExps := runner.ExportCookiesWithExpiry()
 	webDP := DeterministicDeviceProfile(email, clientMode, profile, c.Lang)
+	if regCountry != "" {
+		webDP.Region = regCountry
+	}
 	acc := &store.AccountRecord{
 		Email:          email,
 		Password:       usedPassword,
@@ -1571,13 +1670,17 @@ func (e *Engine) registerMobileOnce(
 			}
 		}
 	} else if cls.Status == StatusDeadAgeVerification {
-		if isolated, _ := e.Store.RecordAgeVerificationIP(actExitIP, actProxyURI, cls.Status); isolated {
+		if ev.DeadOnActivationProxy {
+			e.log(opt.LogFn, "[%s] [激活代理死号] 出口 IP %s 触发年龄验证（已交由激活代理风控计数）", modeTag, actExitIP)
+		} else if isolated, _ := e.Store.RecordAgeVerificationIP(actExitIP, actProxyURI, cls.Status); isolated {
 			e.log(opt.LogFn, "[%s] [年龄验证自动隔离] 出口 IP %s 触发年龄验证，已移入【触发年龄验证】分组且后续不再使用", modeTag, actExitIP)
 		} else {
 			e.log(opt.LogFn, "[%s] [激活专用IP保护] 出口 IP %s 属于激活专用名单，跳过隔离", modeTag, actExitIP)
 		}
 	} else if cls.Status == StatusDeadCheckpoint {
-		if bl, _ := e.Store.RecordDeadIP(actExitIP, actProxyURI, cls.Status); bl {
+		if ev.DeadOnActivationProxy {
+			e.log(opt.LogFn, "[%s] [激活代理死号] 出口 IP %s 产生 %s（已交由激活代理风控计数）", modeTag, actExitIP, cls.Status)
+		} else if bl, _ := e.Store.RecordDeadIP(actExitIP, actProxyURI, cls.Status); bl {
 			e.log(opt.LogFn, "[%s] [死号自动拉黑] 出口 IP %s 产生 %s，已自动归入黑名单池", modeTag, actExitIP, cls.Status)
 		} else {
 			e.log(opt.LogFn, "[%s] [激活专用IP保护] 出口 IP %s 属于激活专用名单，跳过拉黑", modeTag, actExitIP)
@@ -1591,17 +1694,18 @@ func (e *Engine) registerMobileOnce(
 }
 
 type mobileActivationEval struct {
-	Live           bool
-	WLJoined       bool
-	WLStatus       string
-	WLReason       string
-	ChkType        string
-	ChkReason      string
-	AgeRequired    bool
-	SwitchedClient *StefiMobileClient
-	ExitIP         string
-	ProxyURI       string
-	CountryCode    string
+	Live                  bool
+	WLJoined              bool
+	WLStatus              string
+	WLReason              string
+	ChkType               string
+	ChkReason             string
+	AgeRequired           bool
+	DeadOnActivationProxy bool
+	SwitchedClient        *StefiMobileClient
+	ExitIP                string
+	ProxyURI              string
+	CountryCode           string
 }
 
 func detectMobileDeadSignals(actMap map[string]any, tosResp *rawResp, wlData map[string]any) (chkType, chkReason string, ageRequired bool) {
@@ -1860,17 +1964,17 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 					continue
 				}
 				e.clearActivationDialFailure(ap.ID)
-				if ap.ID > 0 {
-					e.actRotMu.Lock()
-					e.ensureActivationMapsLocked()
-					e.actUseCount[ap.ID]++
-					e.actRotMu.Unlock()
+				if !e.tryReserveActivationSlot(ap, maxDailyAct) {
+					e.log(logFn, "[%s] [激活限额跳过] 代理 #%d 今日激活名额已满，跳过本轮复用", modeTag, ap.ID)
+					alt.Close()
+					continue
 				}
 				if ipInfo.CountryCode != "" {
 					alt.SetLang(LangFromCountry(ipInfo.CountryCode, alt.Lang), ipInfo.CountryCode)
 				}
 				actRes2 := alt.ActivateAndRedeem("")
 				if actRes2.Live {
+					e.releaseReservedActivationSlot(ap.ID, maxDailyAct)
 					e.markActivationProxyOutcome(ap.ID, ipInfo.IP, StatusLive, logFn)
 					e.log(logFn, "[%s] [等待名单-激活IP刷新] 切换至激活IP %s (代理#%d) 后账号已直接激活！", modeTag, ipInfo.IP, ap.ID)
 					if ev.SwitchedClient != nil {
@@ -1884,9 +1988,11 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 					ev.WLStatus = "activated"
 					break
 				}
+				e.releaseReservedActivationSlot(ap.ID, maxDailyAct)
 				if actRes2.ErrorType == "ageConfirmationRequired" {
 					e.markActivationProxyOutcome(ap.ID, ipInfo.IP, StatusDeadAgeVerification, logFn)
 					ev.AgeRequired = true
+					ev.DeadOnActivationProxy = true
 					ev.ChkReason = "ccv_required"
 					alt.Close()
 					break
@@ -1894,6 +2000,7 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 				if actRes2.ErrorType == "checkpointRequired" || actRes2.ErrorType == "session_invalid" {
 					e.markActivationProxyOutcome(ap.ID, ipInfo.IP, StatusDeadCheckpoint, logFn)
 					ev.ChkType = actRes2.ErrorType
+					ev.DeadOnActivationProxy = true
 					alt.Close()
 					break
 				}
@@ -2173,17 +2280,26 @@ func (e *Engine) completeLiveMobileAccount(ctx context.Context, c *StefiMobileCl
 			_ = activeClient.StatefulSharing()
 		}
 		if strings.TrimSpace(acc.RedeemedInviteCode) == "" && pendingManualCode != "" {
-			var codeID int64
-			if inv, err := e.Store.GetInviteCodeByCode(pendingManualCode); err == nil && inv != nil {
-				codeID = inv.ID
-			}
-			ok, reason, _ := activeClient.Redeem(pendingManualCode)
-			e.log(opt.LogFn, "[%s] [Web兜底] 手动邀请码兑换 %s -> ok=%v reason=%s", modeTag, pendingManualCode, ok, reason)
-			if ok {
-				acc.RedeemedInviteCode = pendingManualCode
-				_ = e.Store.RecordInviteRedemption(codeID, pendingManualCode, acc.ID, acc.Email, "ok", reason)
+			if opt.InviteExhausted != nil && opt.InviteExhausted.Load() {
+				e.log(opt.LogFn, "[%s] [Web兜底] 手动邀请码 %s 已耗尽/无效，跳过兑换", modeTag, pendingManualCode)
 			} else {
-				_ = e.Store.RecordInviteRedemption(codeID, pendingManualCode, acc.ID, acc.Email, reason, "web fallback manual redeem failed")
+				var codeID int64
+				if inv, err := e.Store.GetInviteCodeByCode(pendingManualCode); err == nil && inv != nil {
+					codeID = inv.ID
+				}
+				ok, reason, _ := activeClient.Redeem(pendingManualCode)
+				e.log(opt.LogFn, "[%s] [Web兜底] 手动邀请码兑换 %s -> ok=%v reason=%s", modeTag, pendingManualCode, ok, reason)
+				if ok {
+					acc.RedeemedInviteCode = pendingManualCode
+					_ = e.Store.RecordInviteRedemption(codeID, pendingManualCode, acc.ID, acc.Email, "ok", reason)
+				} else if reason == "used_up" || reason == "invalid" {
+					if opt.InviteExhausted != nil {
+						opt.InviteExhausted.Store(true)
+					}
+					_ = e.Store.RecordInviteRedemption(codeID, pendingManualCode, acc.ID, acc.Email, reason, "web fallback manual invite exhausted/invalid")
+				} else {
+					_ = e.Store.RecordInviteRedemption(codeID, pendingManualCode, acc.ID, acc.Email, reason, "web fallback manual redeem failed")
+				}
 			}
 		}
 		if acc.OwnInviteCode == "" {
@@ -2500,6 +2616,7 @@ type RecheckOptions struct {
 	ExplicitProxyID      int64
 	UseOriginalIP        bool
 	UpgradeMobileSession bool
+	SkipProxyURIs        *sync.Map
 	LogFn                func(string)
 }
 
@@ -2629,6 +2746,13 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 		attempted := false
 		var lastUpgradeErr error
 		for _, p := range proxies {
+			pURI := strings.TrimSpace(p.URI)
+			if opts.SkipProxyURIs != nil && pURI != "" {
+				if _, dead := opts.SkipProxyURIs.Load(pURI); dead {
+					e.log(logFn, "[%s] 跳过本批已知失效/漂移代理: %s", modeTag, mproxy.MaskProxyDisplay(p.URI))
+					continue
+				}
+			}
 			if opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
 				e.log(logFn, "[%s] 【原IP复核】账号 %s，使用原代理 %s (原IP=%s)", modeTag, acc.Email, mproxy.MaskProxyDisplay(p.URI), acc.RegisterIP)
 			} else {
@@ -2660,6 +2784,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 				mc, err = NewStefiMobileClient(ctx, effMode, p.URI, e.Store.GetSettingDefault("default_impersonate", "safari260_ios"), "auto", 45, "")
 			}
 			if err != nil {
+				if opts.SkipProxyURIs != nil && pURI != "" {
+					opts.SkipProxyURIs.Store(pURI, true)
+				}
 				if p.Tier == store.TierActivationOnly && p.ID > 0 {
 					e.recordActivationDialFailure(p.ID, p.ExitIP, err.Error(), logFn)
 				}
@@ -2669,6 +2796,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			ipInfo, err := mc.InspectExitIP(ctx)
 			if err != nil {
 				mc.Close()
+				if opts.SkipProxyURIs != nil && pURI != "" {
+					opts.SkipProxyURIs.Store(pURI, true)
+				}
 				if p.Tier == store.TierActivationOnly && p.ID > 0 {
 					e.recordActivationDialFailure(p.ID, p.ExitIP, err.Error(), logFn)
 				}
@@ -2747,7 +2877,7 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			_, _ = mc.TOSStatus()
 			tosResp, _ := mc.AcceptTOS("", "")
 			invResp, _ := mc.Invite()
-			live := isMobileActivationLive(actMap, invResp)
+			live := actErr == nil && len(actMap) > 0 && isMobileActivationLive(actMap, invResp)
 			if !live && len(actMap) > 0 {
 				ccvSt, _ := actMap["ccv_status"].(string)
 				if !strings.EqualFold(strings.TrimSpace(ccvSt), "ccv_required") {
@@ -2855,6 +2985,13 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 
 	attempted := false
 	for _, p := range proxies {
+		pURI := strings.TrimSpace(p.URI)
+		if opts.SkipProxyURIs != nil && pURI != "" {
+			if _, dead := opts.SkipProxyURIs.Load(pURI); dead {
+				e.log(logFn, "跳过本批已知失效/漂移代理: %s", mproxy.MaskProxyDisplay(p.URI))
+				continue
+			}
+		}
 		if opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
 			e.log(logFn, "【原IP复核】账号 %s，使用原代理 %s (原IP=%s)", acc.Email, mproxy.MaskProxyDisplay(p.URI), acc.RegisterIP)
 		} else {
@@ -2862,6 +2999,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 		}
 		c, err := NewClient(ctx, p.URI, profile, "auto", 45)
 		if err != nil {
+			if opts.SkipProxyURIs != nil && pURI != "" {
+				opts.SkipProxyURIs.Store(pURI, true)
+			}
 			if p.Tier == store.TierActivationOnly && p.ID > 0 {
 				e.recordActivationDialFailure(p.ID, p.ExitIP, err.Error(), logFn)
 			}
@@ -2871,6 +3011,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 		ipInfo, err := c.InspectExitIP()
 		if err != nil {
 			c.Close()
+			if opts.SkipProxyURIs != nil && pURI != "" {
+				opts.SkipProxyURIs.Store(pURI, true)
+			}
 			if p.Tier == store.TierActivationOnly && p.ID > 0 {
 				e.recordActivationDialFailure(p.ID, p.ExitIP, err.Error(), logFn)
 			}
@@ -3450,7 +3593,7 @@ func (e *Engine) CheckAccountStatus(ctx context.Context, accID int64, opts Check
 				continue
 			}
 			e.recordExitIPGeo(ipInfo)
-			if opts.UseOriginalIP && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+			if opts.UseOriginalIP && opts.ExplicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
 				mc.Close()
 				e.log(logFn, "[%s] [原IP漂移拦截] 原代理 %s 当前出口 IP=%s 与账号原IP (注=%s / 活=%s) 不一致，跳过测号",
 					modeTag, mproxy.MaskProxyDisplay(uri), ipInfo.IP, acc.RegisterIP, acc.ActivationIP)
@@ -3692,6 +3835,12 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 				continue
 			}
 			e.recordExitIPGeo(ipInfo)
+			if !opts.AllowFallbackProxy && explicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+				mc.Close()
+				e.log(logFn, "[%s] [原IP漂移拦截] 原代理 %s 当前出口 IP=%s 与账号原IP (注=%s / 活=%s) 不一致，拒绝发请求",
+					modeTag, mproxy.MaskProxyDisplay(uri), ipInfo.IP, acc.RegisterIP, acc.ActivationIP)
+				continue
+			}
 			if !mc.DeviceLocked && ipInfo.CountryCode != "" {
 				mc.SetLang(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
 			}
@@ -3812,6 +3961,12 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 			continue
 		}
 		e.recordExitIPGeo(ipInfo)
+		if !opts.AllowFallbackProxy && explicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+			c.Close()
+			e.log(logFn, "[WEB] [原IP漂移拦截] 原代理 %s 当前出口 IP=%s 与账号原IP (注=%s / 活=%s) 不一致，拒绝发请求",
+				mproxy.MaskProxyDisplay(uri), ipInfo.IP, acc.RegisterIP, acc.ActivationIP)
+			continue
+		}
 		if ipInfo.CountryCode != "" {
 			c.SetLangWithRegion(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
 		}
@@ -3926,12 +4081,25 @@ func (e *Engine) ScreenProxiesConcurrent(ctx context.Context, proxies []store.Pr
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for i, p := range proxies {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		go func(idx int, rec store.ProxyRecord) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
 			r := e.ProbeProxy(ctx, rec, maxFraud, allowHosting, targetTier)
+			if ctx.Err() != nil {
+				return
+			}
 			mu.Lock()
 			results[idx] = r
 			mu.Unlock()
@@ -4118,7 +4286,7 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 				continue
 			}
 			e.recordExitIPGeo(ipInfo)
-			if opts.UseOriginalIP && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+			if opts.UseOriginalIP && opts.ExplicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
 				lastErr = fmt.Errorf("原代理 %s 出口IP已漂移 (%s -> %s)，拒绝换取 Web-Cookies", mproxy.MaskProxyDisplay(uri), expectedAccountOriginalIP(acc), ipInfo.IP)
 				e.log(logFn, "[Web-Cookies] [原IP漂移拦截] #%d %s (%s -> %s)", acc.ID, mproxy.MaskProxyDisplay(uri), expectedAccountOriginalIP(acc), ipInfo.IP)
 				mc.Close()
@@ -4172,7 +4340,7 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 				continue
 			}
 			e.recordExitIPGeo(ipInfo)
-			if opts.UseOriginalIP && !matchesAccountOriginalIP(acc, ipInfo.IP) {
+			if opts.UseOriginalIP && opts.ExplicitProxyID == 0 && !matchesAccountOriginalIP(acc, ipInfo.IP) {
 				lastErr = fmt.Errorf("原代理 %s 出口IP已漂移 (%s -> %s)，拒绝换取 Web-Cookies", mproxy.MaskProxyDisplay(uri), expectedAccountOriginalIP(acc), ipInfo.IP)
 				e.log(logFn, "[Web-Cookies] [原IP漂移拦截] #%d %s (%s -> %s)", acc.ID, mproxy.MaskProxyDisplay(uri), expectedAccountOriginalIP(acc), ipInfo.IP)
 				wc.Close()
@@ -4403,7 +4571,8 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 				}
 			}
 		}
-		hdr, exps = wc.ExportCookiesWithExpiry()
+		hdr, freshExps := wc.ExportCookiesWithExpiry()
+		exps = mergeCookieExpiryMaps(exps, freshExps)
 
 		wc.Close()
 		if mc != nil {
@@ -4573,6 +4742,9 @@ func (e *Engine) SyncMobileSessionWithOptions(ctx context.Context, accID int64, 
 		if err != nil {
 			lastErr = err
 			continue
+		}
+		if acc.DeviceInfoJSON == "" {
+			mc.DeviceLocked = false
 		}
 		ipInfo, err = mc.InspectExitIP(ctx)
 		if err != nil {

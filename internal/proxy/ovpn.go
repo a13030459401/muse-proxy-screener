@@ -330,12 +330,14 @@ func ParseOVPNURL(raw string) (*openvpn.ClientConfig, error) {
 	cfg := &openvpn.ClientConfig{
 		RemoteHost:   host,
 		RemotePort:   uint16(port),
-		Proto:        normalizeOVPNProto(q.Get("proto")),
 		Cipher:       strings.ToUpper(strings.TrimSpace(q.Get("cipher"))),
 		Auth:         strings.ToUpper(strings.TrimSpace(q.Get("auth"))),
 		CompLZO:      strings.ToLower(strings.TrimSpace(q.Get("comp_lzo"))),
 		KeyDirection: strings.TrimSpace(q.Get("kd")),
 		Dev:          "tun",
+	}
+	if p := strings.TrimSpace(q.Get("proto")); p != "" {
+		cfg.Proto = normalizeOVPNProto(p)
 	}
 	if dc := strings.TrimSpace(q.Get("data_ciphers")); dc != "" {
 		dc = strings.ReplaceAll(dc, ":", ",")
@@ -359,6 +361,9 @@ func ParseOVPNURL(raw string) (*openvpn.ClientConfig, error) {
 			return nil, fmt.Errorf("decode ovpn_b64: %w", err)
 		}
 		applyOVPNProfileFields(cfg, string(profBytes))
+	}
+	if cfg.Proto == "" {
+		cfg.Proto = openvpn.ProtoTCP
 	}
 	for param, target := range map[string]*[]byte{
 		"ca_b64":   &cfg.CA,
@@ -406,13 +411,14 @@ func ParseOVPNURL(raw string) (*openvpn.ClientConfig, error) {
 
 // OVPNSession wraps a live userspace OpenVPN tunnel backed by gVisor netstack (zero root / zero TUN / zero ports).
 type OVPNSession struct {
-	client   *openvpn.Client
-	tunDev   tun.Device
-	tnet     *netstack.Net
-	LocalIP  netip.Addr
-	cancel   context.CancelFunc
-	closed   atomic.Bool
-	once     sync.Once
+	client     *openvpn.Client
+	tunDev     tun.Device
+	tunWriteMu sync.RWMutex
+	tnet       *netstack.Net
+	LocalIP    netip.Addr
+	cancel     context.CancelFunc
+	closed     atomic.Bool
+	once       sync.Once
 }
 
 func (s *OVPNSession) Close() {
@@ -430,6 +436,8 @@ func (s *OVPNSession) Close() {
 		if s.tunDev != nil {
 			go func() {
 				defer func() { _ = recover() }()
+				s.tunWriteMu.Lock()
+				s.tunWriteMu.Unlock()
 				_ = s.tunDev.Close()
 			}()
 		}
@@ -504,11 +512,14 @@ func DialOVPNSession(ctx context.Context, cfg *openvpn.ClientConfig) (*OVPNSessi
 	hsCtx, hsCancel := context.WithTimeout(ctx, hsTimeout)
 	stopHS := context.AfterFunc(hsCtx, func() { _ = client.Close() })
 	push, err := client.Handshake(hsCtx)
-	stopHS()
+	hsOK := stopHS()
 	hsCancel()
-	if err != nil {
+	if err != nil || !hsOK {
 		_ = client.Close()
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return nil, context.DeadlineExceeded
 	}
 
 	var localAddrs []netip.Addr
@@ -580,7 +591,11 @@ func DialOVPNSession(ctx context.Context, cfg *openvpn.ClientConfig) (*OVPNSessi
 				return
 			}
 			if len(pkt) > 0 {
-				_, _ = tunDev.Write([][]byte{pkt}, 0)
+				sess.tunWriteMu.RLock()
+				if !sess.closed.Load() {
+					_, _ = tunDev.Write([][]byte{pkt}, 0)
+				}
+				sess.tunWriteMu.RUnlock()
 			}
 		}
 	}()
@@ -590,20 +605,21 @@ func DialOVPNSession(ctx context.Context, cfg *openvpn.ClientConfig) (*OVPNSessi
 		buf := make([]byte, 4096)
 		sizes := make([]int, 1)
 		bufs := [][]byte{buf}
-		for runCtx.Err() == nil {
+		for {
 			n, err := tunDev.Read(bufs, sizes, 0)
 			if err != nil || n == 0 {
 				return
 			}
-			if sizes[0] > 0 {
+			if sizes[0] > 0 && !sess.closed.Load() {
 				if err := client.WriteIPPacket(runCtx, buf[:sizes[0]]); err != nil {
-					return
+					go sess.Close()
 				}
 			}
 		}
 	}()
 
 	pingInterval := effectiveOVPNPingInterval(push)
+	deadTimeout := effectiveOVPNPingRestart(push)
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
@@ -613,6 +629,10 @@ func DialOVPNSession(ctx context.Context, cfg *openvpn.ClientConfig) (*OVPNSessi
 				return
 			case <-ticker.C:
 				if sess.closed.Load() {
+					return
+				}
+				if client.SinceReceive() >= deadTimeout {
+					sess.Close()
 					return
 				}
 				if client.SinceSend() >= pingInterval {
@@ -626,6 +646,20 @@ func DialOVPNSession(ctx context.Context, cfg *openvpn.ClientConfig) (*OVPNSessi
 	}()
 
 	return sess, nil
+}
+
+func effectiveOVPNPingRestart(push *openvpn.PushReply) time.Duration {
+	timeout := 45 * time.Second
+	if push != nil && push.PingRestart > 0 {
+		timeout = push.PingRestart
+	}
+	if timeout < 20*time.Second {
+		return 20 * time.Second
+	}
+	if timeout > 90*time.Second {
+		return 90 * time.Second
+	}
+	return timeout
 }
 
 func effectiveOVPNPingInterval(push *openvpn.PushReply) time.Duration {

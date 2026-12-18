@@ -45,7 +45,7 @@ func initSchema(db *sql.DB, driver string) error {
 			source VARCHAR(64) NOT NULL DEFAULT 'manual',
 			locked_activation %s NOT NULL DEFAULT 0,
 			remark VARCHAR(255) NOT NULL DEFAULT '',
-			last_error %s NOT NULL,
+			last_error VARCHAR(255) NOT NULL DEFAULT '',
 			success_count INT NOT NULL DEFAULT 0,
 			fail_count INT NOT NULL DEFAULT 0,
 			reg_success_count INT NOT NULL DEFAULT 0,
@@ -58,7 +58,7 @@ func initSchema(db *sql.DB, driver string) error {
 			last_checked_at DATETIME NULL,
 			created_at %s,
 			updated_at %s
-		)`, autoInc, longText, boolType, textType, tsDefault, tsDefault),
+		)`, autoInc, longText, boolType, tsDefault, tsDefault),
 
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS muse_accounts (
 			id %s,
@@ -74,9 +74,9 @@ func initSchema(db *sql.DB, driver string) error {
 			status_detail VARCHAR(512) NOT NULL DEFAULT '',
 			status_tag VARCHAR(128) NOT NULL DEFAULT '',
 			register_ip VARCHAR(64) NOT NULL DEFAULT '',
-			register_proxy VARCHAR(512) NOT NULL DEFAULT '',
+			register_proxy %s,
 			activation_ip VARCHAR(64) NOT NULL DEFAULT '',
-			activation_proxy VARCHAR(512) NOT NULL DEFAULT '',
+			activation_proxy %s,
 			register_country VARCHAR(16) NOT NULL DEFAULT '',
 			activation_country VARCHAR(16) NOT NULL DEFAULT '',
 			vm_id VARCHAR(64) NOT NULL DEFAULT '',
@@ -89,12 +89,13 @@ func initSchema(db *sql.DB, driver string) error {
 			keepalive_enabled %s NOT NULL DEFAULT 0,
 			keepalive_count INT NOT NULL DEFAULT 0,
 			last_keepalive_at VARCHAR(32) NOT NULL DEFAULT '',
+			last_vm_wake_at VARCHAR(32) NOT NULL DEFAULT '',
 			keepalive_status VARCHAR(32) NOT NULL DEFAULT '',
 			keepalive_note VARCHAR(512) NOT NULL DEFAULT '',
 			keepalive_fail_streak INT NOT NULL DEFAULT 0,
 			created_at %s,
 			updated_at %s
-		)`, autoInc, longText, longText, textType, textType, boolType, tsDefault, tsDefault),
+		)`, autoInc, longText, longText, longText, longText, longText, longText, boolType, tsDefault, tsDefault),
 
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS muse_invite_codes (
 			id %s,
@@ -199,27 +200,7 @@ func initSchema(db *sql.DB, driver string) error {
 		}
 	}
 
-	// Safe indexes (ignore already-exists errors on MySQL)
-	indexes := []string{
-		"CREATE INDEX idx_proxies_tier ON muse_proxies(tier)",
-		"CREATE INDEX idx_proxies_tier_id ON muse_proxies(tier, id)",
-		"CREATE INDEX idx_proxies_exit_ip ON muse_proxies(exit_ip)",
-		"CREATE INDEX idx_proxies_reg_success ON muse_proxies(reg_success_count)",
-		"CREATE INDEX idx_accounts_status ON muse_accounts(status)",
-		"CREATE INDEX idx_accounts_status_id ON muse_accounts(status, id)",
-		"CREATE INDEX idx_accounts_keepalive ON muse_accounts(status, keepalive_enabled)",
-		"CREATE INDEX idx_accounts_redeemed ON muse_accounts(redeemed_invite_code)",
-		"CREATE INDEX idx_invites_status ON muse_invite_codes(status)",
-		"CREATE INDEX idx_invites_owner ON muse_invite_codes(owner_account_id)",
-		"CREATE INDEX idx_license_keys_status ON muse_license_keys(status)",
-		"CREATE INDEX idx_license_keys_invite ON muse_license_keys(bound_invite_code)",
-		"CREATE INDEX idx_license_key_logs_key ON muse_license_key_logs(license_key_id)",
-		"CREATE INDEX idx_tasks_status ON muse_tasks(status)",
-		"CREATE INDEX idx_dealers_status ON muse_dealers(status)",
-	}
-	for _, idx := range indexes {
-		_, _ = db.Exec(idx)
-	}
+	_ = textType
 
 	// Safe column migrations for existing databases (ignore already-exists errors)
 	if _, err := db.Exec("SELECT mobile_session FROM muse_accounts LIMIT 1"); err != nil {
@@ -239,7 +220,7 @@ func initSchema(db *sql.DB, driver string) error {
 		_, _ = db.Exec("ALTER TABLE muse_invite_codes ADD COLUMN license_key VARCHAR(64) NOT NULL DEFAULT ''")
 	}
 
-	// v1.6.0 columns: one-device lock, iOS keepalive tracking, activation dead streak, daily IP limit
+	// v1.6.0+ columns: one-device lock, iOS keepalive tracking, activation dead streak, daily IP limit
 	ensureCol := func(table, col, sqliteDef, mysqlDef string) {
 		if _, err := db.Exec(fmt.Sprintf("SELECT %s FROM %s LIMIT 1", col, table)); err == nil {
 			return
@@ -261,10 +242,48 @@ func initSchema(db *sql.DB, driver string) error {
 	ensureCol("muse_accounts", "keepalive_enabled", "INTEGER NOT NULL DEFAULT 0", "TINYINT(1) NOT NULL DEFAULT 0")
 	ensureCol("muse_accounts", "keepalive_count", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
 	ensureCol("muse_accounts", "last_keepalive_at", "VARCHAR(32) NOT NULL DEFAULT ''", "VARCHAR(32) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "last_vm_wake_at", "VARCHAR(32) NOT NULL DEFAULT ''", "VARCHAR(32) NOT NULL DEFAULT ''")
 	ensureCol("muse_accounts", "keepalive_status", "VARCHAR(32) NOT NULL DEFAULT ''", "VARCHAR(32) NOT NULL DEFAULT ''")
 	ensureCol("muse_accounts", "keepalive_note", "VARCHAR(512) NOT NULL DEFAULT ''", "VARCHAR(512) NOT NULL DEFAULT ''")
 	ensureCol("muse_accounts", "keepalive_fail_streak", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
 	ensureCol("muse_accounts", "register_country", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
 	ensureCol("muse_accounts", "activation_country", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
+
+	// Widen narrow VARCHAR columns on existing MySQL tables (device_info_json, cookies_exp_json, register_proxy, activation_proxy)
+	if isMySQL {
+		for _, col := range []string{"device_info_json", "cookies_exp_json", "register_proxy", "activation_proxy"} {
+			var dt string
+			if db.QueryRow(`SELECT LOWER(DATA_TYPE) FROM INFORMATION_SCHEMA.COLUMNS
+				WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'muse_accounts' AND COLUMN_NAME = ? LIMIT 1`, col).Scan(&dt) == nil {
+				if dt == "varchar" || dt == "text" {
+					_, _ = db.Exec(fmt.Sprintf("ALTER TABLE muse_accounts MODIFY COLUMN %s LONGTEXT", col))
+				}
+			}
+		}
+	}
+
+	// Safe indexes (run after column migrations; ignore already-exists errors on MySQL)
+	indexes := []string{
+		"CREATE INDEX idx_proxies_tier ON muse_proxies(tier)",
+		"CREATE INDEX idx_proxies_tier_id ON muse_proxies(tier, id)",
+		"CREATE INDEX idx_proxies_exit_ip ON muse_proxies(exit_ip)",
+		"CREATE INDEX idx_proxies_reg_success ON muse_proxies(reg_success_count)",
+		"CREATE INDEX idx_accounts_status ON muse_accounts(status)",
+		"CREATE INDEX idx_accounts_status_id ON muse_accounts(status, id)",
+		"CREATE INDEX idx_accounts_keepalive ON muse_accounts(status, keepalive_enabled)",
+		"CREATE INDEX idx_accounts_redeemed ON muse_accounts(redeemed_invite_code)",
+		"CREATE INDEX idx_invites_status ON muse_invite_codes(status)",
+		"CREATE INDEX idx_invites_owner ON muse_invite_codes(owner_account_id)",
+		"CREATE INDEX idx_invite_logs_code_acc ON muse_invite_logs(invite_code_id, redeemed_account_id)",
+		"CREATE INDEX idx_license_keys_status ON muse_license_keys(status)",
+		"CREATE INDEX idx_license_keys_invite ON muse_license_keys(bound_invite_code)",
+		"CREATE INDEX idx_license_key_logs_key ON muse_license_key_logs(license_key_id)",
+		"CREATE INDEX idx_license_key_logs_keystr ON muse_license_key_logs(license_key, id)",
+		"CREATE INDEX idx_tasks_status ON muse_tasks(status)",
+		"CREATE INDEX idx_dealers_status ON muse_dealers(status)",
+	}
+	for _, idx := range indexes {
+		_, _ = db.Exec(idx)
+	}
 	return nil
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -183,8 +184,8 @@ func TestV161KeepaliveDefaultsSummaryAndRevokedFilter(t *testing.T) {
 	}
 	defer st.Close()
 
-	if got := st.GetSettingDefault("keepalive_enabled", ""); got != "false" {
-		t.Fatalf("expected keepalive_enabled=\"false\", got %q", got)
+	if got := st.GetSettingDefault("keepalive_enabled", ""); got != "true" {
+		t.Fatalf("expected keepalive_enabled=\"true\", got %q", got)
 	}
 
 	// Seed live accounts + dead accounts (revoked vs mis-killed session_invalid)
@@ -431,5 +432,40 @@ func TestV163StoreDailyActQuotaLiveCountSwapCountryAndOneTap(t *testing.T) {
 	}
 	if !oneTapByEmail["one@example.com"] || oneTapByEmail["two@example.com"] {
 		t.Fatalf("unexpected HasOneTap flags: %+v", oneTapByEmail)
+	}
+}
+
+func TestV165DefaultsAndCatalogMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v165_mig.db")
+	st, err := Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	legacyProducts := `[
+	  {"id":"muse-key-30","category":"Muse 生态","name":"Key","specs":["支持经销商 OpenAPI 批量核销"]},
+	  {"id":"muse-pro-acc","category":"Meta / AI 账号","name":"Acc","specs":["支持"]},
+	  {"id":"ai-plus-bundle","category":"AI 算力与工具","name":"Claude"},
+	  {"id":"custom-domain-mail","category":"工具服务","name":"API工具"}
+	]`
+	_ = st.SetSetting("keepalive_enabled", "false")
+	_ = st.SetSetting("shop_products_json", legacyProducts)
+	_ = st.SetSetting("migrated_defaults_v165", "0")
+	st.Close()
+
+	st2, err := Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	defer st2.Close()
+
+	if got := st2.GetSettingDefault("keepalive_enabled", ""); got != "true" {
+		t.Fatalf("expected keepalive_enabled migrated to true, got %q", got)
+	}
+	migrated := st2.GetSettingDefault("shop_products_json", "")
+	if strings.Contains(migrated, "ai-plus-bundle") || strings.Contains(migrated, "custom-domain-mail") || strings.Contains(migrated, "OpenAPI") {
+		t.Fatalf("expected last 2 products & OpenAPI spec stripped, got %s", migrated)
+	}
+	if !strings.Contains(migrated, "muse-key-30") || !strings.Contains(migrated, "muse-pro-acc") {
+		t.Fatalf("expected first 2 products preserved, got %s", migrated)
 	}
 }

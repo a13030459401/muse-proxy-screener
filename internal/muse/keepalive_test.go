@@ -302,8 +302,8 @@ func TestV163SameCountryActivationDailyCapSwapCandidatesAndSplitCK(t *testing.T)
 		}
 	}
 
-	// Manual swap with skip_probe=true rejects cross-country unless allow_cross_country=true,
-	// rejects blacklisted IP, and respects global keepalive_enabled=false (manual-only mode).
+	// Default global keepalive_enabled=true sets swapped live account keepalive_enabled=true,
+	// whereas manual-only mode (keepalive_enabled=false) keeps idle/enabled=false.
 	if _, err := eng.SwapAccountOriginalProxy(context.Background(), idSwapAcc, SwapProxyOptions{
 		Mode:      "manual",
 		ProxyURI:  "socks5://198.51.100.2:1080",
@@ -320,6 +320,7 @@ func TestV163SameCountryActivationDailyCapSwapCandidatesAndSplitCK(t *testing.T)
 	}); err == nil || !strings.Contains(err.Error(), "黑名单") {
 		t.Fatalf("expected blacklisted IP swap rejection, got err=%v", err)
 	}
+	_ = st.SetSetting("keepalive_enabled", "false")
 	swRes, err := eng.SwapAccountOriginalProxy(context.Background(), idSwapAcc, SwapProxyOptions{
 		Mode:      "manual",
 		ProxyURI:  "socks5://kr-wl-low:1080",
@@ -331,6 +332,16 @@ func TestV163SameCountryActivationDailyCapSwapCandidatesAndSplitCK(t *testing.T)
 	}
 	if swRes.ExitIP != "198.51.100.4" || swRes.NewCountry != "KR" || swRes.KeepaliveEnabled || swRes.KeepaliveStatus != "idle" {
 		t.Fatalf("unexpected SwapProxyResult (should keep manual mode idle, enabled=false): %+v", swRes)
+	}
+	_ = st.SetSetting("keepalive_enabled", "true")
+	swResAuto, err := eng.SwapAccountOriginalProxy(context.Background(), idSwapAcc, SwapProxyOptions{
+		Mode:      "manual",
+		ProxyURI:  "socks5://kr-wl-low:1080",
+		ExitIP:    "198.51.100.4",
+		SkipProbe: true,
+	})
+	if err != nil || !swResAuto.KeepaliveEnabled || swResAuto.KeepaliveStatus != "idle" {
+		t.Fatalf("expected auto mode swap to enable keepalive, got %+v err=%v", swResAuto, err)
 	}
 
 	// 4. SyncWebCookiesWithOptions(SilentOnly: true) refuses pure iOS / bare-datr account without dialing any proxy

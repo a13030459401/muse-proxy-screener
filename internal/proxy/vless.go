@@ -78,6 +78,11 @@ func ParseVLESSURL(raw string) (*VLESSConfig, error) {
 	if sec == "" {
 		sec = "none"
 	}
+	switch sec {
+	case "none", "tls", "reality":
+	default:
+		return nil, fmt.Errorf("unsupported vless security %q", sec)
+	}
 	sni := strings.TrimSpace(q.Get("sni"))
 	if sni == "" {
 		sni = host
@@ -297,11 +302,25 @@ func (d *VLESSDialer) DialContext(ctx context.Context, network, addr string) (ne
 		return nil, fmt.Errorf("vless dial %s: %w", serverAddr, err)
 	}
 
+	hsCtx := ctx
+	var hsCancel context.CancelFunc
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 20*time.Second {
+		hsCtx, hsCancel = context.WithTimeout(ctx, 20*time.Second)
+	}
+	if hsCancel != nil {
+		defer hsCancel()
+	}
+	if dl, ok := hsCtx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	}
+	stopWatch := context.AfterFunc(hsCtx, func() { _ = rawConn.Close() })
+
 	var transportConn net.Conn = rawConn
 	switch d.cfg.Security {
 	case "reality":
-		uConn, err := dialRealityClient(ctx, rawConn, d.cfg)
+		uConn, err := dialRealityClient(hsCtx, rawConn, d.cfg)
 		if err != nil {
+			stopWatch()
 			_ = rawConn.Close()
 			return nil, err
 		}
@@ -311,7 +330,8 @@ func (d *VLESSDialer) DialContext(ctx context.Context, network, addr string) (ne
 			ServerName:         d.cfg.SNI,
 			InsecureSkipVerify: d.cfg.Insecure,
 		}, selectUTLSFingerprint(d.cfg.Fingerprint))
-		if err := uConn.HandshakeContext(ctx); err != nil {
+		if err := uConn.HandshakeContext(hsCtx); err != nil {
+			stopWatch()
 			_ = rawConn.Close()
 			return nil, fmt.Errorf("vless tls handshake: %w", err)
 		}
@@ -319,9 +339,14 @@ func (d *VLESSDialer) DialContext(ctx context.Context, network, addr string) (ne
 	}
 
 	vConn, err := d.client.DialConn(transportConn, dest)
+	if !stopWatch() && hsCtx.Err() != nil {
+		_ = transportConn.Close()
+		return nil, hsCtx.Err()
+	}
 	if err != nil {
 		_ = transportConn.Close()
 		return nil, fmt.Errorf("vless protocol dial %s: %w", addr, err)
 	}
+	_ = transportConn.SetDeadline(time.Time{})
 	return vConn, nil
 }

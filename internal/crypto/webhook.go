@@ -23,6 +23,9 @@ func DeriveWebhookKey(secret string) [32]byte {
 //   - timestamp: unix seconds string
 //   - signature: hex(HMAC-SHA256(key, timestamp + "." + ciphertextB64))
 func EncryptWebhookPayload(secret string, plaintext []byte) (ciphertextB64, timestamp, signature string, err error) {
+	if secret == "" {
+		return "", "", "", fmt.Errorf("webhook secret not configured")
+	}
 	key := DeriveWebhookKey(secret)
 	block, err := aes.NewCipher(key[:])
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -67,6 +68,9 @@ func FetchXEHNOpenVPNCandidates(ctx context.Context, poolURL, allowedCountry str
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("xehn pool HTTP %d", resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 24<<20))
 	if err != nil {
 		return nil, err
@@ -153,6 +157,9 @@ func FetchVPNGateOpenVPNCandidates(ctx context.Context, csvURL, allowedCountry s
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("vpngate csv HTTP %d", resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err
@@ -241,8 +248,11 @@ func FetchCombinedOpenVPNCandidates(ctx context.Context, xehnURL, vpngateURL str
 				return out, nil
 			}
 		}
-		if len(out) == 0 && vgErr != nil && xehnErr != nil {
-			return nil, xehnErr
+		if len(out) == 0 && vgErr != nil {
+			if xehnErr != nil {
+				return nil, fmt.Errorf("xehn (%v); vpngate (%v)", xehnErr, vgErr)
+			}
+			return nil, vgErr
 		}
 	} else if len(out) == 0 && xehnErr != nil {
 		return nil, xehnErr

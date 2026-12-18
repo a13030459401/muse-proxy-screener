@@ -152,7 +152,7 @@ func (e *Engine) handleKeepaliveProxyFailure(acc *store.AccountRecord, thresh in
 		}
 	}
 	note := fmt.Sprintf("原IP不可用 (%d/%d): %s", streak, thresh, reason)
-	_ = e.Store.UpdateAccountKeepalive(acc.ID, true, false, "proxy_retry", note, streak, false)
+	_ = e.Store.UpdateAccountKeepalive(acc.ID, acc.KeepaliveEnabled, false, "proxy_retry", note, streak, false)
 	e.log(logFn, "[保活预警] #%d %s %s", acc.ID, acc.Email, note)
 	return &KeepaliveResult{
 		AccountID:      acc.ID,
@@ -209,6 +209,12 @@ func extractEnvID(payload any) string {
 // 3. Optional Layer 3: CompanionWebClient on the same OVPN/SSTP tunnel calling /api/session (48h hatch_vml) & One-Tap (30d/90d)
 // Never switches away from the account's original IP; blacklists IP on confirmed dead account; stops cleanly after fail threshold on dead proxy.
 func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts KeepaliveOptions) (*KeepaliveResult, error) {
+	releaseSlot, slotErr := e.acquireAccountKeepaliveSlot(ctx, accID)
+	if slotErr != nil {
+		return nil, slotErr
+	}
+	defer releaseSlot()
+
 	logFn := opts.LogFn
 	acc, err := e.Store.GetAccountByID(accID)
 	if err != nil {
@@ -238,7 +244,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 	hasWeb := HasWebSessionCookies(acc.Cookies) || HasOneTapCookie(acc.Cookies)
 	if !hasMobile && !hasWeb {
 		note := "缺少原生 MobileSession 与 Web Cookie，无法执行保活"
-		_ = e.Store.UpdateAccountKeepalive(acc.ID, true, false, "error", note, acc.KeepaliveFailStreak, false)
+		_ = e.Store.UpdateAccountKeepalive(acc.ID, acc.KeepaliveEnabled, false, "error", note, acc.KeepaliveFailStreak, false)
 		return &KeepaliveResult{
 			AccountID:      acc.ID,
 			Email:          acc.Email,
@@ -323,7 +329,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				mc.Close()
 				note := fmt.Sprintf("上游接口临时异常（原IP=%s 正常），保留原状态待下轮", ipInfo.IP)
 				_, _ = e.Store.UpsertAccount(acc)
-				_ = e.Store.UpdateAccountKeepalive(acc.ID, true, false, "error", note, 0, false)
+				_ = e.Store.UpdateAccountKeepalive(acc.ID, acc.KeepaliveEnabled, false, "error", note, 0, false)
 				return &KeepaliveResult{
 					AccountID:      acc.ID,
 					Email:          acc.Email,
@@ -388,10 +394,15 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				}, nil
 			}
 
-			// Layer 2: VM Lease/Wake (48h TTL -> wake when VMID missing or >=12h since last keepalive) + DBLProvision
+			// Layer 2: VM Lease/Wake (48h TTL -> wake when VMID missing or >=12h since last VM wake) + DBLProvision
+			cstLoc := time.FixedZone("CST", 8*3600)
+			lastVMWakeStr := strings.TrimSpace(acc.LastVMWakeAt)
+			if lastVMWakeStr == "" {
+				lastVMWakeStr = strings.TrimSpace(acc.LastKeepaliveAt)
+			}
 			needVMWake := strings.TrimSpace(acc.VMID) == ""
 			if !needVMWake {
-				lastKA, parseErr := time.ParseInLocation("2006-01-02 15:04:05", strings.TrimSpace(acc.LastKeepaliveAt), time.Local)
+				lastKA, parseErr := time.ParseInLocation("2006-01-02 15:04:05", lastVMWakeStr, cstLoc)
 				if parseErr != nil || time.Since(lastKA) >= 12*time.Hour {
 					needVMWake = true
 				}
@@ -405,8 +416,12 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 						acc.VMID = vid
 					}
 				}
-				if wokenID, wErr := mc.WakeVM(acc.VMID); wErr == nil && wokenID != "" {
-					acc.VMID = wokenID
+				if wokenID, wErr := mc.WakeVM(acc.VMID); wErr == nil {
+					if wokenID != "" {
+						acc.VMID = wokenID
+					}
+					acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
+					_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
 				}
 			}
 			if strings.TrimSpace(mc.DBLAccountCUID) == "" || strings.TrimSpace(mc.DBLNonce) == "" {
@@ -422,31 +437,36 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 						wc.LoadCookiesHeader(acc.Cookies)
 					}
 					exps := ParseCookiesExpJSON(acc.CookiesExpJSON)
-					sc, sm, _ := wc.SessionStatus()
+					sc, sm, sErr := wc.SessionStatus()
+					sessOK := sErr == nil && sc == 200 && sm != nil
 					if acc.VMID == "" && sm != nil {
 						if vid := extractVMID(sm); vid != "" {
 							acc.VMID = vid
 						}
 					}
 					if acc.VMID != "" {
-						_ = wc.WakeVMByID(acc.VMID)
+						if wErr := wc.WakeVMByID(acc.VMID); wErr == nil {
+							acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
+							_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
+						}
 					}
 					nowUnix := time.Now().Unix()
 					sessExp := exps["hatch_sess"]
 					otExp := exps["__Host-hatch_one_tap"]
-					needOneTap := HasOneTapCookie(acc.Cookies) && (sc == 401 || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec || (otExp > 0 && otExp-nowUnix < webOneTapRenewWindowSec))
+					needOneTap := HasOneTapCookie(acc.Cookies) && (sc == 401 || !sessOK || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec || (otExp > 0 && otExp-nowUnix < webOneTapRenewWindowSec))
 					if needOneTap {
 						if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
 							acc.Cookies = otHdr
 							exps = mergeCookieExpiryMaps(exps, otExps)
 							webRenewed = true
 						}
+					} else if sessOK {
+						webRenewed = true
 					}
 					hdr, freshExps := wc.ExportCookiesWithExpiry()
 					if HasWebSessionCookies(hdr) {
 						acc.Cookies = hdr
 						exps = mergeCookieExpiryMaps(exps, freshExps)
-						webRenewed = true
 					}
 					if ej := ExportCookiesExpJSON(exps); ej != "" {
 						acc.CookiesExpJSON = ej
@@ -465,11 +485,15 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			acc.StatusDetail = fmt.Sprintf("[%s] 已激活活号", modeTag)
 			newCount := acc.KeepaliveCount + 1
 			note := fmt.Sprintf("iOS+VM保活成功 #%d (IP=%s, refresh=%v, web=%v, vm=%s)", newCount, ipInfo.IP, tokenRefreshed, webRenewed, acc.VMID)
-			acc.KeepaliveEnabled = true
+			keepEnabled := acc.KeepaliveEnabled
+			if !opts.Force {
+				keepEnabled = true
+			}
+			acc.KeepaliveEnabled = keepEnabled
 			acc.KeepaliveStatus = "ok"
 			acc.KeepaliveNote = note
 			_, _ = e.Store.UpsertAccount(acc)
-			_ = e.Store.UpdateAccountKeepalive(acc.ID, true, true, "ok", note, 0, true)
+			_ = e.Store.UpdateAccountKeepalive(acc.ID, keepEnabled, true, "ok", note, 0, true)
 			e.log(logFn, "[%s] [保活成功] #%d %s %s", modeTag, acc.ID, acc.Email, note)
 			return &KeepaliveResult{
 				AccountID:      acc.ID,
@@ -531,10 +555,18 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 		wc.LoadCookiesHeader(acc.Cookies)
 		exps := ParseCookiesExpJSON(acc.CookiesExpJSON)
 		cls, netRetry := e.checkWebSessionStatus(wc, logFn)
+		if !netRetry && (!HasWebSessionCookies(acc.Cookies) || cls.Status == StatusDeadCheckpoint) && HasOneTapCookie(acc.Cookies) {
+			if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
+				acc.Cookies = otHdr
+				exps = mergeCookieExpiryMaps(exps, otExps)
+				wc.LoadCookiesHeader(acc.Cookies)
+				cls, netRetry = e.checkWebSessionStatus(wc, logFn)
+			}
+		}
 		if netRetry {
 			wc.Close()
 			note := fmt.Sprintf("Web 上游临时异常（原IP=%s 正常），保留原状态待下轮", ipInfo.IP)
-			_ = e.Store.UpdateAccountKeepalive(acc.ID, true, false, "error", note, 0, false)
+			_ = e.Store.UpdateAccountKeepalive(acc.ID, acc.KeepaliveEnabled, false, "error", note, 0, false)
 			return &KeepaliveResult{
 				AccountID:      acc.ID,
 				Email:          acc.Email,
@@ -591,9 +623,10 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				AccountStatus:  acc.Status,
 			}, nil
 		}
+		cstLoc := time.FixedZone("CST", 8*3600)
 		webRenewed := false
-		if sc, sm, _ := wc.SessionStatus(); sc == 200 || sm != nil {
-			if acc.VMID == "" && sm != nil {
+		if sc, sm, sErr := wc.SessionStatus(); sErr == nil && sc == 200 && sm != nil {
+			if acc.VMID == "" {
 				if vid := extractVMID(sm); vid != "" {
 					acc.VMID = vid
 				}
@@ -601,7 +634,10 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			webRenewed = true
 		}
 		if acc.VMID != "" {
-			_ = wc.WakeVMByID(acc.VMID)
+			if wErr := wc.WakeVMByID(acc.VMID); wErr == nil {
+				acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
+				_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
+			}
 		}
 		nowUnix := time.Now().Unix()
 		sessExp := exps["hatch_sess"]
@@ -631,8 +667,15 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 		acc.Status = cls.Status
 		newCount := acc.KeepaliveCount + 1
 		note := fmt.Sprintf("Web保活成功 #%d (IP=%s, renewed=%v, vm=%s)", newCount, ipInfo.IP, webRenewed, acc.VMID)
+		keepEnabled := acc.KeepaliveEnabled
+		if !opts.Force {
+			keepEnabled = true
+		}
+		acc.KeepaliveEnabled = keepEnabled
+		acc.KeepaliveStatus = "ok"
+		acc.KeepaliveNote = note
 		_, _ = e.Store.UpsertAccount(acc)
-		_ = e.Store.UpdateAccountKeepalive(acc.ID, true, true, "ok", note, 0, true)
+		_ = e.Store.UpdateAccountKeepalive(acc.ID, keepEnabled, true, "ok", note, 0, true)
 		return &KeepaliveResult{
 			AccountID:      acc.ID,
 			Email:          acc.Email,
@@ -1006,7 +1049,11 @@ func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts
 			finalIP = strings.TrimSpace(ipInfo.IP)
 			finalCC = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
 			if cand.ProxyID > 0 {
-				_ = e.Store.UpdateProxyProbeResult(cand.ProxyID, finalIP, finalCC, ipInfo.City, ipInfo.ISP, ipInfo.PTR, -1, "", cand.LatencyMS, "", "", true)
+				lat := cand.LatencyMS
+				if lat <= 0 {
+					lat = 1
+				}
+				_ = e.Store.UpdateProxyProbeResult(cand.ProxyID, finalIP, finalCC, ipInfo.City, ipInfo.ISP, ipInfo.PTR, -1, "", lat, "", "", true)
 			}
 			e.log(opts.LogFn, "[换IP] [自动同区命中] #%d %s 新代理 #%d 出口=%s (%s)", acc.ID, acc.Email, pickedID, finalIP, finalCC)
 			break
@@ -1044,6 +1091,9 @@ func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts
 			return nil, fmt.Errorf("目标 IP %s 处于黑名单或年龄验证隔离池，禁止绑定", finalIP)
 		}
 		if opts.SkipProbe {
+			if finalIP == "" {
+				return nil, fmt.Errorf("手动换IP跳过探活时必须提供已知出口 IP，或取消勾选跳过探活")
+			}
 			if storedCC == "" && finalIP != "" {
 				storedCC = e.Store.LookupCachedIPCountry(finalIP)
 			}
@@ -1085,7 +1135,7 @@ func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts
 		nextStatus = "stopped_dead"
 		note = fmt.Sprintf("死号禁止启用保活（已%s绑定代理 IP=%s %s）", modeLabel, finalIP, finalCC)
 	} else {
-		globalAuto := e.Store.GetSettingDefault("keepalive_enabled", "false") == "true"
+		globalAuto := e.Store.GetSettingDefault("keepalive_enabled", "true") == "true"
 		nextEnabled = globalAuto && acc.Status == StatusLive
 		if opts.ResumeKeepalive != nil && acc.Status == StatusLive {
 			nextEnabled = *opts.ResumeKeepalive

@@ -190,7 +190,7 @@ func probeCandidate(ctx context.Context, cand screenCandidate, maxFraud int, cle
 	pCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 
-	c, err := muse.NewClient(pCtx, cand.URI, "chrome131", "auto", 15)
+	c, err := muse.NewClient(pCtx, cand.URI, "safari260_ios", "auto", 15)
 	if err != nil {
 		return store.ProxyRecord{}, false
 	}
@@ -209,7 +209,7 @@ func probeCandidate(ctx context.Context, cand screenCandidate, maxFraud int, cle
 		return store.ProxyRecord{}, false
 	}
 	if ipInfo.CountryCode != "" {
-		c.SetLang(muse.LangFromCountry(ipInfo.CountryCode, "en-US"))
+		c.SetLangWithRegion(muse.LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
 	}
 
 	fraudScore := -1
@@ -266,7 +266,7 @@ func probeCandidate(ctx context.Context, cand screenCandidate, maxFraud int, cle
 	}, true
 }
 
-func pushEncryptedWebhook(webhookURL, secret, batchID string, nodes []store.ProxyRecord) error {
+func pushEncryptedWebhook(ctx context.Context, webhookURL, secret, batchID string, nodes []store.ProxyRecord) error {
 	plain, err := json.Marshal(map[string]any{
 		"batch_id": batchID,
 		"nodes":    nodes,
@@ -279,9 +279,9 @@ func pushEncryptedWebhook(webhookURL, secret, batchID string, nodes []store.Prox
 		return err
 	}
 	body, _ := json.Marshal(map[string]string{"ciphertext": ct})
-	req, err := http.NewRequest("POST", webhookURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fmt.Errorf("build webhook request failed")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Muse-Timestamp", ts)
@@ -290,14 +290,18 @@ func pushEncryptedWebhook(webhookURL, secret, batchID string, nodes []store.Prox
 	cli := &http.Client{Timeout: 30 * time.Second}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("webhook request failed (%T)", err)
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("webhook HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	msg := strings.TrimSpace(string(respBody))
+	if len(msg) > 200 {
+		msg = msg[:200]
 	}
-	fmt.Printf("[screener] Webhook push OK: %s\n", strings.TrimSpace(string(respBody)))
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("webhook HTTP %d: %s", resp.StatusCode, msg)
+	}
+	fmt.Printf("[screener] Webhook push OK: %s\n", msg)
 	return nil
 }
 
@@ -348,13 +352,26 @@ func main() {
 		passed []store.ProxyRecord
 		seenIP = map[string]bool{}
 	)
-	sem := make(chan struct{}, *workers)
+	workerCnt := *workers
+	if workerCnt < 1 {
+		workerCnt = 1
+	} else if workerCnt > 50 {
+		workerCnt = 50
+	}
+	sem := make(chan struct{}, workerCnt)
 	for _, cand := range cands {
 		wg.Add(1)
 		go func(c screenCandidate) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
 			if rec, ok := probeCandidate(ctx, c, *maxFraud, *cleanOnly); ok {
 				mu.Lock()
 				if !seenIP[rec.ExitIP] {
@@ -369,7 +386,7 @@ func main() {
 
 	// Do NOT print plaintext node URIs or IPs in public repo logs!
 	fmt.Printf("[screener] screening complete: %d/%d clean muse-ready node(s) passed (redacted from public logs)\n", len(passed), len(cands))
-	if err := pushEncryptedWebhook(*webhookURL, *webhookSecret, *batchID, passed); err != nil {
+	if err := pushEncryptedWebhook(ctx, *webhookURL, *webhookSecret, *batchID, passed); err != nil {
 		fmt.Fprintf(os.Stderr, "[screener] webhook push failed: %v\n", err)
 		os.Exit(1)
 	}

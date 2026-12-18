@@ -55,6 +55,7 @@ type streamPacketIO struct {
 type datagramPacketIO struct {
 	conn           connIO
 	recoverableUDP bool
+	readBuf        [65535]byte
 }
 
 func NewDatagramPacketIO(conn connIO) PacketIO {
@@ -63,9 +64,13 @@ func NewDatagramPacketIO(conn connIO) PacketIO {
 }
 
 func (d *datagramPacketIO) ReadPacket() ([]byte, error) {
-	buf := make([]byte, 64*1024)
-	n, err := d.conn.Read(buf)
-	return buf[:n], err
+	n, err := d.conn.Read(d.readBuf[:])
+	if n <= 0 {
+		return nil, err
+	}
+	pkt := make([]byte, n)
+	copy(pkt, d.readBuf[:n])
+	return pkt, err
 }
 
 func (d *datagramPacketIO) WritePacket(packet []byte) error {

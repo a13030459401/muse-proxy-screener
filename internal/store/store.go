@@ -2,20 +2,66 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
 	"net/url"
+	"os"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	_ "github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
+
+var (
+	cstLoc             = time.FixedZone("CST", 8*3600)
+	validInviteCodeRe  = regexp.MustCompile(`^[A-Za-z0-9_-]{2,64}$`)
+	validKeyPrefixRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,16}$`)
+)
+
+func todayCST() string {
+	return time.Now().In(cstLoc).Format("2006-01-02")
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i]
+		}
+		n++
+	}
+	return s
+}
+
+func escapeLikePattern(q string) string {
+	r := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+	return r.Replace(q)
+}
+
+func isUniqueConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "unique") || strings.Contains(low, "duplicate") || strings.Contains(low, "constraint failed")
+}
 
 const (
 	TierCandidate       = "candidate"
@@ -47,7 +93,8 @@ type Store struct {
 	metricsRedeemed  int
 	metricsCacheAt   time.Time
 
-	ipGeoCache sync.Map
+	ipGeoCacheMu sync.Mutex
+	ipGeoCache   map[string]string
 }
 
 const unredeemedLiveSQL = "status = 'live' AND TRIM(COALESCE(redeemed_invite_code, '')) = '' AND (TRIM(COALESCE(cookies, '')) <> '' OR TRIM(COALESCE(mobile_session, '')) <> '')"
@@ -113,6 +160,7 @@ type AccountRecord struct {
 	KeepaliveEnabled    bool   `json:"keepalive_enabled"`
 	KeepaliveCount      int    `json:"keepalive_count"`
 	LastKeepaliveAt     string `json:"last_keepalive_at"`
+	LastVMWakeAt        string `json:"last_vm_wake_at"`
 	KeepaliveStatus     string `json:"keepalive_status"`
 	KeepaliveNote       string `json:"keepalive_note"`
 	KeepaliveFailStreak int    `json:"keepalive_fail_streak"`
@@ -154,6 +202,7 @@ type AccountListItem struct {
 	KeepaliveEnabled    bool   `json:"keepalive_enabled"`
 	KeepaliveCount      int    `json:"keepalive_count"`
 	LastKeepaliveAt     string `json:"last_keepalive_at"`
+	LastVMWakeAt        string `json:"last_vm_wake_at"`
 	KeepaliveStatus     string `json:"keepalive_status"`
 	KeepaliveNote       string `json:"keepalive_note"`
 	KeepaliveFailStreak int    `json:"keepalive_fail_streak"`
@@ -280,9 +329,14 @@ func Open(driver, dsn string) (*Store, error) {
 	if driver == "sqlite" {
 		db.SetMaxOpenConns(1)
 	} else {
-		db.SetMaxOpenConns(32)
-		db.SetMaxIdleConns(12)
-		db.SetConnMaxLifetime(5 * time.Minute)
+		maxOpen := 12
+		if envMax, err := strconv.Atoi(strings.TrimSpace(os.Getenv("MUSE_DB_MAX_OPEN"))); err == nil && envMax > 0 && envMax <= 64 {
+			maxOpen = envMax
+		}
+		db.SetMaxOpenConns(maxOpen)
+		db.SetMaxIdleConns(4)
+		db.SetConnMaxIdleTime(60 * time.Second)
+		db.SetConnMaxLifetime(3 * time.Minute)
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
@@ -318,6 +372,14 @@ func Open(driver, dsn string) (*Store, error) {
 		return nil, err
 	}
 	if err := st.migrateV163Defaults(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := st.migrateV164DomainsAndDefaults(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := st.migrateV165Defaults(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -397,7 +459,7 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) nowStr() string {
-	return time.Now().Format("2006-01-02 15:04:05")
+	return time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
 }
 
 func (s *Store) ensureDefaultSettings() error {
@@ -410,7 +472,7 @@ func (s *Store) ensureDefaultSettings() error {
 		"auto_record_activation_ips":      "true",
 		"rotate_activation_proxies":       "true",
 		"totp_key_name":                   "Authenticator",
-		"totp_url_template":               "https://xingxuan.si/2fa?key={key}",
+		"totp_url_template":               "https://2fa.520290.xyz?key={key}",
 		"auto_add_scratched_invite":       "false",
 		"default_max_consecutive_fail":    "0",
 		"default_reg_workers":             "10",
@@ -426,7 +488,7 @@ func (s *Store) ensureDefaultSettings() error {
 		"github_min_waitlist_threshold":   "5",
 		"github_filter_max_nodes":         "1000",
 		"github_filter_max_fraud":         "50",
-		"keepalive_enabled":               "false",
+		"keepalive_enabled":               "true",
 		"keepalive_interval_min":          "15",
 		"keepalive_cooldown_min":          "30",
 		"keepalive_proxy_fail_threshold":  "3",
@@ -532,16 +594,108 @@ func (s *Store) migrateV163Defaults() error {
 	return nil
 }
 
-// RememberIPCountry caches a resolved country code for an exit IP in memory.
+const DefaultShopProductsJSON = `[
+  {"id":"muse-key-30","badge":"热销 · 自动秒发","category":"Muse 生态","name":"Muse 商业授权邀请加速 Key (30次)","desc":"绑定单个 Meta / Muse 邀请码后自动调度活号队列完成 30 次助力激活，支持 Web 进度查询与实时扣次明细。","price":"联系客服获取","stock":"充足 · 自动排队","specs":["单 Key 绑定 1 个邀请码","支持 24 小时自助 /redeem 提交","支持实时进度查询与自动扣次明细","严格原始 iOS 设备防封通道"],"cta":"前往自助兑换","url":"/redeem"},
+  {"id":"muse-pro-acc","badge":"精选成品","category":"Meta / AI 账号","name":"Meta / Muse 独享活号（含 2FA + 原生会话）","desc":"注册-激活双阶段原 IP 绑定，附带邮箱、密码、2FA 密钥、https://2fa.520290.xyz 取码链接与一键查码支持。","price":"¥ 按量定制","stock":"现货现筛","specs":["完整 12 段规范卡密格式","支持本站一键拆分复制 & .txt 下载","支持 2fa.520290.xyz 实时取码","支持专属邮箱后缀实时收取 OTP"],"cta":"联系客服下单","url":"#contact"}
+]`
+
+// migrateV164DomainsAndDefaults migrates xingxuan.si/2fa URLs to 2fa.520290.xyz and seeds default AI商城 storefront settings.
+func (s *Store) migrateV164DomainsAndDefaults() error {
+	shopDefaults := map[string]string{
+		"shop_title":        "AI商城 · NOVA SELECT",
+		"shop_subtitle":     "一站式 AI 账号、Muse 商业授权 Key、隐私 2FA 验证器与极速接码工作台",
+		"shop_announcement": "欢迎访问 AI商城 (520290.xyz)！全新自建隐私 2FA 验证器 (2fa.520290.xyz) 与极速邮箱查码工作台已上线：所有 2FA 计算完全在本地或自有节点完成，绝不向第三方回传密钥；支持商业 Key 自助兑换与智能卡密一键拆分复制。",
+		"shop_contact_text": "如需批量采购账号或商业 Key 批发，请联系客服 / 商务对接。",
+		"shop_contact_url":  "https://520290.xyz/redeem",
+		"shop_products_json": DefaultShopProductsJSON,
+	}
+	for k, v := range shopDefaults {
+		if _, ok := s.GetSetting(k); !ok {
+			_ = s.SetSetting(k, v)
+		}
+	}
+	if v, ok := s.GetSetting("migrated_defaults_v164"); ok && v == "1" {
+		return nil
+	}
+	if cur, ok := s.GetSetting("totp_url_template"); !ok || strings.TrimSpace(cur) == "" || strings.Contains(strings.ToLower(cur), "xingxuan.si/2fa") {
+		_ = s.SetSetting("totp_url_template", "https://2fa.520290.xyz?key={key}")
+	}
+	_, _ = s.DB.Exec(`UPDATE muse_accounts
+		SET totp_url = REPLACE(REPLACE(totp_url, 'https://xingxuan.si/2fa?key=', 'https://2fa.520290.xyz?key='), 'http://xingxuan.si/2fa?key=', 'https://2fa.520290.xyz?key='),
+		    updated_at = ?
+		WHERE totp_url LIKE '%xingxuan.si/2fa%'`, s.nowStr())
+	_ = s.SetSetting("migrated_defaults_v164", "1")
+	return nil
+}
+
+// migrateV165Defaults sets keepalive auto mode enabled by default once on upgrade
+// and removes the deprecated last two storefront product cards (AI 算力与工具 / 工具服务).
+func (s *Store) migrateV165Defaults() error {
+	if v, ok := s.GetSetting("migrated_defaults_v165"); ok && v == "1" {
+		return nil
+	}
+	_ = s.SetSetting("keepalive_enabled", "true")
+	if raw, ok := s.GetSetting("shop_products_json"); ok && strings.TrimSpace(raw) != "" {
+		var items []map[string]any
+		if json.Unmarshal([]byte(raw), &items) == nil {
+			changed := false
+			kept := make([]map[string]any, 0, len(items))
+			for _, it := range items {
+				id, _ := it["id"].(string)
+				cat, _ := it["category"].(string)
+				if id == "ai-plus-bundle" || id == "custom-domain-mail" || cat == "AI 算力与工具" || cat == "工具服务" {
+					changed = true
+					continue
+				}
+				if specsRaw, ok := it["specs"].([]any); ok {
+					for i, sp := range specsRaw {
+						if sStr, ok2 := sp.(string); ok2 && strings.Contains(sStr, "OpenAPI") {
+							specsRaw[i] = "支持实时进度查询与自动扣次明细"
+							changed = true
+						}
+					}
+				}
+				kept = append(kept, it)
+			}
+			if changed {
+				if b, err := json.MarshalIndent(kept, "", "  "); err == nil {
+					_ = s.SetSetting("shop_products_json", string(b))
+				}
+			}
+		}
+	} else {
+		_ = s.SetSetting("shop_products_json", DefaultShopProductsJSON)
+	}
+	_ = s.SetSetting("migrated_defaults_v165", "1")
+	return nil
+}
+
+// RememberIPCountry caches a resolved country code for an exit IP in memory (bounded to 4096 entries).
 func (s *Store) RememberIPCountry(ip, cc string) {
 	if s == nil {
 		return
 	}
 	ip = strings.TrimSpace(ip)
 	cc = strings.ToUpper(strings.TrimSpace(cc))
-	if ip != "" && cc != "" {
-		s.ipGeoCache.Store(ip, cc)
+	if ip == "" || cc == "" {
+		return
 	}
+	s.ipGeoCacheMu.Lock()
+	defer s.ipGeoCacheMu.Unlock()
+	if s.ipGeoCache == nil {
+		s.ipGeoCache = make(map[string]string, 128)
+	}
+	if len(s.ipGeoCache) >= 4096 {
+		n := 0
+		for k := range s.ipGeoCache {
+			delete(s.ipGeoCache, k)
+			n++
+			if n >= 512 {
+				break
+			}
+		}
+	}
+	s.ipGeoCache[ip] = cc
 }
 
 // LookupCachedIPCountry returns a cached or DB-recorded country code for an exit IP.
@@ -553,11 +707,14 @@ func (s *Store) LookupCachedIPCountry(ip string) string {
 	if ip == "" {
 		return ""
 	}
-	if v, ok := s.ipGeoCache.Load(ip); ok {
-		if str, ok2 := v.(string); ok2 && str != "" {
+	s.ipGeoCacheMu.Lock()
+	if s.ipGeoCache != nil {
+		if str, ok := s.ipGeoCache[ip]; ok && str != "" {
+			s.ipGeoCacheMu.Unlock()
 			return str
 		}
 	}
+	s.ipGeoCacheMu.Unlock()
 	var cc string
 	if err := s.DB.QueryRow(
 		"SELECT country_code FROM muse_proxies WHERE exit_ip = ? AND country_code <> '' ORDER BY updated_at DESC, id DESC LIMIT 1",
@@ -565,7 +722,7 @@ func (s *Store) LookupCachedIPCountry(ip string) string {
 	).Scan(&cc); err == nil {
 		cc = strings.ToUpper(strings.TrimSpace(cc))
 		if cc != "" {
-			s.ipGeoCache.Store(ip, cc)
+			s.RememberIPCountry(ip, cc)
 			return cc
 		}
 	}
@@ -713,8 +870,8 @@ func (s *Store) ListDistinctAccountCountries() []string {
 
 func (s *Store) VerifyPassword(plain string) bool {
 	hash, ok := s.GetSetting("admin_password_hash")
-	if !ok || hash == "" {
-		return plain == "qwe123"
+	if !ok || strings.TrimSpace(hash) == "" {
+		return false
 	}
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
 }
@@ -796,7 +953,12 @@ func ComputeProxyDedupKey(uri, exitIP string) (dedupKey, protocol string) {
 	if ip != "" {
 		return "ip:" + ip, protocol
 	}
-	return strings.ToLower(cleanURI), protocol
+	low := strings.ToLower(cleanURI)
+	if len(low) > 191 {
+		sum := sha256.Sum256([]byte(low))
+		return "sha256:" + hex.EncodeToString(sum[:]), protocol
+	}
+	return low, protocol
 }
 
 type UpsertProxyStats struct {
@@ -865,10 +1027,11 @@ func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*Upser
 			if p.Tier == TierActivationOnly || p.LockedActivation {
 				locked = 1
 			}
+			p.LastError = truncateRunes(strings.TrimSpace(p.LastError), 250)
 			_, insErr := s.DB.Exec(`INSERT INTO muse_proxies
 				(dedup_key, uri, protocol, exit_ip, country_code, city, isp, ptr, fraud_score, fraud_risk, latency_ms, tier, source, locked_activation, remark, last_error, last_checked_at, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				dk, p.URI, p.Protocol, p.ExitIP, p.CountryCode, p.City, p.ISP, p.PTR, p.FraudScore, p.FraudRisk, p.LatencyMS, p.Tier, p.Source, locked, p.Remark, p.LastError, now, now, now,
+				dk, p.URI, p.Protocol, p.ExitIP, p.CountryCode, p.City, p.ISP, p.PTR, p.FraudScore, p.FraudRisk, p.LatencyMS, p.Tier, p.Source, locked, truncateRunes(p.Remark, 250), p.LastError, now, now, now,
 			)
 			if insErr != nil {
 				stats.Skipped++
@@ -899,13 +1062,13 @@ func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*Upser
 				}
 			}
 		}
-		newLastErr := p.LastError
+		newLastErr := truncateRunes(strings.TrimSpace(p.LastError), 250)
 		if newLastErr == "" && IsBlockedTier(newTier) {
-			newLastErr = existLastError
+			newLastErr = truncateRunes(existLastError, 250)
 		}
 
 		_, updErr := s.DB.Exec(`UPDATE muse_proxies SET
-			uri = ?,
+			uri = CASE WHEN ? LIKE 'ip://%' AND COALESCE(uri,'') <> '' AND uri NOT LIKE 'ip://%' THEN uri ELSE ? END,
 			protocol = CASE WHEN ? <> '' THEN ? ELSE protocol END,
 			exit_ip = CASE WHEN ? <> '' THEN ? ELSE exit_ip END,
 			country_code = CASE WHEN ? <> '' THEN ? ELSE country_code END,
@@ -922,7 +1085,7 @@ func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*Upser
 			last_checked_at = ?,
 			updated_at = ?
 			WHERE id = ?`,
-			p.URI,
+			p.URI, p.URI,
 			p.Protocol, p.Protocol,
 			p.ExitIP, p.ExitIP,
 			p.CountryCode, p.CountryCode,
@@ -933,7 +1096,7 @@ func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*Upser
 			p.FraudRisk, p.FraudRisk,
 			p.LatencyMS, p.LatencyMS,
 			newTier, newLocked,
-			p.Remark, p.Remark,
+			truncateRunes(p.Remark, 250), truncateRunes(p.Remark, 250),
 			newLastErr, now, now, existID,
 		)
 		if updErr == nil {
@@ -1048,31 +1211,55 @@ func (s *Store) GetProxyByID(id int64) (*ProxyRecord, error) {
 }
 
 func (s *Store) SetProxyTier(id int64, tier string, forceUnlock bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	locked := 0
 	if tier == TierActivationOnly {
 		locked = 1
-	} else if !forceUnlock {
-		var cur int
-		_ = s.DB.QueryRow("SELECT locked_activation FROM muse_proxies WHERE id = ?", id).Scan(&cur)
-		if cur == 1 {
+		_, err := s.DB.Exec("UPDATE muse_proxies SET tier = ?, locked_activation = ?, updated_at = ? WHERE id = ?", tier, locked, s.nowStr(), id)
+		s.InvalidateSummaryCache()
+		return err
+	}
+	if !forceUnlock {
+		var curTier string
+		var curLocked int
+		if err := s.DB.QueryRow("SELECT tier, locked_activation FROM muse_proxies WHERE id = ?", id).Scan(&curTier, &curLocked); err != nil {
+			return err
+		}
+		if curLocked == 1 || curTier == TierActivationOnly {
 			return fmt.Errorf("该代理已锁定为激活专用 IP，需显式解锁才可降级")
 		}
+		res, err := s.DB.Exec("UPDATE muse_proxies SET tier = ?, locked_activation = 0, updated_at = ? WHERE id = ? AND locked_activation = 0 AND tier <> ?", tier, s.nowStr(), id, TierActivationOnly)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return fmt.Errorf("该代理已锁定为激活专用 IP，需显式解锁才可降级")
+		}
+		s.InvalidateSummaryCache()
+		return nil
 	}
 	_, err := s.DB.Exec("UPDATE muse_proxies SET tier = ?, locked_activation = ?, updated_at = ? WHERE id = ?", tier, locked, s.nowStr(), id)
+	s.InvalidateSummaryCache()
 	return err
 }
 
 func (s *Store) UpdateProxyProbeResult(id int64, exitIP, cc, city, isp, ptr string, fraudScore int, fraudRisk string, latencyMS int, tier, lastErr string, ok bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := s.nowStr()
-	// Protect activation_only lock
+	// Protect activation_only lock and blocked tiers
 	var curTier string
 	var locked int
-	_ = s.DB.QueryRow("SELECT tier, locked_activation FROM muse_proxies WHERE id = ?", id).Scan(&curTier, &locked)
+	if err := s.DB.QueryRow("SELECT tier, locked_activation FROM muse_proxies WHERE id = ?", id).Scan(&curTier, &locked); err != nil {
+		return err
+	}
 	if curTier == TierActivationOnly || locked == 1 {
 		tier = TierActivationOnly
 	} else if IsBlockedTier(curTier) {
 		tier = curTier
 	}
+	lastErr = truncateRunes(strings.TrimSpace(lastErr), 250)
 	incCol := "fail_count = fail_count + 1"
 	if ok {
 		incCol = "success_count = success_count + 1"
@@ -1085,9 +1272,9 @@ func (s *Store) UpdateProxyProbeResult(id int64, exitIP, cc, city, isp, ptr stri
 		ptr = CASE WHEN ? <> '' THEN ? ELSE ptr END,
 		fraud_score = CASE WHEN ? >= 0 THEN ? ELSE fraud_score END,
 		fraud_risk = CASE WHEN ? <> '' THEN ? ELSE fraud_risk END,
-		latency_ms = ?,
-		tier = CASE WHEN ? <> '' THEN ? ELSE tier END,
-		locked_activation = CASE WHEN ? = 'activation_only' THEN 1 ELSE locked_activation END,
+		latency_ms = CASE WHEN ? > 0 THEN ? ELSE latency_ms END,
+		tier = CASE WHEN locked_activation = 1 OR tier IN ('activation_only','blacklisted','age_verification') THEN tier WHEN ? <> '' THEN ? ELSE tier END,
+		locked_activation = CASE WHEN locked_activation = 1 THEN 1 WHEN ? = 'activation_only' AND tier NOT IN ('blacklisted','age_verification') THEN 1 ELSE locked_activation END,
 		last_error = ?,
 		%s,
 		last_checked_at = ?,
@@ -1095,11 +1282,12 @@ func (s *Store) UpdateProxyProbeResult(id int64, exitIP, cc, city, isp, ptr stri
 		WHERE id = ?`, incCol),
 		exitIP, exitIP, cc, cc, city, city, isp, isp, ptr, ptr,
 		fraudScore, fraudScore, fraudRisk, fraudRisk,
-		latencyMS, tier, tier, tier, lastErr, now, now, id,
+		latencyMS, latencyMS, tier, tier, tier, lastErr, now, now, id,
 	)
 	if err == nil && strings.TrimSpace(exitIP) != "" && strings.TrimSpace(cc) != "" {
 		s.RememberIPCountry(exitIP, cc)
 	}
+	s.InvalidateSummaryCache()
 	return err
 }
 
@@ -1235,36 +1423,66 @@ func (s *Store) ClearProxiesByTier(tier string, forceUnlock bool) (deleted int64
 	return deleted, 0, nil
 }
 
-// GetActivationOnlyIPSet returns all exit IPs locked or classified as activation_only (for anti-misuse guard).
-func (s *Store) GetActivationOnlyIPSet() map[string]bool {
+// GetActivationOnlyIPSetErr returns all exit IPs locked or classified as activation_only, propagating DB query/scan errors.
+func (s *Store) GetActivationOnlyIPSetErr() (map[string]bool, error) {
 	out := map[string]bool{}
 	rows, err := s.DB.Query("SELECT exit_ip FROM muse_proxies WHERE (tier = ? OR locked_activation = 1) AND exit_ip <> ''", TierActivationOnly)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var ip string
-		if rows.Scan(&ip) == nil && ip != "" {
-			out[strings.TrimSpace(ip)] = true
+		if sErr := rows.Scan(&ip); sErr != nil {
+			return nil, sErr
 		}
+		if ip = strings.TrimSpace(ip); ip != "" {
+			out[ip] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetActivationOnlyIPSet returns all exit IPs locked or classified as activation_only (for anti-misuse guard).
+func (s *Store) GetActivationOnlyIPSet() map[string]bool {
+	out, err := s.GetActivationOnlyIPSetErr()
+	if err != nil {
+		return map[string]bool{}
 	}
 	return out
 }
 
-// GetBlacklistedIPSet returns all exit IPs marked as blacklisted or isolated for age verification.
-func (s *Store) GetBlacklistedIPSet() map[string]bool {
+// GetBlacklistedIPSetErr returns all exit IPs marked as blacklisted or isolated for age verification, propagating errors.
+func (s *Store) GetBlacklistedIPSetErr() (map[string]bool, error) {
 	out := map[string]bool{}
 	rows, err := s.DB.Query("SELECT exit_ip FROM muse_proxies WHERE tier IN (?, ?) AND exit_ip <> ''", TierBlacklisted, TierAgeVerification)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var ip string
-		if rows.Scan(&ip) == nil && ip != "" {
-			out[strings.TrimSpace(ip)] = true
+		if sErr := rows.Scan(&ip); sErr != nil {
+			return nil, sErr
 		}
+		if ip = strings.TrimSpace(ip); ip != "" {
+			out[ip] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetBlacklistedIPSet returns all exit IPs marked as blacklisted or isolated for age verification.
+func (s *Store) GetBlacklistedIPSet() map[string]bool {
+	out, err := s.GetBlacklistedIPSetErr()
+	if err != nil {
+		return map[string]bool{}
 	}
 	return out
 }
@@ -1283,6 +1501,9 @@ func (s *Store) GetAgeVerificationIPSet() map[string]bool {
 			out[strings.TrimSpace(ip)] = true
 		}
 	}
+	if rows.Err() != nil {
+		return map[string]bool{}
+	}
 	return out
 }
 
@@ -1291,14 +1512,20 @@ func (s *Store) recordBlockedIP(exitIP, uri, targetTier, source, reason string) 
 	if ip == "" {
 		return false, nil
 	}
-	if s.GetActivationOnlyIPSet()[ip] {
+	actSet, err := s.GetActivationOnlyIPSetErr()
+	if err != nil {
+		return false, err
+	}
+	if actSet[ip] {
 		return false, nil // never block activation_only IP
 	}
+	reason = truncateRunes(strings.TrimSpace(reason), 250)
 	now := s.nowStr()
-	res, err := s.DB.Exec("UPDATE muse_proxies SET tier = ?, last_error = ?, fail_count = fail_count + 1, updated_at = ? WHERE exit_ip = ? AND locked_activation = 0",
-		targetTier, reason, now, ip)
+	res, err := s.DB.Exec("UPDATE muse_proxies SET tier = ?, last_error = ?, fail_count = fail_count + 1, updated_at = ? WHERE exit_ip = ? AND locked_activation = 0 AND tier <> ?",
+		targetTier, reason, now, ip, TierActivationOnly)
 	if err == nil {
 		if n, _ := res.RowsAffected(); n > 0 {
+			s.InvalidateSummaryCache()
 			return true, nil
 		}
 	}
@@ -1332,7 +1559,15 @@ func (s *Store) RecordAgeVerificationIP(exitIP, uri, reason string) (bool, error
 // RecordWaitlistIP promotes a non-locked, non-blocked exit IP to waitlist_only when registration reaches waitlist.
 func (s *Store) RecordWaitlistIP(exitIP, uri string) {
 	ip := strings.TrimSpace(exitIP)
-	if ip == "" || s.GetActivationOnlyIPSet()[ip] || s.GetBlacklistedIPSet()[ip] {
+	if ip == "" {
+		return
+	}
+	actSet, err := s.GetActivationOnlyIPSetErr()
+	if err != nil || actSet[ip] {
+		return
+	}
+	blSet, err := s.GetBlacklistedIPSetErr()
+	if err != nil || blSet[ip] {
 		return
 	}
 	now := s.nowStr()
@@ -1346,6 +1581,8 @@ func (s *Store) RecordWaitlistIP(exitIP, uri string) {
 //     unlocks locked_activation=0 and moves the IP into TierBlacklisted.
 //   - other states (waitlist/pending): increments success_count (tried) without touching activation_dead_streak.
 func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountStatus string) (blacklisted bool, streak int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := s.nowStr()
 	ip := strings.TrimSpace(exitIP)
 	st := strings.ToLower(strings.TrimSpace(accountStatus))
@@ -1357,8 +1594,8 @@ func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountSta
 			)
 			_ = s.DB.QueryRow(`SELECT COALESCE(activation_dead_streak,0) FROM muse_proxies WHERE id = ?`, proxyID).Scan(&streak)
 			if streak >= 2 {
-				reason := fmt.Sprintf("激活专用IP连续%d次激活死号(%s)，自动移入黑名单", streak, st)
-				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE id = ?`,
+				reason := truncateRunes(fmt.Sprintf("激活专用IP连续%d次激活死号(%s)，自动移入黑名单", streak, st), 250)
+				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE id = ? AND activation_dead_streak >= 2`,
 					TierBlacklisted, reason, now, proxyID)
 				blacklisted = true
 			}
@@ -1369,8 +1606,8 @@ func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountSta
 			)
 			_ = s.DB.QueryRow(`SELECT COALESCE(MAX(activation_dead_streak),0) FROM muse_proxies WHERE exit_ip = ? AND tier = ?`, ip, TierActivationOnly).Scan(&streak)
 			if streak >= 2 {
-				reason := fmt.Sprintf("激活专用IP连续%d次激活死号(%s)，自动移入黑名单", streak, st)
-				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE exit_ip = ? AND tier = ?`,
+				reason := truncateRunes(fmt.Sprintf("激活专用IP连续%d次激活死号(%s)，自动移入黑名单", streak, st), 250)
+				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE exit_ip = ? AND tier = ? AND activation_dead_streak >= 2`,
 					TierBlacklisted, reason, now, ip, TierActivationOnly)
 				blacklisted = true
 			}
@@ -1380,19 +1617,19 @@ func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountSta
 	}
 
 	if st == "live" {
-		today := time.Now().Format("2006-01-02")
+		today := todayCST()
 		if proxyID > 0 {
 			_, _ = s.DB.Exec(
 				`UPDATE muse_proxies
 				 SET success_count = success_count + 1,
 				     waitlist_success_count = waitlist_success_count + 1,
 				     activation_dead_streak = 0,
-				     daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 ELSE 1 END,
-				     daily_act_date = ?,
+				     daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_count ELSE 1 END,
+				     daily_act_date = CASE WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_date ELSE ? END,
 				     last_checked_at = ?,
 				     updated_at = ?
 				 WHERE id = ?`,
-				today, today, now, now, proxyID,
+				today, today, today, today, now, now, proxyID,
 			)
 		} else if ip != "" {
 			_, _ = s.DB.Exec(
@@ -1400,12 +1637,12 @@ func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountSta
 				 SET success_count = success_count + 1,
 				     waitlist_success_count = waitlist_success_count + 1,
 				     activation_dead_streak = 0,
-				     daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 ELSE 1 END,
-				     daily_act_date = ?,
+				     daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_count ELSE 1 END,
+				     daily_act_date = CASE WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_date ELSE ? END,
 				     last_checked_at = ?,
 				     updated_at = ?
 				 WHERE exit_ip = ? AND tier = ?`,
-				today, today, now, now, ip, TierActivationOnly,
+				today, today, today, today, now, now, ip, TierActivationOnly,
 			)
 		}
 		s.InvalidateSummaryCache()
@@ -1446,9 +1683,7 @@ func (s *Store) ForceBlacklistProxyByExitIP(exitIP, uri, reason string) bool {
 	if msg == "" {
 		msg = "保活确认死号自动拉黑"
 	}
-	if len(msg) > 250 {
-		msg = msg[:250]
-	}
+	msg = truncateRunes(msg, 250)
 	now := s.nowStr()
 	if ip != "" {
 		res, err := s.DB.Exec(`UPDATE muse_proxies
@@ -1502,7 +1737,7 @@ func ProxyRemainingDailyQuota(p ProxyRecord, maxPerDay int, today string) int {
 		return 1
 	}
 	if today == "" {
-		today = time.Now().Format("2006-01-02")
+		today = todayCST()
 	}
 	if strings.TrimSpace(p.DailyRegDate) != today {
 		return maxPerDay
@@ -1517,17 +1752,17 @@ func ProxyRemainingDailyQuota(p ProxyRecord, maxPerDay int, today string) int {
 // IncrementProxyDailyReg atomically increments today's registration counter for a proxy, resetting if date changed.
 func (s *Store) IncrementProxyDailyReg(proxyID int64, exitIP, today string) (int, error) {
 	if today == "" {
-		today = time.Now().Format("2006-01-02")
+		today = todayCST()
 	}
 	now := s.nowStr()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if proxyID > 0 {
 		_, err := s.DB.Exec(`UPDATE muse_proxies
-			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 ELSE 1 END,
-			    daily_reg_date = ?,
+			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_count ELSE 1 END,
+			    daily_reg_date = CASE WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_date ELSE ? END,
 			    updated_at = ?
-			WHERE id = ?`, today, today, now, proxyID)
+			WHERE id = ?`, today, today, today, today, now, proxyID)
 		if err != nil {
 			return 0, err
 		}
@@ -1538,10 +1773,10 @@ func (s *Store) IncrementProxyDailyReg(proxyID int64, exitIP, today string) (int
 	ip := strings.TrimSpace(exitIP)
 	if ip != "" {
 		_, err := s.DB.Exec(`UPDATE muse_proxies
-			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 ELSE 1 END,
-			    daily_reg_date = ?,
+			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_count ELSE 1 END,
+			    daily_reg_date = CASE WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_date ELSE ? END,
 			    updated_at = ?
-			WHERE exit_ip = ?`, today, today, now, ip)
+			WHERE exit_ip = ?`, today, today, today, today, now, ip)
 		if err != nil {
 			return 0, err
 		}
@@ -1559,7 +1794,7 @@ func ProxyRemainingDailyActQuota(p ProxyRecord, maxPerDay int, today string) int
 		return 999999
 	}
 	if today == "" {
-		today = time.Now().Format("2006-01-02")
+		today = todayCST()
 	}
 	if strings.TrimSpace(p.DailyActDate) != today {
 		return maxPerDay
@@ -1574,17 +1809,17 @@ func ProxyRemainingDailyActQuota(p ProxyRecord, maxPerDay int, today string) int
 // IncrementProxyDailyAct atomically increments today's activation counter for a proxy, resetting if date changed.
 func (s *Store) IncrementProxyDailyAct(proxyID int64, exitIP, today string) (int, error) {
 	if today == "" {
-		today = time.Now().Format("2006-01-02")
+		today = todayCST()
 	}
 	now := s.nowStr()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if proxyID > 0 {
 		_, err := s.DB.Exec(`UPDATE muse_proxies
-			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 ELSE 1 END,
-			    daily_act_date = ?,
+			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_count ELSE 1 END,
+			    daily_act_date = CASE WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_date ELSE ? END,
 			    updated_at = ?
-			WHERE id = ?`, today, today, now, proxyID)
+			WHERE id = ?`, today, today, today, today, now, proxyID)
 		if err != nil {
 			return 0, err
 		}
@@ -1595,10 +1830,10 @@ func (s *Store) IncrementProxyDailyAct(proxyID int64, exitIP, today string) (int
 	ip := strings.TrimSpace(exitIP)
 	if ip != "" {
 		_, err := s.DB.Exec(`UPDATE muse_proxies
-			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 ELSE 1 END,
-			    daily_act_date = ?,
+			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_count ELSE 1 END,
+			    daily_act_date = CASE WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_date ELSE ? END,
 			    updated_at = ?
-			WHERE exit_ip = ?`, today, today, now, ip)
+			WHERE exit_ip = ?`, today, today, today, today, now, ip)
 		if err != nil {
 			return 0, err
 		}
@@ -1656,8 +1891,8 @@ func (s *Store) PromoteActivationProxy(exitIP, uri, source string) (bool, error)
 	now := s.nowStr()
 	if ip != "" {
 		res, err := s.DB.Exec(
-			"UPDATE muse_proxies SET tier = ?, locked_activation = 1, success_count = success_count + 1, last_error = '', updated_at = ? WHERE exit_ip = ? AND locked_activation = 0 AND tier <> ?",
-			TierActivationOnly, now, ip, TierActivationOnly,
+			"UPDATE muse_proxies SET tier = ?, locked_activation = 1, success_count = success_count + 1, last_error = '', updated_at = ? WHERE exit_ip = ? AND locked_activation = 0 AND tier <> ? AND tier NOT IN (?, ?)",
+			TierActivationOnly, now, ip, TierActivationOnly, TierBlacklisted, TierAgeVerification,
 		)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n > 0 {
@@ -1687,10 +1922,7 @@ func (s *Store) RecordProxyRuntimeFailure(id int64, errStr string) {
 	if id <= 0 {
 		return
 	}
-	msg := strings.TrimSpace(errStr)
-	if len(msg) > 250 {
-		msg = msg[:250]
-	}
+	msg := truncateRunes(strings.TrimSpace(errStr), 250)
 	_, _ = s.DB.Exec("UPDATE muse_proxies SET fail_count = fail_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
 		msg, s.nowStr(), id)
 	s.InvalidateSummaryCache()
@@ -1702,10 +1934,7 @@ func (s *Store) MoveProxyToUnusable(id int64, errStr string) bool {
 	if id <= 0 {
 		return false
 	}
-	msg := strings.TrimSpace(errStr)
-	if len(msg) > 250 {
-		msg = msg[:250]
-	}
+	msg := truncateRunes(strings.TrimSpace(errStr), 250)
 	now := s.nowStr()
 	res, err := s.DB.Exec(`UPDATE muse_proxies
 		SET tier = ?, fail_count = fail_count + 1, last_error = ?, updated_at = ?
@@ -1777,11 +2006,11 @@ func ParseDeviceRegionAndLangJSON(raw string) (region, lang string) {
 }
 
 const accountSelectCols = `id, email, password, totp_secret, totp_url, cookies, first_name, last_name, date_of_birth,
-	status, status_detail, status_tag, register_ip, register_proxy, activation_ip, activation_proxy,
+	status, status_detail, status_tag, register_ip, COALESCE(register_proxy,''), activation_ip, COALESCE(activation_proxy,''),
 	COALESCE(register_country,''), COALESCE(activation_country,''),
 	vm_id, redeemed_invite_code, own_invite_code, account_id_meta, COALESCE(mobile_session,''),
 	COALESCE(device_info_json,''), COALESCE(cookies_exp_json,''),
-	COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0), COALESCE(last_keepalive_at,''),
+	COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0), COALESCE(last_keepalive_at,''), COALESCE(last_vm_wake_at,''),
 	COALESCE(keepalive_status,''), COALESCE(keepalive_note,''), COALESCE(keepalive_fail_streak,0),
 	COALESCE(created_at,''), COALESCE(updated_at,'')`
 
@@ -1834,15 +2063,15 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 			 status, status_detail, status_tag, register_ip, register_proxy, activation_ip, activation_proxy,
 			 register_country, activation_country,
 			 vm_id, redeemed_invite_code, own_invite_code, account_id_meta, mobile_session,
-			 device_info_json, cookies_exp_json, keepalive_enabled, keepalive_count, last_keepalive_at,
+			 device_info_json, cookies_exp_json, keepalive_enabled, keepalive_count, last_keepalive_at, last_vm_wake_at,
 			 keepalive_status, keepalive_note, keepalive_fail_streak, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			a.Email, a.Password, a.TOTPSecret, a.TOTPURL, a.Cookies, a.FirstName, a.LastName, a.DateOfBirth,
-			a.Status, a.StatusDetail, a.StatusTag, a.RegisterIP, a.RegisterProxy, a.ActivationIP, a.ActivationProxy,
+			a.Status, truncateRunes(a.StatusDetail, 500), a.StatusTag, a.RegisterIP, a.RegisterProxy, a.ActivationIP, a.ActivationProxy,
 			a.RegisterCountry, a.ActivationCountry,
 			a.VMID, a.RedeemedInviteCode, a.OwnInviteCode, a.AccountIDMeta, a.MobileSession,
-			a.DeviceInfoJSON, a.CookiesExpJSON, kaEnabled, a.KeepaliveCount, a.LastKeepaliveAt,
-			kaStatus, a.KeepaliveNote, a.KeepaliveFailStreak, createdAt, now,
+			a.DeviceInfoJSON, a.CookiesExpJSON, kaEnabled, a.KeepaliveCount, a.LastKeepaliveAt, a.LastVMWakeAt,
+			kaStatus, truncateRunes(a.KeepaliveNote, 480), a.KeepaliveFailStreak, createdAt, now,
 		)
 		if err != nil {
 			return 0, err
@@ -1909,6 +2138,7 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 		cookies_exp_json = CASE WHEN ? <> '' THEN ? ELSE cookies_exp_json END,
 		keepalive_enabled = ?,
 		keepalive_status = ?,
+		last_vm_wake_at = CASE WHEN ? <> '' THEN ? ELSE last_vm_wake_at END,
 		keepalive_note = CASE WHEN ? <> '' THEN ? ELSE keepalive_note END,
 		keepalive_fail_streak = %s,
 		updated_at = ?
@@ -1921,7 +2151,7 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 		a.LastName, a.LastName,
 		a.DateOfBirth, a.DateOfBirth,
 		a.Status, a.Status,
-		a.StatusDetail, a.StatusDetail,
+		truncateRunes(a.StatusDetail, 500), truncateRunes(a.StatusDetail, 500),
 		a.StatusTag, a.StatusTag,
 		a.RegisterIP, a.RegisterIP,
 		a.RegisterProxy, a.RegisterProxy,
@@ -1937,7 +2167,8 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 		a.DeviceInfoJSON, a.DeviceInfoJSON,
 		a.CookiesExpJSON, a.CookiesExpJSON,
 		nextKAEnabled, nextKAStatus,
-		a.KeepaliveNote, a.KeepaliveNote,
+		a.LastVMWakeAt, a.LastVMWakeAt,
+		truncateRunes(a.KeepaliveNote, 480), truncateRunes(a.KeepaliveNote, 480),
 		now, existID,
 	)
 	a.ID = existID
@@ -1957,7 +2188,7 @@ func scanAccountRow(scan func(dest ...any) error) (AccountRecord, error) {
 		&a.RegisterCountry, &a.ActivationCountry,
 		&a.VMID, &a.RedeemedInviteCode, &a.OwnInviteCode, &a.AccountIDMeta, &a.MobileSession,
 		&a.DeviceInfoJSON, &a.CookiesExpJSON,
-		&kaEnabled, &a.KeepaliveCount, &a.LastKeepaliveAt,
+		&kaEnabled, &a.KeepaliveCount, &a.LastKeepaliveAt, &a.LastVMWakeAt,
 		&a.KeepaliveStatus, &a.KeepaliveNote, &a.KeepaliveFailStreak,
 		&a.CreatedAt, &a.UpdatedAt,
 	)
@@ -2097,6 +2328,35 @@ func (s *Store) ListSessionInvalidDeadAccounts(limit int) ([]AccountRecord, erro
 	return scanAccountRows(rows), nil
 }
 
+// CountAccounts returns total accounts matching status without loading cookie/session blobs.
+func (s *Store) CountAccounts(status string) (int, error) {
+	q := "SELECT COUNT(1) FROM muse_accounts"
+	var args []any
+	if status == "unredeemed" {
+		q += " WHERE " + unredeemedLiveSQL
+	} else if status != "" && status != "all" {
+		q += " WHERE status = ?"
+		args = append(args, status)
+	}
+	var cnt int
+	if err := s.DB.QueryRow(q, args...).Scan(&cnt); err != nil {
+		return 0, err
+	}
+	return cnt, nil
+}
+
+// UpdateAccountLastVMWake records the timestamp when VM wake/lease renewal last succeeded.
+func (s *Store) UpdateAccountLastVMWake(id int64, ts string) error {
+	if id <= 0 {
+		return fmt.Errorf("invalid account id")
+	}
+	if strings.TrimSpace(ts) == "" {
+		ts = s.nowStr()
+	}
+	_, err := s.DB.Exec("UPDATE muse_accounts SET last_vm_wake_at = ?, updated_at = ? WHERE id = ?", ts, s.nowStr(), id)
+	return err
+}
+
 // UpdateAccountKeepalive updates per-account keepalive counters, status, fail streak, and note.
 func (s *Store) UpdateAccountKeepalive(id int64, enabled bool, incCount bool, status, note string, failStreak int, touchLast bool) error {
 	if id <= 0 {
@@ -2107,9 +2367,7 @@ func (s *Store) UpdateAccountKeepalive(id int64, enabled bool, incCount bool, st
 	if enabled {
 		en = 1
 	}
-	if len(note) > 480 {
-		note = note[:480]
-	}
+	note = truncateRunes(note, 480)
 	cntExpr := "keepalive_count"
 	if incCount {
 		cntExpr = "keepalive_count + 1"
@@ -2172,17 +2430,38 @@ func (s *Store) UpdateAccountOriginalProxyWithCountry(id int64, proxyURI, exitIP
 	if cc == "" && exitIP != "" {
 		cc = s.LookupCachedIPCountry(exitIP)
 	}
+	var oldRegProxy, oldRegIP, oldActProxy, oldActIP string
+	_ = s.DB.QueryRow(`SELECT COALESCE(register_proxy,''), COALESCE(register_ip,''), COALESCE(activation_proxy,''), COALESCE(activation_ip,'') FROM muse_accounts WHERE id = ?`, id).
+		Scan(&oldRegProxy, &oldRegIP, &oldActProxy, &oldActIP)
+	oldRegProxy = strings.TrimSpace(oldRegProxy)
+	oldRegIP = strings.TrimSpace(oldRegIP)
+	oldActProxy = strings.TrimSpace(oldActProxy)
+	oldActIP = strings.TrimSpace(oldActIP)
+	updateReg := oldRegProxy == "" || oldRegProxy == oldActProxy || oldRegIP == "" || (oldActIP != "" && strings.EqualFold(oldRegIP, oldActIP))
+	if updateReg {
+		_, err := s.DB.Exec(`UPDATE muse_accounts SET
+			activation_proxy = ?,
+			activation_ip = CASE WHEN ? <> '' THEN ? ELSE activation_ip END,
+			activation_country = CASE WHEN ? <> '' THEN ? ELSE activation_country END,
+			register_proxy = ?,
+			register_ip = CASE WHEN ? <> '' THEN ? ELSE register_ip END,
+			register_country = CASE WHEN ? <> '' THEN ? ELSE register_country END,
+			keepalive_fail_streak = 0,
+			updated_at = ?
+			WHERE id = ?`,
+			proxyURI, exitIP, exitIP, cc, cc, proxyURI, exitIP, exitIP, cc, cc, now, id,
+		)
+		s.InvalidateSummaryCache()
+		return err
+	}
 	_, err := s.DB.Exec(`UPDATE muse_accounts SET
 		activation_proxy = ?,
 		activation_ip = CASE WHEN ? <> '' THEN ? ELSE activation_ip END,
 		activation_country = CASE WHEN ? <> '' THEN ? ELSE activation_country END,
-		register_proxy = CASE WHEN COALESCE(register_proxy,'') = '' THEN ? ELSE register_proxy END,
-		register_ip = CASE WHEN COALESCE(register_ip,'') = '' AND ? <> '' THEN ? ELSE register_ip END,
-		register_country = CASE WHEN COALESCE(register_country,'') = '' AND ? <> '' THEN ? ELSE register_country END,
 		keepalive_fail_streak = 0,
 		updated_at = ?
 		WHERE id = ?`,
-		proxyURI, exitIP, exitIP, cc, cc, proxyURI, exitIP, exitIP, cc, cc, now, id,
+		proxyURI, exitIP, exitIP, cc, cc, now, id,
 	)
 	s.InvalidateSummaryCache()
 	return err
@@ -2284,8 +2563,8 @@ func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus strin
 	}
 	qStr := strings.TrimSpace(strings.ToLower(query))
 	if qStr != "" {
-		like := "%" + qStr + "%"
-		whereParts = append(whereParts, "(LOWER(email) LIKE ? OR LOWER(register_ip) LIKE ? OR LOWER(activation_ip) LIKE ? OR LOWER(COALESCE(register_country,'')) LIKE ? OR LOWER(COALESCE(activation_country,'')) LIKE ? OR LOWER(own_invite_code) LIKE ? OR LOWER(redeemed_invite_code) LIKE ?)")
+		like := "%" + escapeLikePattern(qStr) + "%"
+		whereParts = append(whereParts, "(LOWER(email) LIKE ? ESCAPE '!' OR LOWER(register_ip) LIKE ? ESCAPE '!' OR LOWER(activation_ip) LIKE ? ESCAPE '!' OR LOWER(COALESCE(register_country,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(activation_country,'')) LIKE ? ESCAPE '!' OR LOWER(own_invite_code) LIKE ? ESCAPE '!' OR LOWER(redeemed_invite_code) LIKE ? ESCAPE '!')")
 		args = append(args, like, like, like, like, like, like, like)
 	}
 	whereSQL := strings.Join(whereParts, " AND ")
@@ -2463,12 +2742,19 @@ func (s *Store) ListProxiesPaged(tier, query, protocol string, page, pageSize in
 		args = append(args, tier)
 	}
 	if p := strings.TrimSpace(strings.ToLower(protocol)); p != "" && p != "all" {
-		whereParts = append(whereParts, "LOWER(protocol) = ?")
-		args = append(args, p)
+		switch p {
+		case "http":
+			whereParts = append(whereParts, "LOWER(protocol) IN ('http', 'https')")
+		case "socks5":
+			whereParts = append(whereParts, "LOWER(protocol) IN ('socks5', 'socks5h')")
+		default:
+			whereParts = append(whereParts, "LOWER(protocol) = ?")
+			args = append(args, p)
+		}
 	}
 	if qStr := strings.TrimSpace(strings.ToLower(query)); qStr != "" {
-		like := "%" + qStr + "%"
-		whereParts = append(whereParts, "(LOWER(exit_ip) LIKE ? OR LOWER(country_code) LIKE ? OR LOWER(isp) LIKE ? OR LOWER(uri) LIKE ? OR LOWER(remark) LIKE ? OR LOWER(last_error) LIKE ?)")
+		like := "%" + escapeLikePattern(qStr) + "%"
+		whereParts = append(whereParts, "(LOWER(exit_ip) LIKE ? ESCAPE '!' OR LOWER(country_code) LIKE ? ESCAPE '!' OR LOWER(isp) LIKE ? ESCAPE '!' OR LOWER(uri) LIKE ? ESCAPE '!' OR LOWER(remark) LIKE ? ESCAPE '!' OR LOWER(last_error) LIKE ? ESCAPE '!')")
 		args = append(args, like, like, like, like, like, like)
 	}
 	whereSQL := strings.Join(whereParts, " AND ")
@@ -2626,48 +2912,77 @@ func (s *Store) RecordInviteRedemption(codeID int64, code string, redeemedAccoun
 	defer s.mu.Unlock()
 	now := s.nowStr()
 	normCode := strings.ToUpper(strings.TrimSpace(code))
+	detail = truncateRunes(detail, 500)
+
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	if codeID <= 0 && normCode != "" {
-		_ = s.DB.QueryRow("SELECT id FROM muse_invite_codes WHERE code = ? LIMIT 1", normCode).Scan(&codeID)
+		_ = tx.QueryRow("SELECT id FROM muse_invite_codes WHERE code = ? LIMIT 1", normCode).Scan(&codeID)
 	}
 	if codeID > 0 {
 		if result == "ok" || result == "redeemed" {
 			if redeemedAccountID > 0 {
 				var dupCnt int
-				_ = s.DB.QueryRow(`SELECT COUNT(1) FROM muse_invite_logs WHERE invite_code_id = ? AND redeemed_account_id = ? AND result IN ('ok', 'redeemed')`, codeID, redeemedAccountID).Scan(&dupCnt)
+				_ = tx.QueryRow(`SELECT COUNT(1) FROM muse_invite_logs WHERE invite_code_id = ? AND redeemed_account_id = ? AND result IN ('ok', 'redeemed')`, codeID, redeemedAccountID).Scan(&dupCnt)
 				if dupCnt > 0 {
-					_, err := s.DB.Exec(`INSERT INTO muse_invite_logs (invite_code_id, invite_code, redeemed_account_id, redeemed_email, result, detail, created_at)
+					if _, err := tx.Exec(`INSERT INTO muse_invite_logs (invite_code_id, invite_code, redeemed_account_id, redeemed_email, result, detail, created_at)
 						VALUES (?, ?, ?, ?, ?, ?, ?)`,
 						codeID, normCode, redeemedAccountID, redeemedEmail, "duplicate_blocked", "该账号已成功兑换过此邀请码，拦截重复扣次", now,
-					)
-					return err
+					); err != nil {
+						return err
+					}
+					return tx.Commit()
 				}
 			}
 			// Evaluate status before incrementing used_count so MySQL (left-to-right SET) matches SQLite semantics.
-			_, _ = s.DB.Exec(`UPDATE muse_invite_codes
+			res, uErr := tx.Exec(`UPDATE muse_invite_codes
 				SET status = CASE WHEN used_count + 1 >= max_uses THEN 'exhausted' ELSE status END,
 				    used_count = used_count + 1,
 				    updated_at = ?
-				WHERE id = ?`, now, codeID)
-			s.deductLicenseKeyLocked(codeID, normCode, redeemedAccountID, redeemedEmail, now)
+				WHERE id = ? AND used_count < max_uses`, now, codeID)
+			if uErr != nil {
+				return uErr
+			}
+			if aff, _ := res.RowsAffected(); aff > 0 {
+				if err := s.deductLicenseKeyTx(tx, codeID, normCode, redeemedAccountID, redeemedEmail, now); err != nil {
+					return err
+				}
+			}
 		} else if result == "used_up" {
-			_, _ = s.DB.Exec("UPDATE muse_invite_codes SET status = 'exhausted', updated_at = ? WHERE id = ?", now, codeID)
+			if _, err := tx.Exec("UPDATE muse_invite_codes SET status = 'exhausted', updated_at = ? WHERE id = ?", now, codeID); err != nil {
+				return err
+			}
 		} else if result == "invalid" {
-			_, _ = s.DB.Exec("UPDATE muse_invite_codes SET status = 'invalid', updated_at = ? WHERE id = ?", now, codeID)
+			if _, err := tx.Exec("UPDATE muse_invite_codes SET status = 'invalid', updated_at = ? WHERE id = ?", now, codeID); err != nil {
+				return err
+			}
 		}
 	} else if (result == "ok" || result == "redeemed") && normCode != "" {
-		s.deductLicenseKeyLocked(0, normCode, redeemedAccountID, redeemedEmail, now)
+		if err := s.deductLicenseKeyTx(tx, 0, normCode, redeemedAccountID, redeemedEmail, now); err != nil {
+			return err
+		}
 	}
-	_, err := s.DB.Exec(`INSERT INTO muse_invite_logs (invite_code_id, invite_code, redeemed_account_id, redeemed_email, result, detail, created_at)
+	if _, err := tx.Exec(`INSERT INTO muse_invite_logs (invite_code_id, invite_code, redeemed_account_id, redeemed_email, result, detail, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		codeID, normCode, redeemedAccountID, redeemedEmail, result, detail, now,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.InvalidateSummaryCache()
+	return nil
 }
 
-func (s *Store) deductLicenseKeyLocked(codeID int64, normCode string, redeemedAccountID int64, redeemedEmail, now string) {
+func (s *Store) deductLicenseKeyTx(tx *sql.Tx, codeID int64, normCode string, redeemedAccountID int64, redeemedEmail, now string) error {
 	var invKey string
 	if codeID > 0 {
-		_ = s.DB.QueryRow("SELECT COALESCE(license_key,'') FROM muse_invite_codes WHERE id = ? LIMIT 1", codeID).Scan(&invKey)
+		_ = tx.QueryRow("SELECT COALESCE(license_key,'') FROM muse_invite_codes WHERE id = ? LIMIT 1", codeID).Scan(&invKey)
 	}
 	invKey = strings.ToUpper(strings.TrimSpace(invKey))
 	var keyID int64
@@ -2675,32 +2990,41 @@ func (s *Store) deductLicenseKeyLocked(codeID int64, normCode string, redeemedAc
 	var maxUses, usedCount int
 	var err error
 	if invKey != "" {
-		err = s.DB.QueryRow(`SELECT id, license_key, max_uses, used_count FROM muse_license_keys
+		err = tx.QueryRow(`SELECT id, license_key, max_uses, used_count FROM muse_license_keys
 			WHERE license_key = ? AND status = 'active' AND used_count < max_uses LIMIT 1`, invKey).Scan(&keyID, &keyStr, &maxUses, &usedCount)
 	} else if normCode != "" {
-		err = s.DB.QueryRow(`SELECT id, license_key, max_uses, used_count FROM muse_license_keys
+		err = tx.QueryRow(`SELECT id, license_key, max_uses, used_count FROM muse_license_keys
 			WHERE bound_invite_code = ? AND status = 'active' AND used_count < max_uses ORDER BY id ASC LIMIT 1`, normCode).Scan(&keyID, &keyStr, &maxUses, &usedCount)
 	}
 	if err != nil || keyID <= 0 {
-		return
+		return nil
 	}
-	_, _ = s.DB.Exec(`UPDATE muse_license_keys
+	res, err := tx.Exec(`UPDATE muse_license_keys
 		SET status = CASE WHEN used_count + 1 >= max_uses THEN 'exhausted' ELSE status END,
 		    used_count = used_count + 1,
 		    updated_at = ?
-		WHERE id = ?`, now, keyID)
+		WHERE id = ? AND status = 'active' AND used_count < max_uses`, now, keyID)
+	if err != nil {
+		return err
+	}
+	if aff, _ := res.RowsAffected(); aff == 0 {
+		return nil
+	}
 	remAfter := maxUses - (usedCount + 1)
 	if remAfter < 0 {
 		remAfter = 0
 	}
-	_, _ = s.DB.Exec(`INSERT INTO muse_license_key_logs
+	_, err = tx.Exec(`INSERT INTO muse_license_key_logs
 		(license_key_id, license_key, invite_code, redeemed_account_id, redeemed_email, delta, remaining_after, result, detail, created_at)
 		VALUES (?, ?, ?, ?, ?, -1, ?, 'ok', ?, ?)`,
 		keyID, keyStr, normCode, redeemedAccountID, strings.TrimSpace(redeemedEmail), remAfter, "兑换成功自动扣减 1 次", now,
 	)
+	return err
 }
 
 func (s *Store) UpdateInviteCode(id int64, status string, maxUses int, usedCount *int, note string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	cur, err := s.GetInviteCodeByID(id)
 	if err != nil {
 		return err
@@ -2732,8 +3056,20 @@ func (s *Store) UpdateInviteCode(id int64, status string, maxUses int, usedCount
 	} else if finalUsed < finalMax && finalStatus == "exhausted" {
 		finalStatus = "active"
 	}
-	_, err = s.DB.Exec("UPDATE muse_invite_codes SET status = ?, max_uses = ?, used_count = ?, note = ?, updated_at = ? WHERE id = ?",
-		finalStatus, finalMax, finalUsed, finalNote, s.nowStr(), id)
+	now := s.nowStr()
+	if usedCount != nil {
+		_, err = s.DB.Exec("UPDATE muse_invite_codes SET status = ?, max_uses = ?, used_count = ?, note = ?, updated_at = ? WHERE id = ?",
+			finalStatus, finalMax, finalUsed, truncateRunes(finalNote, 250), now, id)
+	} else {
+		_, err = s.DB.Exec(`UPDATE muse_invite_codes
+			SET status = CASE WHEN used_count >= ? AND ? = 'active' THEN 'exhausted' WHEN used_count < ? AND ? = 'exhausted' THEN 'active' ELSE ? END,
+			    max_uses = ?,
+			    note = ?,
+			    updated_at = ?
+			WHERE id = ?`,
+			finalMax, finalStatus, finalMax, finalStatus, finalStatus, finalMax, truncateRunes(finalNote, 250), now, id)
+	}
+	s.InvalidateSummaryCache()
 	return err
 }
 
@@ -2803,11 +3139,15 @@ func (s *Store) GenerateLicenseKeys(count, maxUses int, prefix, note string) ([]
 	if pfx == "" {
 		pfx = "MUSE"
 	}
-	note = strings.TrimSpace(note)
+	if !validKeyPrefixRe.MatchString(pfx) {
+		return nil, fmt.Errorf("商业 Key 前缀仅限 1-16 位字母/数字/下划线/短横线")
+	}
+	note = truncateRunes(strings.TrimSpace(note), 250)
 	now := s.nowStr()
 	created := make([]LicenseKeyRecord, 0, count)
+	maxAttempts := count * 5
 
-	for len(created) < count {
+	for attempts := 0; len(created) < count && attempts < maxAttempts; attempts++ {
 		s1, err := randomLicenseSegment(4)
 		if err != nil {
 			return created, err
@@ -2827,7 +3167,10 @@ func (s *Store) GenerateLicenseKeys(count, maxUses int, prefix, note string) ([]
 			keyStr, maxUses, note, now, now,
 		)
 		if err != nil {
-			continue // collision retry
+			if isUniqueConstraintErr(err) {
+				continue // collision retry
+			}
+			return created, err
 		}
 		id, _ := res.LastInsertId()
 		created = append(created, LicenseKeyRecord{
@@ -2841,6 +3184,9 @@ func (s *Store) GenerateLicenseKeys(count, maxUses int, prefix, note string) ([]
 			CreatedAt:  now,
 			UpdatedAt:  now,
 		})
+	}
+	if len(created) < count {
+		return created, fmt.Errorf("生成商业 Key 冲突过多，仅生成 %d/%d 个", len(created), count)
 	}
 	return created, nil
 }
@@ -2865,8 +3211,8 @@ const licenseKeySelectCols = `id, license_key, max_uses, used_count, status, COA
 func (s *Store) ListLicenseKeys(status string) ([]LicenseKeyRecord, error) {
 	q := "SELECT " + licenseKeySelectCols + " FROM muse_license_keys"
 	var args []any
-	if status == "unredeemed" {
-		q += " WHERE " + unredeemedLiveSQL
+	if status == "unredeemed" || status == "unbound" {
+		q += " WHERE status = 'active' AND TRIM(COALESCE(bound_invite_code, '')) = ''"
 	} else if status != "" && status != "all" {
 		q += " WHERE status = ?"
 		args = append(args, status)
@@ -2882,6 +3228,9 @@ func (s *Store) ListLicenseKeys(status string) ([]LicenseKeyRecord, error) {
 		if k, err := scanLicenseKeyRow(rows.Scan); err == nil {
 			out = append(out, k)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -2923,8 +3272,17 @@ func (s *Store) BindLicenseKeyInvite(keyStr, inviteCode string) (*LicenseKeyReco
 	if normCode == "" {
 		return nil, nil, false, fmt.Errorf("请输入要激活的邀请码")
 	}
+	if !validInviteCodeRe.MatchString(normCode) {
+		return nil, nil, false, fmt.Errorf("邀请码格式无效（仅允许 2-64 位字母、数字、短横线或下划线）")
+	}
 
-	k, err := scanLicenseKeyRow(s.DB.QueryRow("SELECT "+licenseKeySelectCols+" FROM muse_license_keys WHERE license_key = ? LIMIT 1", normKey).Scan)
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	k, err := scanLicenseKeyRow(tx.QueryRow("SELECT "+licenseKeySelectCols+" FROM muse_license_keys WHERE license_key = ? LIMIT 1", normKey).Scan)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("未找到商业授权 Key: %s", normKey)
 	}
@@ -2942,7 +3300,8 @@ func (s *Store) BindLicenseKeyInvite(keyStr, inviteCode string) (*LicenseKeyReco
 	now := s.nowStr()
 
 	// Check if invite code already exists in muse_invite_codes
-	existInv, invErr := s.GetInviteCodeByCode(normCode)
+	existInv, invErr := scanInviteCodeRow(tx.QueryRow(`SELECT id, code, source, owner_account_id, owner_email, max_uses, used_count, status, note, COALESCE(license_key,''), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_invite_codes WHERE code = ? LIMIT 1`, normCode))
 	if invErr == nil && existInv != nil {
 		if existInv.LicenseKey != "" && !strings.EqualFold(existInv.LicenseKey, normKey) {
 			return &k, nil, false, fmt.Errorf("邀请码 %s 已绑定其他商业 Key (%s)", normCode, existInv.LicenseKey)
@@ -2962,9 +3321,9 @@ func (s *Store) BindLicenseKeyInvite(keyStr, inviteCode string) (*LicenseKeyReco
 		if note == "" {
 			note = "商业Key:" + normKey
 		}
-		_, err = s.DB.Exec(`UPDATE muse_invite_codes
+		_, err = tx.Exec(`UPDATE muse_invite_codes
 			SET license_key = ?, max_uses = ?, status = ?, note = ?, updated_at = ?
-			WHERE id = ?`, normKey, targetMax, nextStatus, note, now, existInv.ID)
+			WHERE id = ?`, normKey, targetMax, nextStatus, truncateRunes(note, 250), now, existInv.ID)
 		if err != nil {
 			return &k, nil, false, err
 		}
@@ -2977,17 +3336,18 @@ func (s *Store) BindLicenseKeyInvite(keyStr, inviteCode string) (*LicenseKeyReco
 		if k.Note != "" {
 			note += " (" + k.Note + ")"
 		}
-		_, err = s.DB.Exec(`INSERT INTO muse_invite_codes
+		_, err = tx.Exec(`INSERT INTO muse_invite_codes
 			(code, source, owner_account_id, owner_email, max_uses, used_count, status, note, license_key, created_at, updated_at)
 			VALUES (?, 'license_key', 0, '', ?, 0, 'active', ?, ?, ?, ?)`,
-			normCode, maxUses, note, normKey, now, now,
+			normCode, maxUses, truncateRunes(note, 250), normKey, now, now,
 		)
 		if err != nil {
 			return &k, nil, false, err
 		}
 	}
 
-	inv, err := s.GetInviteCodeByCode(normCode)
+	inv, err := scanInviteCodeRow(tx.QueryRow(`SELECT id, code, source, owner_account_id, owner_email, max_uses, used_count, status, note, COALESCE(license_key,''), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM muse_invite_codes WHERE code = ? LIMIT 1`, normCode))
 	if err != nil {
 		return &k, nil, false, err
 	}
@@ -2995,7 +3355,7 @@ func (s *Store) BindLicenseKeyInvite(keyStr, inviteCode string) (*LicenseKeyReco
 	if actAt == "" {
 		actAt = now
 	}
-	_, err = s.DB.Exec(`UPDATE muse_license_keys
+	_, err = tx.Exec(`UPDATE muse_license_keys
 		SET bound_invite_code = ?, bound_invite_id = ?, activated_at = ?, updated_at = ?
 		WHERE id = ?`, normCode, inv.ID, actAt, now, k.ID)
 	if err != nil {
@@ -3003,18 +3363,29 @@ func (s *Store) BindLicenseKeyInvite(keyStr, inviteCode string) (*LicenseKeyReco
 	}
 
 	if newlyBound {
-		_, _ = s.DB.Exec(`INSERT INTO muse_license_key_logs
+		if _, err := tx.Exec(`INSERT INTO muse_license_key_logs
 			(license_key_id, license_key, invite_code, redeemed_account_id, redeemed_email, delta, remaining_after, result, detail, created_at)
 			VALUES (?, ?, ?, 0, '', 0, ?, 'bound', ?, ?)`,
 			k.ID, normKey, normCode, k.Remaining, fmt.Sprintf("激活绑定邀请码 %s 并加入邀请码池", normCode), now,
-		)
+		); err != nil {
+			return &k, inv, false, err
+		}
 	}
 
-	updatedKey, _ := s.GetLicenseKeyByID(k.ID)
-	return updatedKey, inv, newlyBound, nil
+	updatedKey, err := scanLicenseKeyRow(tx.QueryRow("SELECT "+licenseKeySelectCols+" FROM muse_license_keys WHERE id = ? LIMIT 1", k.ID).Scan)
+	if err != nil {
+		return &k, inv, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return &k, inv, false, err
+	}
+	s.InvalidateSummaryCache()
+	return &updatedKey, inv, newlyBound, nil
 }
 
 func (s *Store) ToggleLicenseKeyStatus(id int64, status string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	cur, err := s.GetLicenseKeyByID(id)
 	if err != nil {
 		return err
@@ -3031,8 +3402,29 @@ func (s *Store) ToggleLicenseKeyStatus(id int64, status string) error {
 			next = "paused"
 		}
 	}
-	_, err = s.DB.Exec("UPDATE muse_license_keys SET status = ?, updated_at = ? WHERE id = ?", next, s.nowStr(), id)
-	return err
+	now := s.nowStr()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("UPDATE muse_license_keys SET status = ?, updated_at = ? WHERE id = ?", next, now, id); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cur.BoundInviteCode) != "" {
+		if next == "paused" {
+			_, _ = tx.Exec("UPDATE muse_invite_codes SET status = 'paused', updated_at = ? WHERE code = ? AND license_key = ? AND status = 'active'",
+				now, cur.BoundInviteCode, cur.LicenseKey)
+		} else if next == "active" {
+			_, _ = tx.Exec("UPDATE muse_invite_codes SET status = CASE WHEN used_count >= max_uses THEN 'exhausted' ELSE 'active' END, updated_at = ? WHERE code = ? AND license_key = ? AND status = 'paused'",
+				now, cur.BoundInviteCode, cur.LicenseKey)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.InvalidateSummaryCache()
+	return nil
 }
 
 func (s *Store) DeleteLicenseKey(id int64) error {
@@ -3144,16 +3536,20 @@ func (s *Store) UpdateTask(id int64, status string, done, success, failed int, s
 // RecoverStaleRunningTasks marks leftover running tasks from a previous process lifecycle as interrupted.
 func (s *Store) RecoverStaleRunningTasks() (int64, error) {
 	now := s.nowStr()
-	res, err := s.DB.Exec(`UPDATE muse_tasks
-		SET status = 'interrupted',
-		    summary = CASE WHEN summary = '' THEN '服务重启，历史运行中任务已自动归档' ELSE CONCAT(summary, ' [重启中断]') END,
-		    updated_at = ?
-		WHERE status = 'running'`, now)
-	if err != nil {
-		// SQLite uses || for string concat if CONCAT isn't supported on older sqlite builds
+	var (
+		res sql.Result
+		err error
+	)
+	if s.Driver == "mysql" {
 		res, err = s.DB.Exec(`UPDATE muse_tasks
 			SET status = 'interrupted',
-			    summary = CASE WHEN summary = '' THEN '服务重启，历史运行中任务已自动归档' ELSE summary || ' [重启中断]' END,
+			    summary = CASE WHEN summary = '' THEN '服务重启，历史运行中任务已自动归档' ELSE CONCAT(LEFT(summary, 495), ' [重启中断]') END,
+			    updated_at = ?
+			WHERE status = 'running'`, now)
+	} else {
+		res, err = s.DB.Exec(`UPDATE muse_tasks
+			SET status = 'interrupted',
+			    summary = CASE WHEN summary = '' THEN '服务重启，历史运行中任务已自动归档' ELSE substr(summary, 1, 495) || ' [重启中断]' END,
 			    updated_at = ?
 			WHERE status = 'running'`, now)
 	}
@@ -3276,31 +3672,48 @@ func (s *Store) ListWebhookLogs(limit int) ([]WebhookLogRecord, error) {
 
 // ---------- Dealer Accounts / Whitelist API Credentials ----------
 
-func randomDealerKeyToken() string {
+func randomDealerKeyToken() (string, error) {
 	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	seg := func(n int) string {
+	seg := func(n int) (string, error) {
 		b := make([]byte, n)
 		for i := range b {
 			num, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
 			if err != nil {
-				b[i] = alphabet[i%len(alphabet)]
-			} else {
-				b[i] = alphabet[num.Int64()]
+				return "", err
 			}
+			b[i] = alphabet[num.Int64()]
 		}
-		return string(b)
+		return string(b), nil
 	}
-	return "DLR-" + seg(4) + "-" + seg(4) + "-" + seg(4)
+	s1, err := seg(4)
+	if err != nil {
+		return "", err
+	}
+	s2, err := seg(4)
+	if err != nil {
+		return "", err
+	}
+	s3, err := seg(4)
+	if err != nil {
+		return "", err
+	}
+	return "DLR-" + s1 + "-" + s2 + "-" + s3, nil
 }
 
 func (s *Store) CreateDealer(name, customKey, note string) (*DealerRecord, error) {
-	name = strings.TrimSpace(name)
+	name = truncateRunes(strings.TrimSpace(name), 120)
 	if name == "" {
 		name = "经销商"
 	}
 	dk := strings.TrimSpace(customKey)
 	if dk == "" {
-		dk = randomDealerKeyToken()
+		var err error
+		dk, err = randomDealerKeyToken()
+		if err != nil {
+			return nil, err
+		}
+	} else if !validInviteCodeRe.MatchString(dk) {
+		return nil, fmt.Errorf("经销商凭证仅限 2-64 位字母、数字、短横线或下划线")
 	}
 	now := s.nowStr()
 	res, err := s.DB.Exec(`INSERT INTO muse_dealers (name, dealer_key, status, note, used_calls, created_at, updated_at)

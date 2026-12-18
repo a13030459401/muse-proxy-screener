@@ -137,14 +137,11 @@ func (c ClientConfig) NegotiateCipher(pushedCiphers []string, pushedCipher strin
 
 	if pushedCipher != "" {
 		normalized := normalizeCipher(pushedCipher)
-		if normalized == c.Cipher {
+		if normalized == c.Cipher || isSupportedCipher(normalized) {
 			return normalized, nil
 		}
 		if c.FallbackCipher != "" {
 			return normalizeCipher(c.FallbackCipher), nil
-		}
-		if isSupportedCipher(normalized) {
-			return normalized, nil
 		}
 		return "", fmt.Errorf("server pushed unsupported cipher %q", pushedCipher)
 	}
@@ -153,11 +150,11 @@ func (c ClientConfig) NegotiateCipher(pushedCiphers []string, pushedCipher strin
 		for _, sc := range pushedCiphers {
 			normalized := normalizeCipher(sc)
 			if isSupportedCipher(normalized) {
-				if c.FallbackCipher != "" {
-					return normalizeCipher(c.FallbackCipher), nil
-				}
 				return normalized, nil
 			}
+		}
+		if c.FallbackCipher != "" {
+			return normalizeCipher(c.FallbackCipher), nil
 		}
 	}
 

@@ -32,6 +32,7 @@ type SSTPTarget struct {
 	Port     int
 	Username string
 	Password string
+	Verify   bool
 }
 
 func ParseSSTPURL(raw string) (*SSTPTarget, error) {
@@ -68,11 +69,14 @@ func ParseSSTPURL(raw string) (*SSTPTarget, error) {
 		}
 		port = p
 	}
+	q := u.Query()
+	verify := q.Get("verify") == "1" || q.Get("insecure") == "0"
 	return &SSTPTarget{
 		Host:     host,
 		Port:     port,
 		Username: user,
 		Password: pass,
+		Verify:   verify,
 	}, nil
 }
 
@@ -82,6 +86,7 @@ type SSTPSession struct {
 	br           *bufio.Reader
 	writeMu      sync.Mutex
 	tunDev       tun.Device
+	tunWriteMu   sync.RWMutex
 	tnet         *netstack.Net
 	LocalIP      netip.Addr
 	lastRecv     atomic.Int64
@@ -104,13 +109,20 @@ func (s *SSTPSession) IsClosed() bool {
 }
 
 func (s *SSTPSession) Close() {
+	if s == nil {
+		return
+	}
 	s.once.Do(func() {
 		s.closed.Store(true)
 		close(s.done)
-		_ = s.tlsConn.Close()
+		if s.tlsConn != nil {
+			_ = s.tlsConn.Close()
+		}
 		if s.tunDev != nil {
 			go func() {
 				defer func() { _ = recover() }()
+				s.tunWriteMu.Lock()
+				s.tunWriteMu.Unlock()
 				_ = s.tunDev.Close()
 			}()
 		}
@@ -225,7 +237,7 @@ func DialSSTPSession(ctx context.Context, target *SSTPTarget) (*SSTPSession, err
 
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		ServerName:         target.Host,
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: !target.Verify,
 	})
 
 	handshakeDeadline := time.Now().Add(22 * time.Second)
@@ -256,7 +268,23 @@ func DialSSTPSession(ctx context.Context, target *SSTPTarget) (*SSTPSession, err
 	}
 
 	br := bufio.NewReaderSize(tlsConn, 32768)
-	statusLine, err := br.ReadString('\n')
+	readBoundedHTTPLine := func() (string, error) {
+		var buf []byte
+		for {
+			frag, err := br.ReadSlice('\n')
+			if len(buf)+len(frag) > 4096 {
+				return "", errors.New("SSTP HTTP header line too long")
+			}
+			buf = append(buf, frag...)
+			if err == nil {
+				return string(buf), nil
+			}
+			if err != bufio.ErrBufferFull {
+				return "", err
+			}
+		}
+	}
+	statusLine, err := readBoundedHTTPLine()
 	if err != nil {
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("read SSTP HTTP status: %w", err)
@@ -265,8 +293,12 @@ func DialSSTPSession(ctx context.Context, target *SSTPTarget) (*SSTPSession, err
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("SSTP HTTP status rejected: %s", strings.TrimSpace(statusLine))
 	}
-	for {
-		line, err := br.ReadString('\n')
+	for hdrCnt := 0; ; hdrCnt++ {
+		if hdrCnt >= 64 {
+			_ = tlsConn.Close()
+			return nil, errors.New("too many SSTP HTTP response headers")
+		}
+		line, err := readBoundedHTTPLine()
 		if err != nil {
 			_ = tlsConn.Close()
 			return nil, fmt.Errorf("read SSTP HTTP headers: %w", err)
@@ -660,7 +692,11 @@ ipcpReady:
 			switch proto {
 			case 0x0021:
 				pktCopy := append([]byte(nil), body...)
-				_, _ = tunDev.Write([][]byte{pktCopy}, 0)
+				sess.tunWriteMu.RLock()
+				if !sess.closed.Load() {
+					_, _ = tunDev.Write([][]byte{pktCopy}, 0)
+				}
+				sess.tunWriteMu.RUnlock()
 			case 0xC021:
 				if len(body) >= 4 {
 					if body[0] == 9 {
@@ -683,9 +719,9 @@ ipcpReady:
 			if err != nil || n == 0 {
 				return
 			}
-			if sizes[0] > 0 {
+			if sizes[0] > 0 && !sess.closed.Load() {
 				if err := sess.sendPPP(0x0021, buf[:sizes[0]]); err != nil {
-					return
+					go sess.Close()
 				}
 			}
 		}

@@ -104,6 +104,7 @@ type WaitlistInfo struct {
 }
 
 type Client struct {
+	ctx                context.Context
 	Bundle             *mproxy.ClientBundle
 	Profile            string
 	Lang               string
@@ -198,6 +199,7 @@ func NewClient(ctx context.Context, proxyURI, profileName, lang string, timeoutS
 		vp = iosSafariViewports[rand.Intn(len(iosSafariViewports))]
 	}
 	return &Client{
+		ctx:            ctx,
 		Bundle:         bundle,
 		Profile:        profileName,
 		Lang:           initLang,
@@ -216,6 +218,12 @@ func NewClient(ctx context.Context, proxyURI, profileName, lang string, timeoutS
 func (c *Client) Close() {
 	if c != nil && c.Bundle != nil {
 		c.Bundle.Close()
+	}
+}
+
+func (c *Client) SetContext(ctx context.Context) {
+	if c != nil && ctx != nil {
+		c.ctx = ctx
 	}
 }
 
@@ -430,13 +438,21 @@ func (c *Client) doReq(method, targetURL, step string, headers map[string]string
 		defer c.Bundle.Client.SetFollowRedirect(true)
 	}
 
+	reqCtx := c.ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		if reqCtx.Err() != nil {
+			return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s 已取消: %v", step, reqCtx.Err())}
+		}
 		var bodyReader io.Reader
 		if body != nil {
 			bodyReader = bytes.NewReader(body)
 		}
-		req, err := http.NewRequest(method, targetURL, bodyReader)
+		req, err := http.NewRequestWithContext(reqCtx, method, targetURL, bodyReader)
 		if err != nil {
 			return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s build request: %v", step, err)}
 		}
@@ -446,7 +462,11 @@ func (c *Client) doReq(method, targetURL, step string, headers map[string]string
 		if err != nil {
 			lastErr = err
 			if IsTransientTLSError(err) && attempt < 2 {
-				time.Sleep(time.Duration(1000+rand.Intn(1500)) * time.Millisecond)
+				select {
+				case <-time.After(time.Duration(1000+rand.Intn(1500)) * time.Millisecond):
+				case <-reqCtx.Done():
+					return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s 已取消: %v", step, reqCtx.Err())}
+				}
 				continue
 			}
 			return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s 网络异常: %v", step, err)}
@@ -456,7 +476,11 @@ func (c *Client) doReq(method, targetURL, step string, headers map[string]string
 		if readErr != nil {
 			lastErr = readErr
 			if IsTransientTLSError(readErr) && attempt < 2 {
-				time.Sleep(time.Duration(1000+rand.Intn(1500)) * time.Millisecond)
+				select {
+				case <-time.After(time.Duration(1000+rand.Intn(1500)) * time.Millisecond):
+				case <-reqCtx.Done():
+					return nil, &MuseError{Step: step, StatusCode: resp.StatusCode, Message: fmt.Sprintf("%s 已取消: %v", step, reqCtx.Err())}
+				}
 				continue
 			}
 			return nil, &MuseError{Step: step, StatusCode: resp.StatusCode, Message: fmt.Sprintf("%s 读取响应失败: %v", step, readErr)}
@@ -1487,53 +1511,88 @@ func parseRedeemResponse(statusCode int, body []byte) (bool, string) {
 	}
 	joinedLow := strings.ToLower(strings.Join(textParts, " | "))
 
-	if strings.Contains(joinedLow, "남은 사용 횟수가 없습니다") ||
-		(strings.Contains(joinedLow, "사용 횟수") && (strings.Contains(joinedLow, "없습니다") || strings.Contains(joinedLow, "소진") || strings.Contains(joinedLow, "초과"))) ||
-		strings.Contains(joinedLow, "残りの使用回数") ||
-		(strings.Contains(joinedLow, "使用回数") && (strings.Contains(joinedLow, "ありません") || strings.Contains(joinedLow, "上限"))) ||
-		strings.Contains(joinedLow, "no remaining uses") ||
-		strings.Contains(joinedLow, "no uses remaining") ||
-		strings.Contains(joinedLow, "out of uses") ||
-		strings.Contains(joinedLow, "usage limit") ||
-		strings.Contains(joinedLow, "redeem limit") ||
-		strings.Contains(joinedLow, "redemption limit") ||
-		strings.Contains(joinedLow, "max uses") ||
-		strings.Contains(joinedLow, "maximum uses") ||
-		strings.Contains(joinedLow, "fully redeemed") ||
-		strings.Contains(joinedLow, "used_up") ||
-		strings.Contains(joinedLow, "used up") ||
-		strings.Contains(joinedLow, "invite_exhausted") ||
-		strings.Contains(joinedLow, "limit reached") ||
-		strings.Contains(joinedLow, "已达上限") ||
-		strings.Contains(joinedLow, "次数已满") ||
-		strings.Contains(joinedLow, "已用完") ||
-		strings.Contains(joinedLow, "没有剩余") ||
-		strings.Contains(joinedLow, "次数不足") {
-		return false, "used_up"
-	}
+	isAuthOrRateLimitHTTP := statusCode == 401 || statusCode == 403 || statusCode == 429 || statusCode >= 500
+	isRateLimitMsg := strings.Contains(joinedLow, "rate limit") ||
+		strings.Contains(joinedLow, "rate_limit") ||
+		strings.Contains(joinedLow, "too many request") ||
+		strings.Contains(joinedLow, "request limit") ||
+		strings.Contains(joinedLow, "daily limit") ||
+		strings.Contains(joinedLow, "hourly limit") ||
+		strings.Contains(joinedLow, "ip limit") ||
+		strings.Contains(joinedLow, "concurrent limit") ||
+		strings.Contains(joinedLow, "频率过快") ||
+		strings.Contains(joinedLow, "请求过于频繁") ||
+		strings.Contains(joinedLow, "请求限制")
+	isAuthContextMsg := strings.Contains(joinedLow, "session") ||
+		strings.Contains(joinedLow, "token") ||
+		strings.Contains(joinedLow, "account") ||
+		strings.Contains(joinedLow, "user") ||
+		strings.Contains(joinedLow, "login") ||
+		strings.Contains(joinedLow, "auth") ||
+		strings.Contains(joinedLow, "checkpoint") ||
+		strings.Contains(joinedLow, "세션") ||
+		strings.Contains(joinedLow, "토큰") ||
+		strings.Contains(joinedLow, "계정") ||
+		strings.Contains(joinedLow, "セッション") ||
+		strings.Contains(joinedLow, "トークン") ||
+		strings.Contains(joinedLow, "アカウント") ||
+		strings.Contains(joinedLow, "会话") ||
+		strings.Contains(joinedLow, "令牌") ||
+		strings.Contains(joinedLow, "账号") ||
+		strings.Contains(joinedLow, "登录")
 
-	if strings.Contains(joinedLow, "already_redeemed") ||
-		strings.Contains(joinedLow, "already redeemed") ||
-		strings.Contains(joinedLow, "이미 사용") ||
-		strings.Contains(joinedLow, "已兑换") {
-		return false, "already_redeemed"
-	}
+	if !isAuthOrRateLimitHTTP && !isRateLimitMsg {
+		if strings.Contains(joinedLow, "남은 사용 횟수가 없습니다") ||
+			(strings.Contains(joinedLow, "사용 횟수") && (strings.Contains(joinedLow, "없습니다") || strings.Contains(joinedLow, "소진") || strings.Contains(joinedLow, "초과"))) ||
+			strings.Contains(joinedLow, "残りの使用回数") ||
+			(strings.Contains(joinedLow, "使用回数") && (strings.Contains(joinedLow, "ありません") || strings.Contains(joinedLow, "上限"))) ||
+			strings.Contains(joinedLow, "no remaining uses") ||
+			strings.Contains(joinedLow, "no uses remaining") ||
+			strings.Contains(joinedLow, "out of uses") ||
+			strings.Contains(joinedLow, "usage limit") ||
+			strings.Contains(joinedLow, "redeem limit") ||
+			strings.Contains(joinedLow, "redemption limit") ||
+			strings.Contains(joinedLow, "max uses") ||
+			strings.Contains(joinedLow, "maximum uses") ||
+			strings.Contains(joinedLow, "fully redeemed") ||
+			strings.Contains(joinedLow, "used_up") ||
+			strings.Contains(joinedLow, "used up") ||
+			strings.Contains(joinedLow, "invite_exhausted") ||
+			(strings.Contains(joinedLow, "limit reached") && !isAuthContextMsg) ||
+			strings.Contains(joinedLow, "已达上限") ||
+			strings.Contains(joinedLow, "次数已满") ||
+			strings.Contains(joinedLow, "已用完") ||
+			strings.Contains(joinedLow, "没有剩余") ||
+			strings.Contains(joinedLow, "次数不足") {
+			return false, "used_up"
+		}
 
-	if strings.Contains(joinedLow, "invalid referral") ||
-		strings.Contains(joinedLow, "invalid invite") ||
-		strings.Contains(joinedLow, "invalid code") ||
-		strings.Contains(joinedLow, "code not found") ||
-		strings.Contains(joinedLow, "invite not found") ||
-		strings.Contains(joinedLow, "유효하지 않은") ||
-		strings.Contains(joinedLow, "존재하지 않는") ||
-		strings.Contains(joinedLow, "無効") ||
-		strings.Contains(joinedLow, "邀请码无效") ||
-		strings.Contains(joinedLow, "不存在") {
-		return false, "invalid"
+		if strings.Contains(joinedLow, "already_redeemed") ||
+			strings.Contains(joinedLow, "already redeemed") ||
+			strings.Contains(joinedLow, "이미 사용") ||
+			strings.Contains(joinedLow, "已兑换") {
+			return false, "already_redeemed"
+		}
+
+		if strings.Contains(joinedLow, "invalid referral") ||
+			strings.Contains(joinedLow, "invalid invite") ||
+			strings.Contains(joinedLow, "invalid code") ||
+			strings.Contains(joinedLow, "code not found") ||
+			strings.Contains(joinedLow, "invite not found") ||
+			(!isAuthContextMsg && (strings.Contains(joinedLow, "유효하지 않은") ||
+				strings.Contains(joinedLow, "존재하지 않는") ||
+				strings.Contains(joinedLow, "無効") ||
+				strings.Contains(joinedLow, "邀请码无效") ||
+				strings.Contains(joinedLow, "不存在"))) {
+			return false, "invalid"
+		}
 	}
 
 	reason, _ := m["reason"].(string)
-	if reason == "" && rsTrim != "" {
+	if isAuthOrRateLimitHTTP || isRateLimitMsg {
+		reason = ""
+	}
+	if reason == "" && rsTrim != "" && !isAuthOrRateLimitHTTP && !isRateLimitMsg {
 		reason = rsTrim
 	}
 	if reason == "" {

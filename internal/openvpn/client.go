@@ -1665,6 +1665,12 @@ func mergePushReply(prev, next *PushReply) *PushReply {
 	if next.AuthTokenUser == "" {
 		next.AuthTokenUser = prev.AuthTokenUser
 	}
+	if next.PingInterval == 0 {
+		next.PingInterval = prev.PingInterval
+	}
+	if next.PingRestart == 0 {
+		next.PingRestart = prev.PingRestart
+	}
 	// A deferred-auth timeout must survive merging into a later non-pending
 	// PUSH_REPLY. Carry its observation-anchored deadline with the duration;
 	// a genuinely later AUTH_PENDING keeps its own newly observed deadline.

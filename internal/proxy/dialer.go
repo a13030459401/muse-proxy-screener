@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	tls_client "github.com/bogdanfinn/tls-client"
@@ -23,6 +24,7 @@ import (
 type ClientBundle struct {
 	Client  tls_client.HttpClient
 	Jar     tls_client.CookieJar
+	closeMu sync.Mutex
 	sstp    *SSTPSession
 	ovpn    *OVPNSession
 	Proxy   string
@@ -33,6 +35,8 @@ func (b *ClientBundle) Close() {
 	if b == nil {
 		return
 	}
+	b.closeMu.Lock()
+	defer b.closeMu.Unlock()
 	if b.Client != nil {
 		b.Client.CloseIdleConnections()
 	}
@@ -337,17 +341,31 @@ func NewRawDialer(ctx context.Context, proxyURI string) (dialFn func(context.Con
 				}
 				conn = tc
 			}
+			dl := time.Now().Add(20 * time.Second)
+			if ctxDL, ok := dCtx.Deadline(); ok && ctxDL.Before(dl) {
+				dl = ctxDL
+			}
+			_ = conn.SetDeadline(dl)
+			stopWatch := context.AfterFunc(dCtx, func() { _ = conn.Close() })
 			reqLine := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", addr, addr)
 			if authHdr != "" {
 				reqLine += "Proxy-Authorization: " + authHdr + "\r\n"
 			}
 			reqLine += "\r\n"
 			if _, wErr := io.WriteString(conn, reqLine); wErr != nil {
+				stopWatch()
 				_ = conn.Close()
 				return nil, wErr
 			}
 			br := bufio.NewReader(conn)
 			resp, rErr := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+			if !stopWatch() && dCtx.Err() != nil {
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				_ = conn.Close()
+				return nil, dCtx.Err()
+			}
 			if rErr != nil {
 				_ = conn.Close()
 				return nil, rErr
@@ -357,6 +375,7 @@ func NewRawDialer(ctx context.Context, proxyURI string) (dialFn func(context.Con
 				_ = conn.Close()
 				return nil, fmt.Errorf("upstream CONNECT status %d", resp.StatusCode)
 			}
+			_ = conn.SetDeadline(time.Time{})
 			if br.Buffered() > 0 {
 				return &dialBufferedConn{Conn: conn, r: br}, nil
 			}

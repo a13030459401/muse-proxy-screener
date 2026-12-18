@@ -2,6 +2,7 @@ package muse
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -54,9 +55,16 @@ func FetchMobileAccountsCenterCookie(mc *StefiMobileClient, frlAccessToken strin
 	if mc.doHTTPFn != nil {
 		r, err = mc.doHTTPFn("POST", MobileAccountsCenterCookieURL, "get_accounts_center_cookie", false, false, []byte(""))
 	} else {
+		reqCtx := mc.ctx
+		if reqCtx == nil {
+			reqCtx = context.Background()
+		}
 		var lastErr error
 		for attempt := 0; attempt < 3; attempt++ {
-			req, reqErr := http.NewRequest("POST", MobileAccountsCenterCookieURL, bytes.NewReader([]byte("")))
+			if reqCtx.Err() != nil {
+				return "", &MuseError{Step: "get_accounts_center_cookie", Message: fmt.Sprintf("get_accounts_center_cookie 已取消: %v", reqCtx.Err())}
+			}
+			req, reqErr := http.NewRequestWithContext(reqCtx, "POST", MobileAccountsCenterCookieURL, bytes.NewReader([]byte("")))
 			if reqErr != nil {
 				return "", &MuseError{Step: "get_accounts_center_cookie", Message: reqErr.Error()}
 			}
@@ -69,7 +77,11 @@ func FetchMobileAccountsCenterCookie(mc *StefiMobileClient, frlAccessToken strin
 			if doErr != nil {
 				lastErr = doErr
 				if IsTransientTLSError(doErr) && attempt < 2 {
-					time.Sleep(time.Duration(1000+rand.Intn(1500)) * time.Millisecond)
+					select {
+					case <-time.After(time.Duration(1000+rand.Intn(1500)) * time.Millisecond):
+					case <-reqCtx.Done():
+						return "", &MuseError{Step: "get_accounts_center_cookie", Message: fmt.Sprintf("get_accounts_center_cookie 已取消: %v", reqCtx.Err())}
+					}
 					continue
 				}
 				return "", &MuseError{Step: "get_accounts_center_cookie", Message: fmt.Sprintf("get_accounts_center_cookie 网络异常: %v", doErr)}
@@ -79,7 +91,11 @@ func FetchMobileAccountsCenterCookie(mc *StefiMobileClient, frlAccessToken strin
 			if readErr != nil {
 				lastErr = readErr
 				if IsTransientTLSError(readErr) && attempt < 2 {
-					time.Sleep(time.Duration(1000+rand.Intn(1500)) * time.Millisecond)
+					select {
+					case <-time.After(time.Duration(1000+rand.Intn(1500)) * time.Millisecond):
+					case <-reqCtx.Done():
+						return "", &MuseError{Step: "get_accounts_center_cookie", StatusCode: resp.StatusCode, Message: fmt.Sprintf("get_accounts_center_cookie 已取消: %v", reqCtx.Err())}
+					}
 					continue
 				}
 				return "", &MuseError{Step: "get_accounts_center_cookie", StatusCode: resp.StatusCode, Message: fmt.Sprintf("get_accounts_center_cookie 读取响应失败: %v", readErr)}

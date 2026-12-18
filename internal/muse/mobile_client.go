@@ -279,6 +279,7 @@ type MobileActivateResult struct {
 
 // StefiMobileClient implements the native Muse iOS (com.facebook.hatch) and Android (com.facebook.aura) Stefi REST protocol.
 type StefiMobileClient struct {
+	ctx               context.Context
 	Platform          string
 	BaseURL           string
 	ProxyURI          string
@@ -371,6 +372,7 @@ func NewStefiMobileClient(ctx context.Context, platform, proxyURI, profileName, 
 	}
 
 	c := &StefiMobileClient{
+		ctx:            ctx,
 		Platform:       plat,
 		BaseURL:        baseURL,
 		ProxyURI:       proxyURI,
@@ -403,6 +405,12 @@ func NewStefiMobileClient(ctx context.Context, platform, proxyURI, profileName, 
 		c.ViewportDPR = "3"
 	}
 	return c, nil
+}
+
+func (c *StefiMobileClient) SetContext(ctx context.Context) {
+	if c != nil && ctx != nil {
+		c.ctx = ctx
+	}
 }
 
 func (c *StefiMobileClient) Close() {
@@ -585,13 +593,21 @@ func (c *StefiMobileClient) doReqWithOpts(method, subpath, step string, auth, js
 	}
 	hdrs := c.buildHeadersWithOpts(auth, jsonBody, includeAcceptLang, extraHeaders)
 
+	reqCtx := c.ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		if reqCtx.Err() != nil {
+			return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s 已取消: %v", step, reqCtx.Err())}
+		}
 		var reader io.Reader
 		if body != nil {
 			reader = bytes.NewReader(body)
 		}
-		req, err := http.NewRequest(method, targetURL, reader)
+		req, err := http.NewRequestWithContext(reqCtx, method, targetURL, reader)
 		if err != nil {
 			return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s build request: %v", step, err)}
 		}
@@ -603,17 +619,25 @@ func (c *StefiMobileClient) doReqWithOpts(method, subpath, step string, auth, js
 		if err != nil {
 			lastErr = err
 			if IsTransientTLSError(err) && attempt < 2 {
-				time.Sleep(time.Duration(1000+rand.Intn(1500)) * time.Millisecond)
+				select {
+				case <-time.After(time.Duration(1000+rand.Intn(1500)) * time.Millisecond):
+				case <-reqCtx.Done():
+					return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s 已取消: %v", step, reqCtx.Err())}
+				}
 				continue
 			}
 			return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s 网络异常: %v", step, err)}
 		}
-		rb, readErr := io.ReadAll(resp.Body)
+		rb, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
 			if IsTransientTLSError(readErr) && attempt < 2 {
-				time.Sleep(time.Duration(1000+rand.Intn(1500)) * time.Millisecond)
+				select {
+				case <-time.After(time.Duration(1000+rand.Intn(1500)) * time.Millisecond):
+				case <-reqCtx.Done():
+					return nil, &MuseError{Step: step, StatusCode: resp.StatusCode, Message: fmt.Sprintf("%s 已取消: %v", step, reqCtx.Err())}
+				}
 				continue
 			}
 			return nil, &MuseError{Step: step, StatusCode: resp.StatusCode, Message: fmt.Sprintf("%s 读取响应失败: %v", step, readErr)}
@@ -2422,6 +2446,7 @@ func (c *StefiMobileClient) CompanionWebClient(ctx context.Context) (*Client, er
 		dpr = "3"
 	}
 	return &Client{
+		ctx:            ctx,
 		Bundle:         bundle,
 		Profile:        fp,
 		Lang:           initLang,
