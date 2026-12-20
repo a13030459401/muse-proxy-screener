@@ -77,6 +77,7 @@ type ExitIPInfo struct {
 	CountryCode string `json:"country_code"`
 	Region      string `json:"region"`
 	City        string `json:"city"`
+	Timezone    string `json:"timezone,omitempty"`
 	ISP         string `json:"isp"`
 	Org         string `json:"org"`
 	Mobile      bool   `json:"mobile"`
@@ -110,6 +111,7 @@ type Client struct {
 	Lang               string
 	AcceptLanguage     string
 	Region             string
+	ClientTimezone     string
 	WaterfallID        string
 	ViewportWD         string
 	ViewportDPR        string
@@ -329,6 +331,7 @@ func (c *Client) applyChromeHeaders(req *http.Request, extra map[string]string) 
 		"referer",
 		"accept-encoding",
 		"accept-language",
+		"x-hatch-client-timezone",
 		"priority",
 		"cookie",
 	}
@@ -343,6 +346,9 @@ func (c *Client) headersJSON(extra ...map[string]string) map[string]string {
 		"sec-fetch-site": "same-origin",
 		"sec-fetch-mode": "cors",
 		"sec-fetch-dest": "empty",
+	}
+	if tz := strings.TrimSpace(c.ClientTimezone); tz != "" {
+		h["x-hatch-client-timezone"] = tz
 	}
 	for _, m := range extra {
 		for k, v := range m {
@@ -360,6 +366,9 @@ func (c *Client) headersGET(extra ...map[string]string) map[string]string {
 		"sec-fetch-mode": "cors",
 		"sec-fetch-dest": "empty",
 	}
+	if tz := strings.TrimSpace(c.ClientTimezone); tz != "" {
+		h["x-hatch-client-timezone"] = tz
+	}
 	for _, m := range extra {
 		for k, v := range m {
 			h[k] = v
@@ -375,6 +384,9 @@ func (c *Client) headersHTML(direct bool, extra ...map[string]string) map[string
 		"sec-fetch-dest":            "document",
 		"upgrade-insecure-requests": "1",
 		"priority":                  "u=0, i",
+	}
+	if tz := strings.TrimSpace(c.ClientTimezone); tz != "" {
+		h["x-hatch-client-timezone"] = tz
 	}
 	if direct {
 		h["sec-fetch-site"] = "none"
@@ -798,15 +810,32 @@ func (c *Client) SetUILocale(locale string) string {
 
 // ---------- IP & Scamalytics Inspection ----------
 
+func (c *Client) SetTimezone(tz string) {
+	if c == nil {
+		return
+	}
+	if s := strings.TrimSpace(tz); s != "" {
+		c.ClientTimezone = s
+	}
+}
+
 func (c *Client) InspectExitIP() (*ExitIPInfo, error) {
-	return inspectExitIPWithGet(func(targetURL, step, accept string) (*rawResp, error) {
+	info, err := inspectExitIPWithGet(func(targetURL, step, accept string) (*rawResp, error) {
 		return c.doReq("GET", targetURL, step, map[string]string{"accept": accept}, nil, true)
 	})
+	if err == nil && info != nil {
+		tz := ResolveIPTimezone(info.Timezone, info.CountryCode, c.Lang)
+		info.Timezone = tz
+		if tz != "" && (tz != "UTC" || c.ClientTimezone == "") {
+			c.SetTimezone(tz)
+		}
+	}
+	return info, err
 }
 
 func inspectExitIPWithGet(getFn func(targetURL, step, accept string) (*rawResp, error)) (*ExitIPInfo, error) {
 	info := &ExitIPInfo{}
-	r, err := getFn("http://ip-api.com/json/?fields=status,query,country,countryCode,regionName,city,isp,org,mobile,proxy,hosting", "inspect_exit_ip", "application/json")
+	r, err := getFn("http://ip-api.com/json/?fields=status,query,country,countryCode,regionName,city,timezone,isp,org,mobile,proxy,hosting", "inspect_exit_ip", "application/json")
 	if err == nil && r != nil && r.StatusCode == 200 {
 		m := parseJSONMap(r.Body)
 		if st, _ := m["status"].(string); st == "success" {
@@ -816,6 +845,7 @@ func inspectExitIPWithGet(getFn func(targetURL, step, accept string) (*rawResp, 
 			info.CountryCode = strings.ToUpper(strings.TrimSpace(cc))
 			info.Region, _ = m["regionName"].(string)
 			info.City, _ = m["city"].(string)
+			info.Timezone, _ = m["timezone"].(string)
 			info.ISP, _ = m["isp"].(string)
 			info.Org, _ = m["org"].(string)
 			info.Mobile, _ = m["mobile"].(bool)
@@ -824,21 +854,28 @@ func inspectExitIPWithGet(getFn func(targetURL, step, accept string) (*rawResp, 
 			info.Source = "ip-api"
 		}
 	}
-	if info.IP == "" {
+	if info.IP == "" || !IsValidIANATimezone(info.Timezone) {
 		if wr, wErr := getFn("https://ipwho.is/", "inspect_exit_ip_ipwho", "application/json"); wErr == nil && wr != nil && wr.StatusCode == 200 {
 			m := parseJSONMap(wr.Body)
 			if okVal, _ := m["success"].(bool); okVal {
-				info.IP, _ = m["ip"].(string)
-				info.Country, _ = m["country"].(string)
-				cc, _ := m["country_code"].(string)
-				info.CountryCode = strings.ToUpper(strings.TrimSpace(cc))
-				info.Region, _ = m["region"].(string)
-				info.City, _ = m["city"].(string)
-				if conn, ok := m["connection"].(map[string]any); ok {
-					info.ISP, _ = conn["isp"].(string)
-					info.Org, _ = conn["org"].(string)
+				if tzObj, ok := m["timezone"].(map[string]any); ok {
+					if tzID, _ := tzObj["id"].(string); strings.TrimSpace(tzID) != "" {
+						info.Timezone = strings.TrimSpace(tzID)
+					}
 				}
-				info.Source = "ipwho"
+				if info.IP == "" {
+					info.IP, _ = m["ip"].(string)
+					info.Country, _ = m["country"].(string)
+					cc, _ := m["country_code"].(string)
+					info.CountryCode = strings.ToUpper(strings.TrimSpace(cc))
+					info.Region, _ = m["region"].(string)
+					info.City, _ = m["city"].(string)
+					if conn, ok := m["connection"].(map[string]any); ok {
+						info.ISP, _ = conn["isp"].(string)
+						info.Org, _ = conn["org"].(string)
+					}
+					info.Source = "ipwho"
+				}
 			}
 		}
 	}
@@ -1446,7 +1483,11 @@ func (c *Client) WakeVM() (string, error) {
 		"connect_attempt_id": uuid.NewString(),
 		"wake_trigger":       "resume",
 	})
-	wr, err := c.doReq("POST", BaseURL+"/api/hatch/vm/wake", "vm/wake", c.headersJSON(), raw, true)
+	wakeExtra := map[string]string{}
+	if tz := strings.TrimSpace(c.ClientTimezone); tz != "" {
+		wakeExtra["x-hatch-client-timezone"] = tz
+	}
+	wr, err := c.doReq("POST", BaseURL+"/api/hatch/vm/wake", "vm/wake", c.headersJSON(wakeExtra), raw, true)
 	if err != nil {
 		return "", err
 	}
@@ -1642,7 +1683,11 @@ func (c *Client) WakeVMByID(vmID string) error {
 		"retry_count":        0,
 		"connect_attempt_id": uuid.NewString(),
 	})
-	wr, err := c.doReq("POST", BaseURL+"/api/hatch/vm/wake", "vm/wake", c.headersJSON(), raw, false)
+	wakeExtra := map[string]string{}
+	if tz := strings.TrimSpace(c.ClientTimezone); tz != "" {
+		wakeExtra["x-hatch-client-timezone"] = tz
+	}
+	wr, err := c.doReq("POST", BaseURL+"/api/hatch/vm/wake", "vm/wake", c.headersJSON(wakeExtra), raw, false)
 	if err != nil {
 		return err
 	}
@@ -1761,17 +1806,34 @@ func (c *Client) RenewOneTap(existingCookies string, existingExp map[string]int6
 	return hdr, mergedExp, nil
 }
 
+func summarizeRedeemBody(statusCode int, body []byte) string {
+	s := strings.TrimSpace(string(body))
+	if s == "" {
+		return fmt.Sprintf("http=%d (empty)", statusCode)
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 220 {
+		s = s[:220] + "…"
+	}
+	return fmt.Sprintf("http=%d %s", statusCode, s)
+}
+
 func (c *Client) Redeem(code string) (bool, string, error) {
+	ok, reason, _, err := c.RedeemWithDetail(code)
+	return ok, reason, err
+}
+
+func (c *Client) RedeemWithDetail(code string) (bool, string, string, error) {
 	raw, _ := json.Marshal(map[string]any{
 		"code":                     strings.TrimSpace(code),
 		"supportsRedemptionStatus": true,
 	})
 	r, err := c.doReq("POST", BaseURL+"/api/hatch/invite-code/redeem", "redeem", c.headersJSON(), raw, true)
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
 	ok, reason := parseRedeemResponse(r.StatusCode, r.Body)
-	return ok, reason, nil
+	return ok, reason, summarizeRedeemBody(r.StatusCode, r.Body), nil
 }
 
 func (c *Client) ScratchCode() (string, error) {

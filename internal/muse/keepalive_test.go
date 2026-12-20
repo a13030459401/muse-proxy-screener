@@ -240,7 +240,8 @@ func TestV163SameCountryActivationDailyCapSwapCandidatesAndSplitCK(t *testing.T)
 	}
 	_, _ = st.IncrementProxyDailyAct(0, "198.51.100.2", today)
 
-	// 1. FilterActivationProxies enforces sameCountryOnly + daily cap
+	// 1. FilterActivationProxies enforces sameCountryOnly + daily cap when cycle cooldown is disabled (0)
+	_ = st.SetSetting("ip_cycle_cooldown_min", "0")
 	actList, _ := st.ListProxies(store.TierActivationOnly)
 	filteredKR, skipCC, skipQ := eng.FilterActivationProxies(actList, "KR", true, 3, today)
 	if len(filteredKR) != 1 || filteredKR[0].ExitIP != "198.51.100.3" || skipCC != 1 || skipQ != 1 {
@@ -251,6 +252,13 @@ func TestV163SameCountryActivationDailyCapSwapCandidatesAndSplitCK(t *testing.T)
 	if len(filteredJP) != 1 || filteredJP[0].ExitIP != "198.51.100.2" || skipCCJP != 1 || skipQJP != 1 {
 		t.Fatalf("unexpected JP FilterActivationProxies result: len=%d skipCC=%d skipQ=%d list=%+v",
 			len(filteredJP), skipCCJP, skipQJP, filteredJP)
+	}
+	// 1b. With default 31m cycle mode, both recently-activated JP nodes are skipped by cooldown (skipQ=2) while KR remains ready
+	_ = st.SetSetting("ip_cycle_cooldown_min", "31")
+	filteredKRCyc, skipCCCyc, skipQCyc := eng.FilterActivationProxies(actList, "KR", true, 3, today)
+	if len(filteredKRCyc) != 1 || filteredKRCyc[0].ExitIP != "198.51.100.3" || skipCCCyc != 0 || skipQCyc != 2 {
+		t.Fatalf("unexpected KR 31m cycle FilterActivationProxies result: len=%d skipCC=%d skipQ=%d",
+			len(filteredKRCyc), skipCCCyc, skipQCyc)
 	}
 
 	// 2. AccountTargetCountry ignores legacy placeholder US/en-US when real RegisterCountry=KR

@@ -469,3 +469,97 @@ func TestV165DefaultsAndCatalogMigration(t *testing.T) {
 		t.Fatalf("expected first 2 products preserved, got %s", migrated)
 	}
 }
+
+func TestIPCycleCooldownAndRegBlockedStrike(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "cycle.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	if st.GetSettingDefault("ip_cycle_cooldown_min", "") != "31" ||
+		st.GetSettingDefault("ip_cycle_share_activation", "") != "true" ||
+		st.GetSettingDefault("reg_blocked_max_streak", "") != "3" {
+		t.Fatalf("unexpected v1.6.17 cycle defaults")
+	}
+
+	_, _ = st.UpsertProxies([]ProxyRecord{{
+		URI:    "socks5://cycle-1:1080",
+		ExitIP: "198.51.100.50",
+		Tier:   TierWaitlistOnly,
+	}}, false)
+	list, _ := st.ListProxies(TierWaitlistOnly)
+	p := list[0]
+
+	if ready, _ := ProxyCycleReady(p, 31, time.Now()); !ready {
+		t.Fatalf("expected fresh proxy ready for cycle")
+	}
+
+	// Strike 1 & 2 cool without blacklisting
+	bl1, s1, err := st.RecordRegBlockedStrike(p.ID, p.ExitIP, p.URI, 3)
+	if err != nil || bl1 || s1 != 1 {
+		t.Fatalf("strike 1 expected bl=false streak=1, got bl=%v streak=%d err=%v", bl1, s1, err)
+	}
+	p1, _ := st.GetProxyByID(p.ID)
+	if ready, wait := ProxyCycleReady(*p1, 31, time.Now()); ready || wait <= 0 {
+		t.Fatalf("expected cooling after strike 1, got ready=%v wait=%s", ready, wait)
+	}
+	if ready, _ := ProxyCycleReady(*p1, 31, time.Now().Add(32*time.Minute)); !ready {
+		t.Fatalf("expected ready after 32m elapsed")
+	}
+
+	bl2, s2, _ := st.RecordRegBlockedStrike(p.ID, p.ExitIP, p.URI, 3)
+	if bl2 || s2 != 2 {
+		t.Fatalf("strike 2 expected bl=false streak=2, got bl=%v streak=%d", bl2, s2)
+	}
+	st.ResetProxyRegBlockedStreak(p.ID, p.ExitIP)
+	pReset, _ := st.GetProxyByID(p.ID)
+	if pReset.RegBlockedStreak != 0 {
+		t.Fatalf("expected streak reset to 0, got %d", pReset.RegBlockedStreak)
+	}
+
+	// Three consecutive strikes permanently blacklist
+	_, _, _ = st.RecordRegBlockedStrike(p.ID, p.ExitIP, p.URI, 3)
+	_, _, _ = st.RecordRegBlockedStrike(p.ID, p.ExitIP, p.URI, 3)
+	bl3, s3, _ := st.RecordRegBlockedStrike(p.ID, p.ExitIP, p.URI, 3)
+	if !bl3 || s3 != 3 {
+		t.Fatalf("strike 3 expected bl=true streak=3, got bl=%v streak=%d", bl3, s3)
+	}
+	pFinal, _ := st.GetProxyByID(p.ID)
+	if pFinal.Tier != TierBlacklisted {
+		t.Fatalf("expected blacklisted tier after 3 strikes, got %s", pFinal.Tier)
+	}
+
+	// IncrementProxyDailyAct persists last_act_at
+	_, _ = st.UpsertProxies([]ProxyRecord{{URI: "socks5://act-1:1080", ExitIP: "198.51.100.51", Tier: TierActivationOnly}}, false)
+	actList, _ := st.ListProxies(TierActivationOnly)
+	_, _ = st.IncrementProxyDailyAct(actList[0].ID, actList[0].ExitIP, todayCST())
+	ap, _ := st.GetProxyByID(actList[0].ID)
+	if ap.LastActAt == "" {
+		t.Fatalf("expected last_act_at persisted by IncrementProxyDailyAct")
+	}
+	if ready, _ := ProxyCycleReady(*ap, 31, time.Now()); ready {
+		t.Fatalf("expected activation proxy cooling after IncrementProxyDailyAct")
+	}
+}
+
+func TestInvitePendingCountsSlot(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "pending.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	if err := st.AddInviteCode("PEND3", "manual", 0, "", 3, ""); err != nil {
+		t.Fatalf("AddInviteCode: %v", err)
+	}
+	inv, _ := st.GetInviteCodeByCode("PEND3")
+	_ = st.RecordInviteRedemption(inv.ID, "PEND3", 101, "a1@example.com", "ok", "ok1")
+	_ = st.RecordInviteRedemption(inv.ID, "PEND3", 102, "a2@example.com", "ok", "ok2")
+	_ = st.RecordInviteRedemption(inv.ID, "PEND3", 103, "a3@example.com", "pending", "pend3")
+	// Duplicate pending for same account must not double-count
+	_ = st.RecordInviteRedemption(inv.ID, "PEND3", 103, "a3@example.com", "ok", "dup")
+	got, _ := st.GetInviteCodeByCode("PEND3")
+	if got.UsedCount != 3 || got.Status != "exhausted" {
+		t.Fatalf("expected PEND3 3/3 exhausted after 2 ok + 1 pending, got %d/%d (%s)", got.UsedCount, got.MaxUses, got.Status)
+	}
+}

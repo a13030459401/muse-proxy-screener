@@ -55,6 +55,9 @@ func initSchema(db *sql.DB, driver string) error {
 			daily_reg_date VARCHAR(16) NOT NULL DEFAULT '',
 			daily_act_count INT NOT NULL DEFAULT 0,
 			daily_act_date VARCHAR(16) NOT NULL DEFAULT '',
+			last_reg_at VARCHAR(32) NOT NULL DEFAULT '',
+			last_act_at VARCHAR(32) NOT NULL DEFAULT '',
+			reg_blocked_streak INT NOT NULL DEFAULT 0,
 			last_checked_at DATETIME NULL,
 			created_at %s,
 			updated_at %s
@@ -236,6 +239,9 @@ func initSchema(db *sql.DB, driver string) error {
 	ensureCol("muse_proxies", "daily_reg_date", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
 	ensureCol("muse_proxies", "daily_act_count", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
 	ensureCol("muse_proxies", "daily_act_date", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
+	ensureCol("muse_proxies", "last_reg_at", "VARCHAR(32) NOT NULL DEFAULT ''", "VARCHAR(32) NOT NULL DEFAULT ''")
+	ensureCol("muse_proxies", "last_act_at", "VARCHAR(32) NOT NULL DEFAULT ''", "VARCHAR(32) NOT NULL DEFAULT ''")
+	ensureCol("muse_proxies", "reg_blocked_streak", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
 
 	ensureCol("muse_accounts", "device_info_json", "TEXT", "LONGTEXT")
 	ensureCol("muse_accounts", "cookies_exp_json", "TEXT", "LONGTEXT")
@@ -271,7 +277,9 @@ func initSchema(db *sql.DB, driver string) error {
 		"CREATE INDEX idx_accounts_status ON muse_accounts(status)",
 		"CREATE INDEX idx_accounts_status_id ON muse_accounts(status, id)",
 		"CREATE INDEX idx_accounts_keepalive ON muse_accounts(status, keepalive_enabled)",
+		"CREATE INDEX idx_accounts_ka_status ON muse_accounts(keepalive_status)",
 		"CREATE INDEX idx_accounts_redeemed ON muse_accounts(redeemed_invite_code)",
+		"CREATE INDEX idx_accounts_own_invite ON muse_accounts(own_invite_code)",
 		"CREATE INDEX idx_invites_status ON muse_invite_codes(status)",
 		"CREATE INDEX idx_invites_owner ON muse_invite_codes(owner_account_id)",
 		"CREATE INDEX idx_invite_logs_code_acc ON muse_invite_logs(invite_code_id, redeemed_account_id)",

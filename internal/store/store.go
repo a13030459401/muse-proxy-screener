@@ -95,9 +95,54 @@ type Store struct {
 
 	ipGeoCacheMu sync.Mutex
 	ipGeoCache   map[string]string
+
+	countryCacheMu sync.Mutex
+	countryCache   []string
+	countryCacheAt time.Time
 }
 
-const unredeemedLiveSQL = "status = 'live' AND TRIM(COALESCE(redeemed_invite_code, '')) = '' AND (TRIM(COALESCE(cookies, '')) <> '' OR TRIM(COALESCE(mobile_session, '')) <> '')"
+const (
+	DefaultOwnInviteMaxUses = 3
+	unredeemedLiveSQL       = "status = 'live' AND TRIM(COALESCE(redeemed_invite_code, '')) = '' AND (TRIM(COALESCE(cookies, '')) <> '' OR TRIM(COALESCE(mobile_session, '')) <> '')"
+	winAccountSQL           = "(LOWER(COALESCE(device_info_json, '')) LIKE '%\"platform\":\"windows\"%' OR LOWER(COALESCE(device_info_json, '')) LIKE '%\"platform\": \"windows\"%')"
+	androidAccountSQL       = "(LOWER(COALESCE(device_info_json, '')) LIKE '%\"platform\":\"android\"%' OR LOWER(COALESCE(device_info_json, '')) LIKE '%\"platform\": \"android\"%')"
+	iosOnlyAccountSQL       = "TRIM(COALESCE(mobile_session, '')) <> '' AND COALESCE(cookies, '') NOT LIKE '%hatch_sess=%' AND NOT " + winAccountSQL + " AND NOT " + androidAccountSQL
+	winOnlyAccountSQL       = "TRIM(COALESCE(mobile_session, '')) <> '' AND COALESCE(cookies, '') NOT LIKE '%hatch_sess=%' AND " + winAccountSQL
+	hasOwnInviteSQL         = "TRIM(COALESCE(own_invite_code, '')) <> ''"
+	ownInviteUsedExpr       = "COALESCE((SELECT ic.used_count FROM muse_invite_codes ic WHERE ic.code = UPPER(TRIM(muse_accounts.own_invite_code)) LIMIT 1), (SELECT COUNT(1) FROM muse_accounts a2 WHERE a2.redeemed_invite_code = UPPER(TRIM(muse_accounts.own_invite_code))))"
+	ownInviteMaxExpr        = "COALESCE((SELECT CASE WHEN ic.max_uses > 0 THEN ic.max_uses ELSE 3 END FROM muse_invite_codes ic WHERE ic.code = UPPER(TRIM(muse_accounts.own_invite_code)) LIMIT 1), 3)"
+)
+
+type AccountFilterOptions struct {
+	Status         string
+	Query          string
+	Country        string
+	KAStatus       string
+	IOSOnly        bool
+	WinOnly        bool
+	Platform       string // "", "all", "ios", "windows", "android"
+	OwnInviteState string // "", "all", "incomplete", "done", "none"
+	Page           int
+	PageSize       int
+}
+
+type AccountFilterCounts struct {
+	All                  int `json:"all"`
+	Live                 int `json:"live"`
+	Unredeemed           int `json:"unredeemed"`
+	Waitlist             int `json:"waitlist"`
+	PendingActivation    int `json:"pending_activation"`
+	DeadCheckpoint       int `json:"dead_checkpoint"`
+	DeadAgeVerification  int `json:"dead_age_verification"`
+	StoppedProxy         int `json:"stopped_proxy"`
+	IOSOnly              int `json:"ios_only"`
+	WinOnly              int `json:"win_only"`
+	IOSTotal             int `json:"ios_total"`
+	WinTotal             int `json:"win_total"`
+	AndroidTotal         int `json:"android_total"`
+	OwnInviteIncomplete  int `json:"own_invite_incomplete"`
+	OwnInviteDone        int `json:"own_invite_done"`
+}
 
 type ProxyRecord struct {
 	ID               int64     `json:"id"`
@@ -126,6 +171,9 @@ type ProxyRecord struct {
 	DailyRegDate         string `json:"daily_reg_date"`
 	DailyActCount        int    `json:"daily_act_count"`
 	DailyActDate         string `json:"daily_act_date"`
+	LastRegAt            string `json:"last_reg_at"`
+	LastActAt            string `json:"last_act_at"`
+	RegBlockedStreak     int    `json:"reg_blocked_streak"`
 	LastCheckedAt        string `json:"last_checked_at"`
 	CreatedAt            string `json:"created_at"`
 	UpdatedAt            string `json:"updated_at"`
@@ -153,6 +201,11 @@ type AccountRecord struct {
 	VMID                string `json:"vm_id"`
 	RedeemedInviteCode  string `json:"redeemed_invite_code"`
 	OwnInviteCode       string `json:"own_invite_code"`
+	OwnInviteID         int64  `json:"own_invite_id"`
+	OwnInviteUsed       int    `json:"own_invite_used"`
+	OwnInviteMax        int    `json:"own_invite_max"`
+	OwnInviteInPool     bool   `json:"own_invite_in_pool"`
+	OwnInviteDone       bool   `json:"own_invite_done"`
 	AccountIDMeta       string `json:"account_id_meta"`
 	MobileSession       string `json:"mobile_session"`
 	DeviceInfoJSON      string `json:"device_info_json"`
@@ -194,11 +247,17 @@ type AccountListItem struct {
 	VMID                string `json:"vm_id"`
 	RedeemedInviteCode  string `json:"redeemed_invite_code"`
 	OwnInviteCode       string `json:"own_invite_code"`
+	OwnInviteID         int64  `json:"own_invite_id"`
+	OwnInviteUsed       int    `json:"own_invite_used"`
+	OwnInviteMax        int    `json:"own_invite_max"`
+	OwnInviteInPool     bool   `json:"own_invite_in_pool"`
+	OwnInviteDone       bool   `json:"own_invite_done"`
 	AccountIDMeta       string `json:"account_id_meta"`
 	DeviceInfoJSON      string `json:"device_info_json"`
 	DeviceSummary       string `json:"device_summary"`
 	DeviceRegion        string `json:"device_region"`
 	DeviceLang          string `json:"device_lang"`
+	Platform            string `json:"platform"`
 	KeepaliveEnabled    bool   `json:"keepalive_enabled"`
 	KeepaliveCount      int    `json:"keepalive_count"`
 	LastKeepaliveAt     string `json:"last_keepalive_at"`
@@ -590,6 +649,15 @@ func (s *Store) migrateV163Defaults() error {
 	if _, ok := s.GetSetting("activation_daily_ip_limit"); !ok {
 		_ = s.SetSetting("activation_daily_ip_limit", "3")
 	}
+	if _, ok := s.GetSetting("ip_cycle_cooldown_min"); !ok {
+		_ = s.SetSetting("ip_cycle_cooldown_min", "31")
+	}
+	if _, ok := s.GetSetting("ip_cycle_share_activation"); !ok {
+		_ = s.SetSetting("ip_cycle_share_activation", "true")
+	}
+	if _, ok := s.GetSetting("reg_blocked_max_streak"); !ok {
+		_ = s.SetSetting("reg_blocked_max_streak", "3")
+	}
 	_ = s.SetSetting("migrated_defaults_v163", "1")
 	return nil
 }
@@ -842,6 +910,15 @@ func (s *Store) BackfillAccountCountriesFromProxies(overwrite bool) int {
 
 // ListDistinctAccountCountries returns sorted unique non-empty country codes present on accounts or fallback proxies.
 func (s *Store) ListDistinctAccountCountries() []string {
+	s.countryCacheMu.Lock()
+	if s.countryCache != nil && time.Since(s.countryCacheAt) < 20*time.Second {
+		cp := make([]string, len(s.countryCache))
+		copy(cp, s.countryCache)
+		s.countryCacheMu.Unlock()
+		return cp
+	}
+	s.countryCacheMu.Unlock()
+
 	set := map[string]bool{}
 	collect := func(q string) {
 		if rows, err := s.DB.Query(q); err == nil {
@@ -865,6 +942,12 @@ func (s *Store) ListDistinctAccountCountries() []string {
 		out = append(out, c)
 	}
 	sort.Strings(out)
+
+	s.countryCacheMu.Lock()
+	s.countryCache = make([]string, len(out))
+	copy(s.countryCache, out)
+	s.countryCacheAt = time.Now()
+	s.countryCacheMu.Unlock()
 	return out
 }
 
@@ -1118,6 +1201,7 @@ func scanProxyRows(rows *sql.Rows) []ProxyRecord {
 			&p.FraudScore, &p.FraudRisk, &p.LatencyMS, &p.Tier, &p.Source, &locked, &p.Remark, &p.LastError,
 			&p.SuccessCount, &p.FailCount, &p.RegSuccessCount, &p.WaitlistSuccessCount,
 			&p.ActivationDeadStreak, &p.DailyRegCount, &p.DailyRegDate, &p.DailyActCount, &p.DailyActDate,
+			&p.LastRegAt, &p.LastActAt, &p.RegBlockedStreak,
 			&p.LastCheckedAt, &p.CreatedAt, &p.UpdatedAt,
 		); err == nil {
 			p.LockedActivation = locked == 1
@@ -1131,6 +1215,7 @@ const proxySelectCols = `id, dedup_key, uri, protocol, exit_ip, country_code, ci
 	tier, source, locked_activation, remark, last_error, success_count, fail_count, reg_success_count, waitlist_success_count,
 	COALESCE(activation_dead_streak,0), COALESCE(daily_reg_count,0), COALESCE(daily_reg_date,''),
 	COALESCE(daily_act_count,0), COALESCE(daily_act_date,''),
+	COALESCE(last_reg_at,''), COALESCE(last_act_at,''), COALESCE(reg_blocked_streak,0),
 	COALESCE(last_checked_at,''), COALESCE(created_at,''), COALESCE(updated_at,'')`
 
 func (s *Store) ListProxies(tier string) ([]ProxyRecord, error) {
@@ -1201,6 +1286,7 @@ func (s *Store) GetProxyByID(id int64) (*ProxyRecord, error) {
 		&p.FraudScore, &p.FraudRisk, &p.LatencyMS, &p.Tier, &p.Source, &locked, &p.Remark, &p.LastError,
 		&p.SuccessCount, &p.FailCount, &p.RegSuccessCount, &p.WaitlistSuccessCount,
 		&p.ActivationDeadStreak, &p.DailyRegCount, &p.DailyRegDate, &p.DailyActCount, &p.DailyActDate,
+		&p.LastRegAt, &p.LastActAt, &p.RegBlockedStreak,
 		&p.LastCheckedAt, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if err != nil {
@@ -1749,6 +1835,88 @@ func ProxyRemainingDailyQuota(p ProxyRecord, maxPerDay int, today string) int {
 	return rem
 }
 
+// ProxyLastCycleTime parses the latest registration or activation timestamp recorded for a proxy.
+func ProxyLastCycleTime(p ProxyRecord) time.Time {
+	var best time.Time
+	for _, raw := range []string{p.LastRegAt, p.LastActAt} {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if len(s) > 19 {
+			s = s[:19]
+		}
+		if t, err := time.ParseInLocation("2006-01-02 15:04:05", s, cstLoc); err == nil {
+			if t.After(best) {
+				best = t
+			}
+		}
+	}
+	return best
+}
+
+// ProxyCycleReady reports whether a proxy has completed the cooldown window (in minutes)
+// since its most recent registration or activation attempt. When cooldownMin <= 0, cycle
+// gating is disabled and it returns (true, 0).
+func ProxyCycleReady(p ProxyRecord, cooldownMin int, now time.Time) (bool, time.Duration) {
+	if cooldownMin <= 0 {
+		return true, 0
+	}
+	last := ProxyLastCycleTime(p)
+	if last.IsZero() {
+		return true, 0
+	}
+	if now.IsZero() {
+		now = time.Now().In(cstLoc)
+	} else {
+		now = now.In(cstLoc)
+	}
+	need := time.Duration(cooldownMin) * time.Minute
+	elapsed := now.Sub(last)
+	if elapsed >= need {
+		return true, 0
+	}
+	return false, need - elapsed
+}
+
+// ResetProxyRegBlockedStreak clears consecutive registrationBlocked strikes after a non-dead result.
+func (s *Store) ResetProxyRegBlockedStreak(proxyID int64, exitIP string) {
+	now := s.nowStr()
+	if proxyID > 0 {
+		_, _ = s.DB.Exec("UPDATE muse_proxies SET reg_blocked_streak = 0, updated_at = ? WHERE id = ? AND reg_blocked_streak > 0", now, proxyID)
+	} else if ip := strings.TrimSpace(exitIP); ip != "" {
+		_, _ = s.DB.Exec("UPDATE muse_proxies SET reg_blocked_streak = 0, updated_at = ? WHERE exit_ip = ? AND reg_blocked_streak > 0", now, ip)
+	}
+}
+
+// RecordRegBlockedStrike records a 403 registrationBlocked hit, stamps last_reg_at (starting the
+// cycle cooldown immediately), and only permanently blacklists the IP once consecutive strikes
+// reach maxStreak (<= 0 falls back to immediate blacklist).
+func (s *Store) RecordRegBlockedStrike(proxyID int64, exitIP, uri string, maxStreak int) (blacklisted bool, streak int, err error) {
+	now := s.nowStr()
+	s.mu.Lock()
+	if proxyID > 0 {
+		_, err = s.DB.Exec("UPDATE muse_proxies SET reg_blocked_streak = reg_blocked_streak + 1, fail_count = fail_count + 1, last_reg_at = ?, last_error = 'registrationBlocked', updated_at = ? WHERE id = ?", now, now, proxyID)
+		if err == nil {
+			_ = s.DB.QueryRow("SELECT COALESCE(reg_blocked_streak,0) FROM muse_proxies WHERE id = ?", proxyID).Scan(&streak)
+		}
+	} else if ip := strings.TrimSpace(exitIP); ip != "" {
+		_, err = s.DB.Exec("UPDATE muse_proxies SET reg_blocked_streak = reg_blocked_streak + 1, fail_count = fail_count + 1, last_reg_at = ?, last_error = 'registrationBlocked', updated_at = ? WHERE exit_ip = ?", now, now, ip)
+		if err == nil {
+			_ = s.DB.QueryRow("SELECT COALESCE(MAX(reg_blocked_streak),0) FROM muse_proxies WHERE exit_ip = ?", ip).Scan(&streak)
+		}
+	}
+	s.mu.Unlock()
+	if maxStreak <= 0 || streak >= maxStreak {
+		bl, blErr := s.RecordDeadIP(exitIP, uri, "registrationBlocked")
+		if err == nil {
+			err = blErr
+		}
+		return bl, streak, err
+	}
+	return false, streak, err
+}
+
 // IncrementProxyDailyReg atomically increments today's registration counter for a proxy, resetting if date changed.
 func (s *Store) IncrementProxyDailyReg(proxyID int64, exitIP, today string) (int, error) {
 	if today == "" {
@@ -1761,8 +1929,9 @@ func (s *Store) IncrementProxyDailyReg(proxyID int64, exitIP, today string) (int
 		_, err := s.DB.Exec(`UPDATE muse_proxies
 			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_count ELSE 1 END,
 			    daily_reg_date = CASE WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_date ELSE ? END,
+			    last_reg_at = ?,
 			    updated_at = ?
-			WHERE id = ?`, today, today, today, today, now, proxyID)
+			WHERE id = ?`, today, today, today, today, now, now, proxyID)
 		if err != nil {
 			return 0, err
 		}
@@ -1775,8 +1944,9 @@ func (s *Store) IncrementProxyDailyReg(proxyID int64, exitIP, today string) (int
 		_, err := s.DB.Exec(`UPDATE muse_proxies
 			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_count ELSE 1 END,
 			    daily_reg_date = CASE WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_date ELSE ? END,
+			    last_reg_at = ?,
 			    updated_at = ?
-			WHERE exit_ip = ?`, today, today, today, today, now, ip)
+			WHERE exit_ip = ?`, today, today, today, today, now, now, ip)
 		if err != nil {
 			return 0, err
 		}
@@ -1818,8 +1988,9 @@ func (s *Store) IncrementProxyDailyAct(proxyID int64, exitIP, today string) (int
 		_, err := s.DB.Exec(`UPDATE muse_proxies
 			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_count ELSE 1 END,
 			    daily_act_date = CASE WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_date ELSE ? END,
+			    last_act_at = ?,
 			    updated_at = ?
-			WHERE id = ?`, today, today, today, today, now, proxyID)
+			WHERE id = ?`, today, today, today, today, now, now, proxyID)
 		if err != nil {
 			return 0, err
 		}
@@ -1832,8 +2003,9 @@ func (s *Store) IncrementProxyDailyAct(proxyID int64, exitIP, today string) (int
 		_, err := s.DB.Exec(`UPDATE muse_proxies
 			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_count ELSE 1 END,
 			    daily_act_date = CASE WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_date ELSE ? END,
+			    last_act_at = ?,
 			    updated_at = ?
-			WHERE exit_ip = ?`, today, today, today, today, now, ip)
+			WHERE exit_ip = ?`, today, today, today, today, now, now, ip)
 		if err != nil {
 			return 0, err
 		}
@@ -1974,9 +2146,12 @@ func SummarizeDeviceInfoJSON(raw string) string {
 		parts = append(parts, model)
 	}
 	if osVer != "" {
-		if strings.EqualFold(plat, "android") {
+		switch {
+		case strings.EqualFold(plat, "android"):
 			parts = append(parts, "Android "+osVer)
-		} else {
+		case strings.EqualFold(plat, "windows"):
+			parts = append(parts, "Windows "+osVer)
+		default:
 			parts = append(parts, "iOS "+osVer)
 		}
 	}
@@ -1984,6 +2159,26 @@ func SummarizeDeviceInfoJSON(raw string) string {
 		parts = append(parts, tlsProf)
 	}
 	return strings.Join(parts, " · ")
+}
+
+// ParseDevicePlatformJSON extracts the normalized platform ("windows", "android", or "ios") from device_info_json.
+func ParseDevicePlatformJSON(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !strings.HasPrefix(s, "{") {
+		return "ios"
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		return "ios"
+	}
+	switch strings.ToLower(strings.TrimSpace(fmt.Sprint(m["platform"]))) {
+	case "windows", "win":
+		return "windows"
+	case "android":
+		return "android"
+	default:
+		return "ios"
+	}
 }
 
 // ParseDeviceRegionAndLangJSON extracts the uppercased region and lang fields from a serialized DeviceProfile JSON blob.
@@ -2533,25 +2728,89 @@ func (s *Store) ListAccountsPaged(status, query string, page, pageSize int) ([]A
 
 // ListAccountsPagedFiltered returns filtered & page-clamped paginated accounts along with total count and clamped page number.
 func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus string, page, pageSize int) ([]AccountListItem, int, int, error) {
+	return s.ListAccountsPagedFilteredEx(AccountFilterOptions{
+		Status:   status,
+		Query:    query,
+		Country:  country,
+		KAStatus: kaStatus,
+		Page:     page,
+		PageSize: pageSize,
+	})
+}
+
+// CountAccountsSummary returns single-pass aggregate counts for account subtabs and quick filters.
+func (s *Store) CountAccountsSummary() AccountFilterCounts {
+	var c AccountFilterCounts
+	q := fmt.Sprintf(`SELECT
+		COUNT(1),
+		SUM(CASE WHEN status = 'live' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN %s THEN 1 ELSE 0 END),
+		SUM(CASE WHEN status = 'waitlist' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN status = 'pending_activation' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN status = 'dead_checkpoint' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN status = 'dead_age_verification' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN COALESCE(keepalive_status,'') = 'stopped_proxy' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN %s THEN 1 ELSE 0 END),
+		SUM(CASE WHEN %s THEN 1 ELSE 0 END),
+		SUM(CASE WHEN NOT %s AND NOT %s THEN 1 ELSE 0 END),
+		SUM(CASE WHEN %s THEN 1 ELSE 0 END),
+		SUM(CASE WHEN %s THEN 1 ELSE 0 END),
+		SUM(CASE WHEN %s AND %s < %s THEN 1 ELSE 0 END),
+		SUM(CASE WHEN %s AND %s >= %s THEN 1 ELSE 0 END)
+		FROM muse_accounts`,
+		unredeemedLiveSQL,
+		iosOnlyAccountSQL,
+		winOnlyAccountSQL,
+		winAccountSQL, androidAccountSQL,
+		winAccountSQL,
+		androidAccountSQL,
+		hasOwnInviteSQL, ownInviteUsedExpr, ownInviteMaxExpr,
+		hasOwnInviteSQL, ownInviteUsedExpr, ownInviteMaxExpr,
+	)
+	var live, unred, wl, pa, dc, da, sp, ios, winOnly, iosTot, winTot, andTot, invInc, invDone sql.NullInt64
+	if err := s.DB.QueryRow(q).Scan(&c.All, &live, &unred, &wl, &pa, &dc, &da, &sp, &ios, &winOnly, &iosTot, &winTot, &andTot, &invInc, &invDone); err == nil {
+		c.Live = int(live.Int64)
+		c.Unredeemed = int(unred.Int64)
+		c.Waitlist = int(wl.Int64)
+		c.PendingActivation = int(pa.Int64)
+		c.DeadCheckpoint = int(dc.Int64)
+		c.DeadAgeVerification = int(da.Int64)
+		c.StoppedProxy = int(sp.Int64)
+		c.IOSOnly = int(ios.Int64)
+		c.WinOnly = int(winOnly.Int64)
+		c.IOSTotal = int(iosTot.Int64)
+		c.WinTotal = int(winTot.Int64)
+		c.AndroidTotal = int(andTot.Int64)
+		c.OwnInviteIncomplete = int(invInc.Int64)
+		c.OwnInviteDone = int(invDone.Int64)
+	}
+	return c
+}
+
+// ListAccountsPagedFilteredEx returns filtered & page-clamped paginated accounts (default 10/page)
+// with batched own-invite progress lookups (default max 3 uses when not yet in muse_invite_codes).
+func (s *Store) ListAccountsPagedFilteredEx(opts AccountFilterOptions) ([]AccountListItem, int, int, error) {
+	page := opts.Page
+	pageSize := opts.PageSize
 	if page <= 0 {
 		page = 1
 	}
 	if pageSize <= 0 {
-		pageSize = 30
+		pageSize = 10
 	}
 	if pageSize > 500 {
 		pageSize = 500
 	}
 	whereParts := []string{"1=1"}
 	var args []any
-	st := strings.TrimSpace(status)
+	st := strings.TrimSpace(opts.Status)
 	if st == "unredeemed" {
 		whereParts = append(whereParts, unredeemedLiveSQL)
 	} else if st != "" && st != "all" {
 		whereParts = append(whereParts, "status = ?")
 		args = append(args, st)
 	}
-	if c := strings.ToUpper(strings.TrimSpace(country)); c != "" && c != "ALL" {
+	if c := strings.ToUpper(strings.TrimSpace(opts.Country)); c != "" && c != "ALL" {
 		if c == "EMPTY" || c == "-" {
 			whereParts = append(whereParts, "(COALESCE(register_country,'') = '' AND COALESCE(activation_country,'') = '')")
 		} else {
@@ -2559,7 +2818,7 @@ func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus strin
 			args = append(args, c, c)
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(kaStatus)) {
+	switch strings.ToLower(strings.TrimSpace(opts.KAStatus)) {
 	case "", "all":
 	case "ok_active":
 		whereParts = append(whereParts, "COALESCE(keepalive_enabled,0) = 1 AND COALESCE(keepalive_status,'') IN ('ok','active','idle','')")
@@ -2574,7 +2833,31 @@ func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus strin
 	case "paused":
 		whereParts = append(whereParts, "COALESCE(keepalive_enabled,0) = 0 AND COALESCE(keepalive_status,'') NOT IN ('stopped_proxy','stopped_dead')")
 	}
-	qStr := strings.TrimSpace(strings.ToLower(query))
+	if opts.IOSOnly {
+		whereParts = append(whereParts, iosOnlyAccountSQL)
+	}
+	if opts.WinOnly {
+		whereParts = append(whereParts, winOnlyAccountSQL)
+	}
+	switch strings.ToLower(strings.TrimSpace(opts.Platform)) {
+	case "", "all":
+	case "windows", "win":
+		whereParts = append(whereParts, winAccountSQL)
+	case "android":
+		whereParts = append(whereParts, androidAccountSQL)
+	case "ios":
+		whereParts = append(whereParts, "(NOT "+winAccountSQL+" AND NOT "+androidAccountSQL+")")
+	}
+	switch strings.ToLower(strings.TrimSpace(opts.OwnInviteState)) {
+	case "", "all":
+	case "none":
+		whereParts = append(whereParts, "TRIM(COALESCE(own_invite_code,'')) = ''")
+	case "incomplete":
+		whereParts = append(whereParts, fmt.Sprintf("(%s AND %s < %s)", hasOwnInviteSQL, ownInviteUsedExpr, ownInviteMaxExpr))
+	case "done":
+		whereParts = append(whereParts, fmt.Sprintf("(%s AND %s >= %s)", hasOwnInviteSQL, ownInviteUsedExpr, ownInviteMaxExpr))
+	}
+	qStr := strings.TrimSpace(strings.ToLower(opts.Query))
 	if qStr != "" {
 		like := "%" + escapeLikePattern(qStr) + "%"
 		whereParts = append(whereParts, "(LOWER(email) LIKE ? ESCAPE '!' OR LOWER(register_ip) LIKE ? ESCAPE '!' OR LOWER(activation_ip) LIKE ? ESCAPE '!' OR LOWER(COALESCE(register_country,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(activation_country,'')) LIKE ? ESCAPE '!' OR LOWER(own_invite_code) LIKE ? ESCAPE '!' OR LOWER(redeemed_invite_code) LIKE ? ESCAPE '!')")
@@ -2637,6 +2920,7 @@ func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus strin
 			a.KeepaliveEnabled = kaEnInt == 1
 			a.DeviceSummary = SummarizeDeviceInfoJSON(a.DeviceInfoJSON)
 			a.DeviceRegion, a.DeviceLang = ParseDeviceRegionAndLangJSON(a.DeviceInfoJSON)
+			a.Platform = ParseDevicePlatformJSON(a.DeviceInfoJSON)
 			a.RegisterCountry = strings.ToUpper(strings.TrimSpace(a.RegisterCountry))
 			a.ActivationCountry = strings.ToUpper(strings.TrimSpace(a.ActivationCountry))
 			if a.RegisterCountry == "" {
@@ -2682,6 +2966,81 @@ func (s *Store) ListAccountsPagedFiltered(status, query, country, kaStatus strin
 			}
 		}
 	}
+	// Batch-enrich own invite code usage (default max 3 uses when not yet in muse_invite_codes)
+	ownSet := map[string]bool{}
+	for i := range out {
+		code := strings.ToUpper(strings.TrimSpace(out[i].OwnInviteCode))
+		if code != "" {
+			ownSet[code] = true
+		}
+	}
+	if len(ownSet) > 0 {
+		ph := make([]string, 0, len(ownSet))
+		cArgs := make([]any, 0, len(ownSet))
+		for code := range ownSet {
+			ph = append(ph, "?")
+			cArgs = append(cArgs, code)
+		}
+		type invInfo struct {
+			id   int64
+			used int
+			max  int
+		}
+		invByCode := map[string]invInfo{}
+		if rows, qErr := s.DB.Query("SELECT id, code, used_count, max_uses FROM muse_invite_codes WHERE code IN ("+strings.Join(ph, ",")+")", cArgs...); qErr == nil {
+			for rows.Next() {
+				var code string
+				var info invInfo
+				if rows.Scan(&info.id, &code, &info.used, &info.max) == nil {
+					if info.max <= 0 {
+						info.max = DefaultOwnInviteMaxUses
+					}
+					invByCode[strings.ToUpper(strings.TrimSpace(code))] = info
+				}
+			}
+			rows.Close()
+		}
+		missing := make([]any, 0)
+		missingPH := make([]string, 0)
+		for code := range ownSet {
+			if _, ok := invByCode[code]; !ok {
+				missing = append(missing, code)
+				missingPH = append(missingPH, "?")
+			}
+		}
+		redeemedCnt := map[string]int{}
+		if len(missing) > 0 {
+			if rows, qErr := s.DB.Query("SELECT UPPER(TRIM(redeemed_invite_code)), COUNT(1) FROM muse_accounts WHERE redeemed_invite_code IN ("+strings.Join(missingPH, ",")+") GROUP BY UPPER(TRIM(redeemed_invite_code))", missing...); qErr == nil {
+				for rows.Next() {
+					var code string
+					var cnt int
+					if rows.Scan(&code, &cnt) == nil {
+						redeemedCnt[strings.ToUpper(strings.TrimSpace(code))] = cnt
+					}
+				}
+				rows.Close()
+			}
+		}
+		for i := range out {
+			code := strings.ToUpper(strings.TrimSpace(out[i].OwnInviteCode))
+			if code == "" {
+				continue
+			}
+			if info, ok := invByCode[code]; ok {
+				out[i].OwnInviteID = info.id
+				out[i].OwnInviteUsed = info.used
+				out[i].OwnInviteMax = info.max
+				out[i].OwnInviteInPool = true
+				out[i].OwnInviteDone = info.used >= info.max
+			} else {
+				cnt := redeemedCnt[code]
+				out[i].OwnInviteUsed = cnt
+				out[i].OwnInviteMax = DefaultOwnInviteMaxUses
+				out[i].OwnInviteInPool = false
+				out[i].OwnInviteDone = cnt >= DefaultOwnInviteMaxUses
+			}
+		}
+	}
 	return out, total, page, nil
 }
 
@@ -2697,10 +3056,11 @@ func (s *Store) KeepaliveSummary() map[string]int {
 		"stopped_proxy":  0,
 		"stopped_dead":   0,
 		"error":          0,
-		"with_device":    0,
-		"rescue_pending": 0,
+		"with_device":        0,
+		"rescue_pending":     0,
+		"missing_hatch_sess": 0,
 	}
-	var liveTotal, enabledTotal, totalRuns, withDevice, rescuePending, stoppedDead int
+	var liveTotal, enabledTotal, totalRuns, withDevice, rescuePending, stoppedDead, missingHatchSess int
 	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE status = 'live'").Scan(&liveTotal)
 	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE status = 'live' AND keepalive_enabled = 1").Scan(&enabledTotal)
 	_ = s.DB.QueryRow("SELECT COALESCE(SUM(keepalive_count), 0) FROM muse_accounts").Scan(&totalRuns)
@@ -2711,12 +3071,17 @@ func (s *Store) KeepaliveSummary() map[string]int {
 		  AND COALESCE(status_tag,'') NOT LIKE 'DEAD:session_revoked%'
 		  AND (status_tag LIKE 'DEAD:session_invalid%' OR LOWER(status_detail) LIKE '%session_invalid%')`).Scan(&rescuePending)
 	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE keepalive_status = 'stopped_dead'").Scan(&stoppedDead)
+	_ = s.DB.QueryRow(`SELECT COUNT(1) FROM muse_accounts
+		WHERE status = 'live'
+		  AND LENGTH(TRIM(COALESCE(mobile_session,''))) > 0
+		  AND COALESCE(cookies,'') NOT LIKE '%hatch_sess=%'`).Scan(&missingHatchSess)
 	res["live_total"] = liveTotal
 	res["enabled_total"] = enabledTotal
 	res["enabled"] = enabledTotal
 	res["total_runs"] = totalRuns
 	res["with_device"] = withDevice
 	res["rescue_pending"] = rescuePending
+	res["missing_hatch_sess"] = missingHatchSess
 	if rows, err := s.DB.Query("SELECT COALESCE(keepalive_status,''), COUNT(1) FROM muse_accounts WHERE status = 'live' GROUP BY COALESCE(keepalive_status,'')"); err == nil {
 		for rows.Next() {
 			var k string
@@ -2937,14 +3302,14 @@ func (s *Store) RecordInviteRedemption(codeID int64, code string, redeemedAccoun
 		_ = tx.QueryRow("SELECT id FROM muse_invite_codes WHERE code = ? LIMIT 1", normCode).Scan(&codeID)
 	}
 	if codeID > 0 {
-		if result == "ok" || result == "redeemed" {
+		if result == "ok" || result == "redeemed" || result == "pending" {
 			if redeemedAccountID > 0 {
 				var dupCnt int
-				_ = tx.QueryRow(`SELECT COUNT(1) FROM muse_invite_logs WHERE invite_code_id = ? AND redeemed_account_id = ? AND result IN ('ok', 'redeemed')`, codeID, redeemedAccountID).Scan(&dupCnt)
+				_ = tx.QueryRow(`SELECT COUNT(1) FROM muse_invite_logs WHERE invite_code_id = ? AND redeemed_account_id = ? AND result IN ('ok', 'redeemed', 'pending')`, codeID, redeemedAccountID).Scan(&dupCnt)
 				if dupCnt > 0 {
 					if _, err := tx.Exec(`INSERT INTO muse_invite_logs (invite_code_id, invite_code, redeemed_account_id, redeemed_email, result, detail, created_at)
 						VALUES (?, ?, ?, ?, ?, ?, ?)`,
-						codeID, normCode, redeemedAccountID, redeemedEmail, "duplicate_blocked", "该账号已成功兑换过此邀请码，拦截重复扣次", now,
+						codeID, normCode, redeemedAccountID, redeemedEmail, "duplicate_blocked", "该账号已兑换/占用过此邀请码，拦截重复扣次", now,
 					); err != nil {
 						return err
 					}
@@ -2960,9 +3325,11 @@ func (s *Store) RecordInviteRedemption(codeID int64, code string, redeemedAccoun
 			if uErr != nil {
 				return uErr
 			}
-			if aff, _ := res.RowsAffected(); aff > 0 {
-				if err := s.deductLicenseKeyTx(tx, codeID, normCode, redeemedAccountID, redeemedEmail, now); err != nil {
-					return err
+			if result != "pending" {
+				if aff, _ := res.RowsAffected(); aff > 0 {
+					if err := s.deductLicenseKeyTx(tx, codeID, normCode, redeemedAccountID, redeemedEmail, now); err != nil {
+						return err
+					}
 				}
 			}
 		} else if result == "used_up" {

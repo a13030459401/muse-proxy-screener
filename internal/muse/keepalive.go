@@ -15,10 +15,41 @@ import (
 
 const (
 	defaultKeepaliveFailThreshold = 3
+	KeepaliveProtocolAuto         = "auto"
+	defaultKeepaliveProtocol      = KeepaliveProtocolAuto
 	proactiveTokenRefreshAge      = 6 * time.Hour
 	webSessRenewWindowSec         = 15 * 86400
 	webOneTapRenewWindowSec       = 30 * 86400
 )
+
+// NormalizeKeepaliveProtocol normalizes keepalive protocol selection to "auto" (default, match account original platform), "windows", or "ios".
+func NormalizeKeepaliveProtocol(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case ClientModeIOS, "iphone", "mobile_ios":
+		return ClientModeIOS
+	case ClientModeWindows, "win", "desktop", "windows_desktop":
+		return ClientModeWindows
+	default:
+		return KeepaliveProtocolAuto
+	}
+}
+
+// resolveAccountKeepaliveProtocol resolves the effective keepalive protocol for an account.
+// In "auto" mode, it strictly matches the account's registered platform so device fingerprints are never stripped or swapped.
+func resolveAccountKeepaliveProtocol(configured string, sessPlatform string) string {
+	norm := NormalizeKeepaliveProtocol(configured)
+	if norm != KeepaliveProtocolAuto {
+		return norm
+	}
+	switch strings.ToLower(strings.TrimSpace(sessPlatform)) {
+	case ClientModeWindows, "win", "desktop", "windows_desktop":
+		return ClientModeWindows
+	case ClientModeAndroid:
+		return ClientModeAndroid
+	default:
+		return ClientModeIOS
+	}
+}
 
 // KeepaliveResult reports the structured outcome of a single account's strict-original-IP keepalive run.
 type KeepaliveResult struct {
@@ -26,9 +57,15 @@ type KeepaliveResult struct {
 	Email          string `json:"email"`
 	Outcome        string `json:"outcome"` // "ok" | "dead" | "stopped_proxy" | "error" | "skipped"
 	Detail         string `json:"detail"`
+	Protocol       string `json:"protocol,omitempty"`
 	ExitIP         string `json:"exit_ip,omitempty"`
 	ProxyURI       string `json:"proxy_uri,omitempty"`
 	VMID           string `json:"vm_id,omitempty"`
+	NodeID         string `json:"node_id,omitempty"`
+	WSOK           bool   `json:"ws_ok,omitempty"`
+	NodeRegistered bool   `json:"node_registered,omitempty"`
+	Presence       string `json:"presence,omitempty"`
+	MetaConfigOK   bool   `json:"metaconfig_ok,omitempty"`
 	TokenRefreshed bool   `json:"token_refreshed,omitempty"`
 	WebRenewed     bool   `json:"web_renewed,omitempty"`
 	FailStreak     int    `json:"fail_streak"`
@@ -36,9 +73,10 @@ type KeepaliveResult struct {
 	AccountStatus  string `json:"account_status"`
 }
 
-// KeepaliveOptions configures strict-original-IP keepalive retries and logging.
+// KeepaliveOptions configures strict-original-IP keepalive retries, protocol, and logging.
 type KeepaliveOptions struct {
 	Force         bool
+	Protocol      string // "" = use keepalive_protocol setting (default "windows") | "windows" | "ios"
 	FailThreshold int
 	SkipProxyURIs *sync.Map
 	LogFn         func(string)
@@ -235,6 +273,11 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 	}
 
 	thresh := e.resolveKeepaliveFailThreshold(opts)
+	kaProto := strings.TrimSpace(opts.Protocol)
+	if kaProto == "" && e != nil && e.Store != nil {
+		kaProto = e.Store.GetSettingDefault("keepalive_protocol", defaultKeepaliveProtocol)
+	}
+	kaProto = NormalizeKeepaliveProtocol(kaProto)
 	candidates, pErr := e.ResolveStrictOriginalProxy(acc)
 	if pErr != nil {
 		return e.handleKeepaliveProxyFailure(acc, thresh, pErr.Error(), logFn), nil
@@ -269,11 +312,70 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			}
 		}
 		if hasMobile && mobSess != nil {
-			sess := *mobSess
-			if sess.Platform == "" {
-				sess.Platform = ClientModeIOS
+			origSess := *mobSess
+			origDeviceInfo := acc.DeviceInfoJSON
+			origPlat := strings.ToLower(strings.TrimSpace(origSess.Platform))
+			if origPlat == "" {
+				origPlat = ClientModeIOS
 			}
-			modeTag := strings.ToUpper(sess.Platform)
+			effProto := resolveAccountKeepaliveProtocol(kaProto, origPlat)
+			if kaProto != KeepaliveProtocolAuto && effProto != origPlat {
+				e.log(logFn, "[保活警告] #%d %s 原注册平台=%s，当前强制跨端保活=%s（建议切回同平台原指纹 auto）", acc.ID, acc.Email, origPlat, effProto)
+			}
+			// Build ephemeral session copy for effective keepalive protocol.
+			// In auto (default) mode, effProto == origPlat so the account's locked DeviceProfile is preserved untouched.
+			sess := origSess
+			sess.Platform = effProto
+			if effProto == ClientModeWindows && origPlat != ClientModeWindows {
+				sess.Device = nil
+			}
+			syncKA := func(mc *StefiMobileClient) {
+				if mc == nil {
+					return
+				}
+				if kaProto == KeepaliveProtocolAuto || effProto == origPlat || effProto == ClientModeIOS {
+					e.syncMobileClientToAccount(acc, mc)
+					return
+				}
+				// Merge ONLY refreshed tokens/IDs back into the account's original locked session & device.
+				fresh := mc.ExportSession()
+				merged := origSess
+				if strings.TrimSpace(fresh.AbraAccessToken) != "" {
+					merged.AbraAccessToken = fresh.AbraAccessToken
+				}
+				if strings.TrimSpace(fresh.AbraUserID) != "" {
+					merged.AbraUserID = fresh.AbraUserID
+				}
+				if strings.TrimSpace(fresh.FRLAccessToken) != "" {
+					merged.FRLAccessToken = fresh.FRLAccessToken
+				}
+				if strings.TrimSpace(fresh.FRLAccountID) != "" {
+					merged.FRLAccountID = fresh.FRLAccountID
+				}
+				if strings.TrimSpace(fresh.RefreshToken) != "" {
+					merged.RefreshToken = fresh.RefreshToken
+				}
+				if strings.TrimSpace(fresh.DBLAccountCUID) != "" {
+					merged.DBLAccountCUID = fresh.DBLAccountCUID
+				}
+				if strings.TrimSpace(fresh.DBLNonce) != "" {
+					merged.DBLNonce = fresh.DBLNonce
+				}
+				if strings.TrimSpace(fresh.IDForAYMH) != "" {
+					merged.IDForAYMH = fresh.IDForAYMH
+				}
+				if fresh.TokenRefreshedAt > 0 {
+					merged.TokenRefreshedAt = fresh.TokenRefreshedAt
+				}
+				if ms := MarshalMobileSession(merged); ms != "" {
+					acc.MobileSession = ms
+				}
+				acc.DeviceInfoJSON = origDeviceInfo
+				if acc.AccountIDMeta == "" && mc.AccountID != "" {
+					acc.AccountIDMeta = mc.AccountID
+				}
+			}
+			modeTag := strings.ToUpper(effProto)
 			mc, err := NewStefiMobileClientFromSession(ctx, sess, uri, "", "auto", 40)
 			if err != nil {
 				lastDialErr = err
@@ -311,8 +413,15 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				}
 			}
 
+			// Official Windows/iOS clients do NOT blindly rotate refresh_token on a timer.
+			// Only proactively refresh if explicitly opted in via keepalive_proactive_refresh=true;
+			// otherwise rely strictly on 401 self-healing.
 			tokenRefreshed := false
-			if mc.TokenRefreshedAt == 0 || time.Since(time.Unix(mc.TokenRefreshedAt, 0)) >= proactiveTokenRefreshAge {
+			proactiveRefresh := false
+			if e != nil && e.Store != nil {
+				proactiveRefresh = e.Store.GetSettingDefault("keepalive_proactive_refresh", "false") == "true"
+			}
+			if proactiveRefresh && (mc.TokenRefreshedAt == 0 || time.Since(time.Unix(mc.TokenRefreshedAt, 0)) >= proactiveTokenRefreshAge) {
 				if strings.TrimSpace(mc.RefreshToken) != "" {
 					if rErr := mc.RefreshAccessToken(); rErr == nil {
 						tokenRefreshed = true
@@ -320,11 +429,26 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				}
 			}
 
-			cls, netRetry, selfHealed := e.checkMobileSessionStatus(mc, logFn, modeTag, true)
+			// Align with official Windows client: already-live accounts default to lightweight
+			// checkpoint/status-only probing (skipping activation_statuses & invite).
+			cpOnly := acc.Status == StatusLive
+			if e != nil && e.Store != nil {
+				cpOnly = acc.Status == StatusLive && e.Store.GetSettingDefault("keepalive_checkpoint_only", "true") == "true"
+			}
+			var (
+				cls        Classification
+				netRetry   bool
+				selfHealed bool
+			)
+			if cpOnly {
+				cls, netRetry, selfHealed = e.checkMobileCheckpointOnly(mc, logFn, modeTag, true)
+			} else {
+				cls, netRetry, selfHealed = e.checkMobileSessionStatus(mc, logFn, modeTag, true)
+			}
 			if selfHealed {
 				tokenRefreshed = true
 			}
-			e.syncMobileClientToAccount(acc, mc)
+			syncKA(mc)
 			if netRetry {
 				mc.Close()
 				note := fmt.Sprintf("上游接口临时异常（原IP=%s 正常），保留原状态待下轮", ipInfo.IP)
@@ -335,6 +459,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 					Email:          acc.Email,
 					Outcome:        "error",
 					Detail:         note,
+					Protocol:       effProto,
 					ExitIP:         ipInfo.IP,
 					ProxyURI:       mproxy.MaskProxyDisplay(uri),
 					TokenRefreshed: tokenRefreshed,
@@ -363,6 +488,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 					Email:          acc.Email,
 					Outcome:        "dead",
 					Detail:         note,
+					Protocol:       effProto,
 					ExitIP:         ipInfo.IP,
 					ProxyURI:       mproxy.MaskProxyDisplay(uri),
 					TokenRefreshed: tokenRefreshed,
@@ -386,6 +512,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 					Email:          acc.Email,
 					Outcome:        "error",
 					Detail:         note,
+					Protocol:       effProto,
 					ExitIP:         ipInfo.IP,
 					ProxyURI:       mproxy.MaskProxyDisplay(uri),
 					TokenRefreshed: tokenRefreshed,
@@ -395,12 +522,25 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			}
 
 			// Layer 2: VM Lease/Wake (48h TTL -> wake when VMID missing or >=12h since last VM wake) + DBLProvision
+			wsSessionMode := "windows"
+			metaCfgEnabled := true
+			wsDwellSec := defaultNodeDwellSec
+			if e != nil && e.Store != nil {
+				wsSessionMode = strings.ToLower(strings.TrimSpace(e.Store.GetSettingDefault("keepalive_ws_session", "windows")))
+				metaCfgEnabled = e.Store.GetSettingDefault("keepalive_metaconfig_enabled", "true") == "true"
+				if raw := strings.TrimSpace(e.Store.GetSettingDefault("keepalive_ws_dwell_sec", "12")); raw != "" {
+					if n, nErr := strconv.Atoi(raw); nErr == nil && n >= 0 && n <= 60 {
+						wsDwellSec = n
+					}
+				}
+			}
+			runWinNode := effProto == ClientModeWindows && wsSessionMode != "off"
 			cstLoc := time.FixedZone("CST", 8*3600)
 			lastVMWakeStr := strings.TrimSpace(acc.LastVMWakeAt)
 			if lastVMWakeStr == "" {
 				lastVMWakeStr = strings.TrimSpace(acc.LastKeepaliveAt)
 			}
-			needVMWake := strings.TrimSpace(acc.VMID) == ""
+			needVMWake := strings.TrimSpace(acc.VMID) == "" || runWinNode
 			if !needVMWake {
 				lastKA, parseErr := time.ParseInLocation("2006-01-02 15:04:05", lastVMWakeStr, cstLoc)
 				if parseErr != nil || time.Since(lastKA) >= 12*time.Hour {
@@ -427,49 +567,108 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			if strings.TrimSpace(mc.DBLAccountCUID) == "" || strings.TrimSpace(mc.DBLNonce) == "" {
 				_, _ = mc.DBLProvision()
 			}
-			e.syncMobileClientToAccount(acc, mc)
+			syncKA(mc)
 
-			// Layer 3: Optional Web session (48h hatch_vml) & One-Tap (30d/90d) renewal on same tunnel
+			// Layer 2.5: Official Windows 6.36.100.0 returning-client lifecycle
+			// (MetaConfig + Noise Gateway /chat/subscribe + /client/register-capabilities + /api/ping + dwell)
+			var nodeRes *NodeSessionResult
+			if runWinNode {
+				nodeOpts := NodeSessionOptions{
+					DwellDuration:    time.Duration(wsDwellSec) * time.Second,
+					Platform:         "windows",
+					AppVersion:       WindowsBuildVersion,
+					DisplayName:      "Windows PC",
+					SendRuntimeState: true,
+					SkipMetaConfig:   !metaCfgEnabled,
+					LogFn:            logFn,
+				}
+				nodeRes = ConnectAndRunWindowsNodeSession(ctx, mc, acc, uri, nodeOpts)
+				if nodeRes != nil && nodeRes.VMID != "" && acc.VMID == "" {
+					acc.VMID = nodeRes.VMID
+				}
+				if nodeRes != nil && nodeRes.WSOK {
+					acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
+					_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
+				}
+			}
+
+			// Layer 3: Web session renewal (48h hatch_vml / One-Tap) AND passwordless OIDC backfill
+			// when hatch_sess is missing on the exact same original IP tunnel.
 			webRenewed := false
-			if hasWeb {
+			needOIDC := !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != ""
+			if hasWeb || needOIDC {
 				if wc, wcErr := mc.CompanionWebClient(ctx); wcErr == nil {
-					if strings.TrimSpace(acc.Cookies) != "" {
-						wc.LoadCookiesHeader(acc.Cookies)
-					}
 					exps := ParseCookiesExpJSON(acc.CookiesExpJSON)
-					sc, sm, sErr := wc.SessionStatus()
-					sessOK := sErr == nil && sc == 200 && sm != nil
-					if acc.VMID == "" && sm != nil {
-						if vid := extractVMID(sm); vid != "" {
-							acc.VMID = vid
+					if hasWeb {
+						if strings.TrimSpace(acc.Cookies) != "" {
+							wc.LoadCookiesHeader(acc.Cookies)
 						}
-					}
-					if acc.VMID != "" {
-						if wErr := wc.WakeVMByID(acc.VMID); wErr == nil {
-							acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
-							_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
+						sc, sm, sErr := wc.SessionStatus()
+						sessOK := sErr == nil && sc == 200 && sm != nil
+						if acc.VMID == "" && sm != nil {
+							if vid := extractVMID(sm); vid != "" {
+								acc.VMID = vid
+							}
 						}
-					}
-					nowUnix := time.Now().Unix()
-					sessExp := exps["hatch_sess"]
-					otExp := exps["__Host-hatch_one_tap"]
-					needOneTap := HasOneTapCookie(acc.Cookies) && (sc == 401 || !sessOK || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec || (otExp > 0 && otExp-nowUnix < webOneTapRenewWindowSec))
-					if needOneTap {
-						if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
-							acc.Cookies = otHdr
-							exps = mergeCookieExpiryMaps(exps, otExps)
+						if acc.VMID != "" {
+							if wErr := wc.WakeVMByID(acc.VMID); wErr == nil {
+								acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
+								_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
+							}
+						}
+						nowUnix := time.Now().Unix()
+						sessExp := exps["hatch_sess"]
+						otExp := exps["__Host-hatch_one_tap"]
+						needOneTap := HasOneTapCookie(acc.Cookies) && (sc == 401 || !sessOK || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec || (otExp > 0 && otExp-nowUnix < webOneTapRenewWindowSec))
+						if needOneTap {
+							if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
+								acc.Cookies = otHdr
+								exps = mergeCookieExpiryMaps(exps, otExps)
+								webRenewed = true
+							}
+						} else if sessOK {
 							webRenewed = true
 						}
-					} else if sessOK {
-						webRenewed = true
+						hdr, freshExps := wc.ExportCookiesWithExpiry()
+						if HasWebSessionCookies(hdr) {
+							acc.Cookies = hdr
+							exps = mergeCookieExpiryMaps(exps, freshExps)
+						}
+						if ej := ExportCookiesExpJSON(exps); ej != "" {
+							acc.CookiesExpJSON = ej
+						}
 					}
-					hdr, freshExps := wc.ExportCookiesWithExpiry()
-					if HasWebSessionCookies(hdr) {
-						acc.Cookies = hdr
-						exps = mergeCookieExpiryMaps(exps, freshExps)
-					}
-					if ej := ExportCookiesExpJSON(exps); ej != "" {
-						acc.CookiesExpJSON = ej
+					// If hatch_sess is still missing (pure mobile account or expired Web CK/One-Tap),
+					// auto-exchange frl_access_token -> hatch_sess via passwordless OIDC PKCE bridge.
+					if !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != "" {
+						oidcHdr, oidcExps, authErr, oErr := wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+						if oErr != nil && authErr {
+							if ref, _, rErr := mc.EnsureFreshMobileSession(nil); ref && rErr == nil && strings.TrimSpace(mc.FRLAccessToken) != "" {
+								tokenRefreshed = true
+								syncKA(mc)
+								oidcHdr, oidcExps, _, oErr = wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+							}
+						}
+						if oErr == nil && HasWebSessionCookies(oidcHdr) {
+							exps = mergeCookieExpiryMaps(exps, oidcExps)
+							if sc, sm, _ := wc.SessionStatus(); sc == 200 && sm != nil && acc.VMID == "" {
+								if vid := extractVMID(sm); vid != "" {
+									acc.VMID = vid
+								}
+							}
+							if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
+								oidcHdr = freshHdr
+								exps = mergeCookieExpiryMaps(exps, freshExps)
+							}
+							acc.Cookies = oidcHdr
+							if ej := ExportCookiesExpJSON(exps); ej != "" {
+								acc.CookiesExpJSON = ej
+							}
+							webRenewed = true
+							e.log(logFn, "[%s] [保活][OIDC] 检测到缺少 hatch_sess，已自动免密换取成功 (IP=%s, 长度=%dB)", modeTag, ipInfo.IP, len(oidcHdr))
+						} else if oErr != nil {
+							e.log(logFn, "[%s] [保活][OIDC] 自动免密换取 hatch_sess 跳过/失败: %v", modeTag, oErr)
+						}
 					}
 					wc.Close()
 				}
@@ -484,7 +683,34 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			acc.Status = StatusLive
 			acc.StatusDetail = fmt.Sprintf("[%s] 已激活活号", modeTag)
 			newCount := acc.KeepaliveCount + 1
-			note := fmt.Sprintf("iOS+VM保活成功 #%d (IP=%s, refresh=%v, web=%v, vm=%s)", newCount, ipInfo.IP, tokenRefreshed, webRenewed, acc.VMID)
+			note := fmt.Sprintf("%s+VM保活成功 #%d (IP=%s, refresh=%v, web=%v, vm=%s)", modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, acc.VMID)
+			kaRes := &KeepaliveResult{
+				AccountID:      acc.ID,
+				Email:          acc.Email,
+				Outcome:        "ok",
+				Detail:         note,
+				Protocol:       effProto,
+				ExitIP:         ipInfo.IP,
+				ProxyURI:       mproxy.MaskProxyDisplay(uri),
+				VMID:           acc.VMID,
+				TokenRefreshed: tokenRefreshed,
+				WebRenewed:     webRenewed,
+				FailStreak:     0,
+				KeepaliveCount: newCount,
+				AccountStatus:  acc.Status,
+			}
+			if nodeRes != nil {
+				kaRes.NodeID = nodeRes.NodeID
+				kaRes.WSOK = nodeRes.WSOK
+				kaRes.NodeRegistered = nodeRes.Registered
+				kaRes.Presence = nodeRes.Presence
+				if nodeRes.MetaConfig != nil {
+					kaRes.MetaConfigOK = nodeRes.MetaConfig.OK
+				}
+				note = fmt.Sprintf("%s+NODE保活成功 #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v, vm=%s)",
+					modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, acc.VMID)
+				kaRes.Detail = note
+			}
 			keepEnabled := acc.KeepaliveEnabled
 			if !opts.Force {
 				keepEnabled = true
@@ -495,20 +721,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			_, _ = e.Store.UpsertAccount(acc)
 			_ = e.Store.UpdateAccountKeepalive(acc.ID, keepEnabled, true, "ok", note, 0, true)
 			e.log(logFn, "[%s] [保活成功] #%d %s %s", modeTag, acc.ID, acc.Email, note)
-			return &KeepaliveResult{
-				AccountID:      acc.ID,
-				Email:          acc.Email,
-				Outcome:        "ok",
-				Detail:         note,
-				ExitIP:         ipInfo.IP,
-				ProxyURI:       mproxy.MaskProxyDisplay(uri),
-				VMID:           acc.VMID,
-				TokenRefreshed: tokenRefreshed,
-				WebRenewed:     webRenewed,
-				FailStreak:     0,
-				KeepaliveCount: newCount,
-				AccountStatus:  acc.Status,
-			}, nil
+			return kaRes, nil
 		}
 
 		// Web-only strict original-IP keepalive

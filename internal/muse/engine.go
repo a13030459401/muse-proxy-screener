@@ -116,6 +116,19 @@ func (e *Engine) clearActivationDialFailure(proxyID int64) {
 	e.actRotMu.Unlock()
 }
 
+func (e *Engine) isActivationCooling(proxyID int64) bool {
+	if proxyID <= 0 {
+		return false
+	}
+	e.actRotMu.Lock()
+	defer e.actRotMu.Unlock()
+	if e.actCooldownUntil == nil {
+		return false
+	}
+	until, ok := e.actCooldownUntil[proxyID]
+	return ok && until.After(time.Now())
+}
+
 // OrderActivationProxies sorts healthy activation_only proxies by fewest uses/failures first,
 // rotates across consecutive calls so concurrent workers spread out, and pushes cooling-down
 // dial-failed proxies to the tail.
@@ -138,6 +151,12 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 		healthy = append(healthy, p)
 	}
 
+	hasErrRank := func(p store.ProxyRecord) int {
+		if strings.TrimSpace(p.LastError) != "" {
+			return 1
+		}
+		return 0
+	}
 	scoreOf := func(p store.ProxyRecord) int {
 		return e.actUseCount[p.ID] + p.WaitlistSuccessCount + p.RegSuccessCount
 	}
@@ -148,6 +167,10 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 		return p.LatencyMS
 	}
 	sort.SliceStable(healthy, func(i, j int) bool {
+		ei, ej := hasErrRank(healthy[i]), hasErrRank(healthy[j])
+		if ei != ej {
+			return ei < ej
+		}
 		si, sj := scoreOf(healthy[i]), scoreOf(healthy[j])
 		if si != sj {
 			return si < sj
@@ -171,8 +194,9 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 
 	tieEnd := 1
 	if len(healthy) > 1 {
+		baseErr := hasErrRank(healthy[0])
 		baseScore := scoreOf(healthy[0])
-		for tieEnd < len(healthy) && scoreOf(healthy[tieEnd]) == baseScore && healthy[tieEnd].FailCount == healthy[0].FailCount {
+		for tieEnd < len(healthy) && hasErrRank(healthy[tieEnd]) == baseErr && scoreOf(healthy[tieEnd]) == baseScore && healthy[tieEnd].FailCount == healthy[0].FailCount {
 			tieEnd++
 		}
 		if tieEnd > 1 {
@@ -227,6 +251,35 @@ func (e *Engine) activationPolicySettings() (sameCountryOnly bool, maxDailyAct i
 	return sameCountryOnly, maxDailyAct
 }
 
+func (e *Engine) ipCyclePolicySettings() (cooldownMin int, shareActivation bool, maxRegBlockedStreak int) {
+	cooldownMin = 31
+	shareActivation = true
+	maxRegBlockedStreak = 3
+	if e == nil || e.Store == nil {
+		return cooldownMin, shareActivation, maxRegBlockedStreak
+	}
+	if raw := strings.TrimSpace(e.Store.GetSettingDefault("ip_cycle_cooldown_min", "31")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n <= 0 {
+				cooldownMin = 0
+			} else {
+				cooldownMin = n
+			}
+		}
+	}
+	shareActivation = e.Store.GetSettingDefault("ip_cycle_share_activation", "true") == "true"
+	if raw := strings.TrimSpace(e.Store.GetSettingDefault("reg_blocked_max_streak", "3")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n <= 0 {
+				maxRegBlockedStreak = 0
+			} else {
+				maxRegBlockedStreak = n
+			}
+		}
+	}
+	return cooldownMin, shareActivation, maxRegBlockedStreak
+}
+
 func (e *Engine) effectiveProxyDailyActRem(p store.ProxyRecord, maxDailyAct int, today string) int {
 	if maxDailyAct <= 0 {
 		return 999999
@@ -268,13 +321,20 @@ func (e *Engine) FilterActivationProxies(list []store.ProxyRecord, targetCountry
 	if today == "" {
 		today = time.Now().Format("2006-01-02")
 	}
+	cycleMin, _, _ := e.ipCyclePolicySettings()
+	now := time.Now()
 	target := strings.ToUpper(strings.TrimSpace(targetCountry))
 	quotaOK := make([]store.ProxyRecord, 0, len(list))
 	for _, p := range list {
 		if store.IsBlockedTier(p.Tier) || p.Tier == store.TierUnusable {
 			continue
 		}
-		if maxDailyAct > 0 && e.effectiveProxyDailyActRem(p, maxDailyAct, today) <= 0 {
+		if cycleMin > 0 {
+			if ready, _ := store.ProxyCycleReady(p, cycleMin, now); !ready {
+				skippedQuota++
+				continue
+			}
+		} else if maxDailyAct > 0 && e.effectiveProxyDailyActRem(p, maxDailyAct, today) <= 0 {
 			skippedQuota++
 			continue
 		}
@@ -401,6 +461,9 @@ func (e *Engine) markActivationProxyOutcome(proxyID int64, exitIP, accountStatus
 	}
 	if e.Store == nil {
 		return false
+	}
+	if proxyID > 0 || strings.TrimSpace(exitIP) != "" {
+		_, _ = e.Store.IncrementProxyDailyAct(proxyID, exitIP, time.Now().Format("2006-01-02"))
 	}
 	blacklisted, streak := e.Store.RecordActivationOutcome(proxyID, exitIP, accountStatus)
 	if accountStatus == StatusDeadCheckpoint || accountStatus == StatusDeadAgeVerification {
@@ -637,7 +700,13 @@ func (e *Engine) tryReserveActivationSlot(p store.ProxyRecord, maxDailyAct int) 
 			delete(e.actDailyUsed, k)
 		}
 	}
-	if maxDailyAct > 0 {
+	cycleMin, _, _ := e.ipCyclePolicySettings()
+	if cycleMin > 0 {
+		if ready, _ := store.ProxyCycleReady(p, cycleMin, time.Now()); !ready {
+			return false
+		}
+	}
+	if maxDailyAct > 0 && cycleMin <= 0 {
 		dbUsed := 0
 		if strings.TrimSpace(p.DailyActDate) == today {
 			dbUsed = p.DailyActCount
@@ -973,7 +1042,7 @@ func (e *Engine) RegisterOnce(ctx context.Context, opt RegisterOptions) (*store.
 		modeRaw = e.Store.GetSettingDefault("default_client_mode", ClientModeIOS)
 	}
 	clientMode := NormalizeClientMode(modeRaw)
-	if clientMode == ClientModeAndroid || clientMode == ClientModeIOS {
+	if clientMode == ClientModeAndroid || clientMode == ClientModeIOS || clientMode == ClientModeWindows {
 		return e.registerMobileOnce(ctx, opt, clientMode, proxyRec, imapCfg, activationGuard, blacklistGuard)
 	}
 
@@ -1148,8 +1217,12 @@ func (e *Engine) RegisterOnce(ctx context.Context, opt RegisterOptions) (*store.
 		}
 		if err != nil {
 			if me, ok := err.(*MuseError); ok && (me.ErrorType == "registrationBlocked" || strings.Contains(strings.ToLower(me.Message), "registrationblocked")) && !isTransientSomethingWentWrong403(err) {
-				if bl, _ := e.Store.RecordDeadIP(exitIP, proxyRec.URI, "registrationBlocked"); bl {
-					e.log(opt.LogFn, "[自动拉黑] 出口 IP %s 触发 registrationBlocked，已自动移入黑名单池", exitIP)
+				cycleMin, _, maxStreak := e.ipCyclePolicySettings()
+				bl, streak, _ := e.Store.RecordRegBlockedStrike(proxyRec.ID, exitIP, proxyRec.URI, maxStreak)
+				if bl {
+					e.log(opt.LogFn, "[自动拉黑] 出口 IP %s 连续 %d 次触发 registrationBlocked，已自动移入黑名单池", exitIP, streak)
+				} else if cycleMin > 0 {
+					e.log(opt.LogFn, "[冷却防误杀] 出口 IP %s 触发 registrationBlocked (%d/%d)，已进入 %d 分钟冷却而非直接拉黑", exitIP, streak, maxStreak, cycleMin)
 				} else {
 					e.log(opt.LogFn, "[激活专用IP保护] 出口 IP %s 属于激活专用名单，触发 registrationBlocked 但受保护跳过拉黑", exitIP)
 				}
@@ -1369,14 +1442,68 @@ func (e *Engine) RegisterOnce(ctx context.Context, opt RegisterOptions) (*store.
 
 	// If live and scratched own invite code -> auto-add strictly bound to this account!
 	if live && acc.OwnInviteCode != "" && opt.AutoAddOwnInvite {
-		if addErr := e.Store.AddInviteCode(acc.OwnInviteCode, "auto", acc.ID, acc.Email, 30, "活号自动刮取入池"); addErr != nil {
+		if addErr := e.Store.AddInviteCode(acc.OwnInviteCode, "auto", acc.ID, acc.Email, store.DefaultOwnInviteMaxUses, "活号自动刮取入池"); addErr != nil {
 			e.log(opt.LogFn, "自动入池邀请码失败: %v", addErr)
 		} else {
-			e.log(opt.LogFn, "已将本号专属邀请码 %s 自动入池（最大 30 次，绑定账号 #%d %s）", acc.OwnInviteCode, acc.ID, acc.Email)
+			e.log(opt.LogFn, "已将本号专属邀请码 %s 自动入池（最大 %d 次，绑定账号 #%d %s）", acc.OwnInviteCode, store.DefaultOwnInviteMaxUses, acc.ID, acc.Email)
 		}
 	}
 
 	return acc, nil
+}
+
+// recoverExistingRegistrationViaOTP recovers a freshly created account when register_completion
+// returned a transient 5xx (actually committing server-side) and the subsequent retry hits
+// 409 emailAlreadyInUse. It re-runs Start -> SendOTP -> PollMetaOTP -> ConfirmOTP on the same
+// client/device/IP session.
+func (e *Engine) recoverExistingRegistrationViaOTP(
+	ctx context.Context,
+	c *StefiMobileClient,
+	imapCfg mmail.IMAPConfig,
+	email, modeTag string,
+	logFn func(string),
+) error {
+	c.CompletionHandle = ""
+	c.AuthState = ""
+	c.SelectionState = ""
+	if _, err := c.Start(""); err != nil {
+		return fmt.Errorf("start: %w", err)
+	}
+	minUID, _ := mmail.GetLatestUID(ctx, imapCfg)
+	if err := e.waitOTPSendSlot(ctx); err != nil {
+		return err
+	}
+	if _, err := c.SendOTP(email, ""); err != nil {
+		return fmt.Errorf("send_otp: %w", err)
+	}
+	e.log(logFn, "[%s] [5xx找回] 已重发登录验证码 (基线 UID=%d)，等待收信...", modeTag, minUID)
+	otp, err := mmail.PollMetaOTP(ctx, imapCfg, email, minUID, 90*time.Second, 3*time.Second, 6)
+	if err != nil {
+		return fmt.Errorf("poll_otp: %w", err)
+	}
+	conf, err := c.ConfirmOTP(otp)
+	if err != nil {
+		return fmt.Errorf("confirm_otp: %w", err)
+	}
+	if regState, _ := conf["registration_state"].(string); regState == "account_selection_required" {
+		if accs, ok := conf["accounts"].([]any); ok && len(accs) > 0 {
+			if firstAcc, ok := accs[0].(map[string]any); ok {
+				ref, _ := firstAcc["account_ref"].(string)
+				if ref == "" {
+					ref, _ = firstAcc["account_id"].(string)
+				}
+				if ref != "" {
+					if _, sErr := c.SelectAccount(ref); sErr != nil {
+						return fmt.Errorf("select_account: %w", sErr)
+					}
+				}
+			}
+		}
+	}
+	if c.AbraAccessToken == "" && c.FRLAccessToken == "" {
+		return fmt.Errorf("confirm_otp 未返回有效访问令牌")
+	}
+	return nil
 }
 
 func (e *Engine) registerMobileOnce(
@@ -1427,7 +1554,7 @@ func (e *Engine) registerMobileOnce(
 	}
 	// Lock this virtual device permanently so every downstream request keeps identical device specs.
 	c.DeviceLocked = true
-	e.log(opt.LogFn, "[%s] 出口 IP=%s (%s, %s) lang=%s fp=%s", modeTag, exitIP, ipInfo.CountryCode, ipInfo.ISP, c.Lang, c.Profile)
+	e.log(opt.LogFn, "[%s] 出口 IP=%s (%s, %s) lang=%s tz=%s fp=%s", modeTag, exitIP, ipInfo.CountryCode, ipInfo.ISP, c.Lang, c.effectiveTimezone(), c.Profile)
 
 	firstName, lastName, firstPinyin, lastPinyin := RandomNameWithPinyin(c.Lang)
 	email := strings.TrimSpace(opt.Email)
@@ -1444,7 +1571,12 @@ func (e *Engine) registerMobileOnce(
 	dob := RandomDOB()
 	e.log(opt.LogFn, "[%s] 目标邮箱=%s 姓名=%s %s (%s %s) 生日=%s", modeTag, email, lastName, firstName, lastPinyin, firstPinyin, dob)
 
-	// Step 1: Start Stefi session (+ iOS onboarding prefetch & warmup)
+	// Step 1: Start Stefi session (+ Windows consent / iOS onboarding prefetch & warmup)
+	if mode == ClientModeWindows {
+		if _, cErr := c.CookieConsentStatus(); cErr == nil {
+			_, _ = c.RecordCookieConsent(false, true)
+		}
+	}
 	if _, err := c.Start(""); err != nil {
 		return nil, err
 	}
@@ -1533,11 +1665,26 @@ func (e *Engine) registerMobileOnce(
 		}
 		compRetries := 3 + rand.Intn(2)
 		comp403Used := 0
+		comp5xxUsed := 0
+		sawComp5xx := false
+		recoveryAttempted := false
+		tosRetriesUsed := 0
 		nameRetriesUsed := 0
 		for {
 			_, err = c.RegisterCompletion(dob, fn, ln, "", "", "")
 			if err == nil {
 				break
+			}
+			if isEmailAlreadyInUseErr(err) && sawComp5xx && !recoveryAttempted {
+				recoveryAttempted = true
+				e.log(opt.LogFn, "[%s] register_completion 曾命中 5xx 后返回 409 emailAlreadyInUse，尝试通过 OTP 自动登录找回已建账号...", modeTag)
+				if recErr := e.recoverExistingRegistrationViaOTP(ctx, c, imapCfg, email, modeTag, opt.LogFn); recErr == nil {
+					e.log(opt.LogFn, "[%s] 5xx 建号找回成功，已通过 OTP 恢复完整会话，继续后续流程", modeTag)
+					err = nil
+					break
+				} else {
+					e.log(opt.LogFn, "[%s] 5xx 建号 OTP 找回失败: %v", modeTag, recErr)
+				}
 			}
 			if me, ok := err.(*MuseError); ok && (me.ErrorType == "passwordRequired" || strings.Contains(strings.ToLower(me.Message), "passwordrequired")) {
 				candPwd := mcrypto.GenerateStrongPassword(14)
@@ -1549,6 +1696,25 @@ func (e *Engine) registerMobileOnce(
 				} else {
 					err = err2
 				}
+			}
+			if isTOSVersionMismatchErr(err) && tosRetriesUsed < 2 {
+				tosRetriesUsed++
+				prevTOS := c.TOSVersion
+				nextTOS := ""
+				if me, ok := err.(*MuseError); ok {
+					nextTOS = extractTOSContentVersion(me.Payload)
+				}
+				if nextTOS == "" || nextTOS == prevTOS {
+					if refreshed, rErr := c.RefreshTOSVersionFromStart(); rErr == nil && strings.TrimSpace(refreshed) != "" {
+						nextTOS = strings.TrimSpace(refreshed)
+					}
+				}
+				if nextTOS != "" && nextTOS != prevTOS {
+					c.TOSVersion = nextTOS
+				}
+				e.log(opt.LogFn, "[%s] register_completion 命中 409 (tosContentVersionMismatch)，sent=%s -> next=%s 重试 (%d/2)...", modeTag, prevTOS, c.TOSVersion, tosRetriesUsed)
+				_ = sleepWithContext(ctx, time.Duration(1000+rand.Intn(1200))*time.Millisecond)
+				continue
 			}
 			if isInvalidNameError(err) && nameRetriesUsed < 2 {
 				nameRetriesUsed++
@@ -1562,6 +1728,15 @@ func (e *Engine) registerMobileOnce(
 				_ = sleepWithContext(ctx, time.Duration(1000+rand.Intn(1500))*time.Millisecond)
 				continue
 			}
+			if me, ok := err.(*MuseError); ok && me.StatusCode >= 500 && me.StatusCode <= 504 {
+				sawComp5xx = true
+				if comp5xxUsed < 2 {
+					comp5xxUsed++
+					e.log(opt.LogFn, "[%s] register_completion 命中瞬时 %d，退避重试 (%d/2)...", modeTag, me.StatusCode, comp5xxUsed)
+					_ = sleepWithContext(ctx, time.Duration(1500+rand.Intn(1500))*time.Millisecond)
+					continue
+				}
+			}
 			if isTransientSomethingWentWrong403(err) && comp403Used < compRetries {
 				comp403Used++
 				e.log(opt.LogFn, "[%s] register_completion 命中瞬时 403 (Something went wrong)，刷新重试 (%d/%d)...", modeTag, comp403Used, compRetries)
@@ -1571,9 +1746,19 @@ func (e *Engine) registerMobileOnce(
 			break
 		}
 		if err != nil {
+			if isTOSVersionMismatchErr(err) && proxyRec.ID > 0 {
+				e.Store.RecordProxyRuntimeFailure(proxyRec.ID, "tosContentVersionMismatch")
+				e.log(opt.LogFn, "[TOS版本冷却] 代理 #%d (%s) 连续命中 409 tosContentVersionMismatch，已记录失败计数以便后续降权", proxyRec.ID, exitIP)
+			}
 			if me, ok := err.(*MuseError); ok && (me.ErrorType == "registrationBlocked" || strings.Contains(strings.ToLower(me.Message), "registrationblocked")) && !isTransientSomethingWentWrong403(err) {
-				if bl, _ := e.Store.RecordDeadIP(exitIP, proxyRec.URI, "registrationBlocked"); bl {
-					e.log(opt.LogFn, "[自动拉黑] 出口 IP %s 触发 registrationBlocked，已自动移入黑名单池", exitIP)
+				cycleMin, _, maxStreak := e.ipCyclePolicySettings()
+				bl, streak, _ := e.Store.RecordRegBlockedStrike(proxyRec.ID, exitIP, proxyRec.URI, maxStreak)
+				if bl {
+					e.log(opt.LogFn, "[自动拉黑] 出口 IP %s 连续 %d 次触发 registrationBlocked，已自动移入黑名单池", exitIP, streak)
+				} else if cycleMin > 0 {
+					e.log(opt.LogFn, "[冷却防误杀] 出口 IP %s 触发 registrationBlocked (%d/%d)，已进入 %d 分钟冷却而非直接拉黑", exitIP, streak, maxStreak, cycleMin)
+				} else {
+					e.log(opt.LogFn, "[激活专用IP保护] 出口 IP %s 属于激活专用名单，触发 registrationBlocked 但受保护跳过拉黑", exitIP)
 				}
 			}
 			return nil, err
@@ -1663,10 +1848,10 @@ func (e *Engine) registerMobileOnce(
 			return acc, err2
 		}
 		if acc.OwnInviteCode != "" && opt.AutoAddOwnInvite {
-			if addErr := e.Store.AddInviteCode(acc.OwnInviteCode, "auto", acc.ID, acc.Email, 30, fmt.Sprintf("%s活号自动刮取入池", modeTag)); addErr != nil {
+			if addErr := e.Store.AddInviteCode(acc.OwnInviteCode, "auto", acc.ID, acc.Email, store.DefaultOwnInviteMaxUses, fmt.Sprintf("%s活号自动刮取入池", modeTag)); addErr != nil {
 				e.log(opt.LogFn, "[%s] 自动入池邀请码失败: %v", modeTag, addErr)
 			} else {
-				e.log(opt.LogFn, "[%s] 已将本号专属邀请码 %s 自动入池（最大 30 次，绑定账号 #%d %s）", modeTag, acc.OwnInviteCode, acc.ID, acc.Email)
+				e.log(opt.LogFn, "[%s] 已将本号专属邀请码 %s 自动入池（最大 %d 次，绑定账号 #%d %s）", modeTag, acc.OwnInviteCode, store.DefaultOwnInviteMaxUses, acc.ID, acc.Email)
 			}
 		}
 	} else if cls.Status == StatusDeadAgeVerification {
@@ -1686,6 +1871,7 @@ func (e *Engine) registerMobileOnce(
 			e.log(opt.LogFn, "[%s] [激活专用IP保护] 出口 IP %s 属于激活专用名单，跳过拉黑", modeTag, actExitIP)
 		}
 	} else if cls.Status == StatusWaitlist || cls.Status == StatusPendingActivation {
+		e.Store.ResetProxyRegBlockedStreak(proxyRec.ID, regExitIP)
 		e.Store.RecordWaitlistIP(regExitIP, regProxyURI)
 		e.log(opt.LogFn, "[等候名单IP记录] 出口 IP %s 已记录为等候名单可用 IP（已保存原生 MobileSession）", regExitIP)
 	}
@@ -1927,6 +2113,9 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 				if u == "" || tried[u] {
 					continue
 				}
+				if e.isActivationCooling(ap.ID) {
+					continue
+				}
 				tried[u] = true
 				alt, err := NewStefiMobileClientFromSession(ctx, sess, u, baseClient.Profile, baseClient.Lang, 35)
 				if err != nil {
@@ -2160,7 +2349,7 @@ func (e *Engine) completeLiveMobileAccount(ctx context.Context, c *StefiMobileCl
 		e.log(opt.LogFn, "[%s] 刮出本号专属邀请码: %s", modeTag, acc.OwnInviteCode)
 		saveProgress()
 		if opt.AutoAddOwnInvite && acc.ID > 0 {
-			_ = e.Store.AddInviteCode(acc.OwnInviteCode, "auto", acc.ID, acc.Email, 30, fmt.Sprintf("%s活号自动刮取入池", modeTag))
+			_ = e.Store.AddInviteCode(acc.OwnInviteCode, "auto", acc.ID, acc.Email, store.DefaultOwnInviteMaxUses, fmt.Sprintf("%s活号自动刮取入池", modeTag))
 		}
 	}
 
@@ -2352,6 +2541,38 @@ func (e *Engine) completeLiveMobileAccount(ctx context.Context, c *StefiMobileCl
 			acc.Cookies = hdr
 			if expRaw := ExportCookiesExpJSON(exps); expRaw != "" {
 				acc.CookiesExpJSON = expRaw
+			}
+		}
+	}
+	// Auto-exchange pure mobile frl_access_token -> hatch_sess via passwordless OIDC PKCE bridge
+	if !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(c.FRLAccessToken) != "" {
+		if wc == nil && recClient == nil {
+			if tmpWC, wcErr := c.CompanionWebClient(ctx); wcErr == nil {
+				wc = tmpWC
+			}
+		}
+		oidcClient := recClient
+		if oidcClient == nil {
+			oidcClient = wc
+		}
+		if oidcClient != nil {
+			oidcHdr, oidcExps, authErr, oErr := oidcClient.ExchangeHatchSessViaOIDC(ctx, c.FRLAccessToken)
+			if oErr != nil && authErr {
+				if ref, _, rErr := c.EnsureFreshMobileSession(nil); ref && rErr == nil && strings.TrimSpace(c.FRLAccessToken) != "" {
+					oidcHdr, oidcExps, _, oErr = oidcClient.ExchangeHatchSessViaOIDC(ctx, c.FRLAccessToken)
+				}
+			}
+			if oErr == nil && HasWebSessionCookies(oidcHdr) {
+				acc.Cookies = oidcHdr
+				if expRaw := ExportCookiesExpJSON(oidcExps); expRaw != "" {
+					acc.CookiesExpJSON = expRaw
+				}
+				if locale := e.Store.GetSettingDefault("default_ui_locale", "zh_CN"); locale != "" {
+					oidcClient.SetUILocale(locale)
+				}
+				e.log(opt.LogFn, "[%s] [OIDC] 注册成功后已自动免密换取 hatch_sess Cookie", modeTag)
+			} else if oErr != nil {
+				e.log(opt.LogFn, "[%s] [OIDC] 注册后自动免密换取 hatch_sess 跳过/失败: %v", modeTag, oErr)
 			}
 		}
 	}
@@ -2676,8 +2897,13 @@ func (e *Engine) ResolveRecheckProxies(acc *store.AccountRecord, opts RecheckOpt
 	targetCountry := AccountTargetCountry(acc, e.Store)
 	ordered, skipCC, skipQ := e.FilterActivationProxies(list, targetCountry, sameCountryOnly, maxDailyAct, time.Now().Format("2006-01-02"))
 	if len(ordered) == 0 {
-		return nil, fmt.Errorf("无符合条件的同国激活专用代理 (目标国家=%s, 仅同国=%v, 日上限=%d, 跳过跨国=%d, 跳过今日满额=%d)",
-			targetCountry, sameCountryOnly, maxDailyAct, skipCC, skipQ)
+		cycleMin, _, _ := e.ipCyclePolicySettings()
+		skipLabel := fmt.Sprintf("跳过今日满额=%d", skipQ)
+		if cycleMin > 0 {
+			skipLabel = fmt.Sprintf("跳过冷却中(<%dm)=%d", cycleMin, skipQ)
+		}
+		return nil, fmt.Errorf("无符合条件的同国激活专用代理 (目标国家=%s, 仅同国=%v, 日上限=%d, 跳过跨国=%d, %s)",
+			targetCountry, sameCountryOnly, maxDailyAct, skipCC, skipLabel)
 	}
 	return ordered, nil
 }
@@ -2714,7 +2940,7 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 	}
 	reqMode := NormalizeClientMode(modeRaw)
 	effMode := reqMode
-	if (reqMode == ClientModeAndroid || reqMode == ClientModeIOS) && !hasMobile {
+	if (reqMode == ClientModeAndroid || reqMode == ClientModeIOS || reqMode == ClientModeWindows) && !hasMobile {
 		if opts.UpgradeMobileSession {
 			effMode = reqMode
 		} else {
@@ -2741,7 +2967,7 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 	setPwd := e.Store.GetSettingDefault("set_password_after_activation", "false") == "true"
 	autoAdd := e.Store.GetSettingDefault("auto_add_scratched_invite", "false") == "true"
 
-	if effMode == ClientModeAndroid || effMode == ClientModeIOS {
+	if effMode == ClientModeAndroid || effMode == ClientModeIOS || effMode == ClientModeWindows {
 		modeTag := strings.ToUpper(effMode)
 		attempted := false
 		var lastUpgradeErr error
@@ -2877,6 +3103,13 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			_, _ = mc.TOSStatus()
 			tosResp, _ := mc.AcceptTOS("", "")
 			invResp, _ := mc.Invite()
+			invCode := 0
+			if invResp != nil {
+				invCode = invResp.StatusCode
+			}
+			e.log(logFn, "[%s] [激活状态] err=%v hatch_access=%v cleared_acq=%v completed_act=%v wl=%v ccv=%v geoblocked=%v invite_http=%d",
+				modeTag, actErr, actMap["has_hatch_access"], actMap["has_cleared_acquisition"], actMap["has_completed_hatch_activation"],
+				actMap["waitlist_status"], actMap["ccv_status"], actMap["is_in_geoblocked_region"], invCode)
 			live := actErr == nil && len(actMap) > 0 && isMobileActivationLive(actMap, invResp)
 			if !live && len(actMap) > 0 {
 				ccvSt, _ := actMap["ccv_status"].(string)
@@ -2889,6 +3122,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 							if actAfter, aErr := mc.ActivationStatuses(); aErr == nil && len(actAfter) > 0 {
 								actMap = actAfter
 								live = isMobileActivationLive(actAfter, invResp)
+								e.log(logFn, "[%s] [VM唤醒后状态] live=%v hatch_access=%v completed_act=%v wl=%v ccv=%v",
+									modeTag, live, actAfter["has_hatch_access"], actAfter["has_completed_hatch_activation"],
+									actAfter["waitlist_status"], actAfter["ccv_status"])
 							}
 						}
 					}
@@ -2965,7 +3201,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			}
 			_, _ = e.Store.UpsertAccount(acc)
 			mc.Close()
-			if cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification {
+			// Stop after the first reachable proxy returns a definitive state (waitlist/pending/dead)
+			// so a single account recheck does not burn the entire activation proxy pool into cooldown.
+			if cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification || cls.Status == StatusWaitlist || cls.Status == StatusPendingActivation {
 				return acc, nil
 			}
 		}
@@ -3165,7 +3403,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 		}
 		_, _ = e.Store.UpsertAccount(acc)
 		c.Close()
-		if cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification {
+		// Stop after the first reachable proxy returns a definitive state (waitlist/pending/dead)
+		// so a single account recheck does not burn the entire activation proxy pool into cooldown.
+		if cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification || cls.Status == StatusWaitlist || cls.Status == StatusPendingActivation {
 			return acc, nil
 		}
 	}
@@ -3181,6 +3421,7 @@ type RedeemResult struct {
 	OK            bool   `json:"ok"`
 	InviteCode    string `json:"invite_code"`
 	Reason        string `json:"reason"`
+	Detail        string `json:"detail,omitempty"`
 	ExitIP        string `json:"exit_ip"`
 	ProxyURI      string `json:"proxy_uri"`
 	Dead          bool   `json:"dead,omitempty"`
@@ -3306,6 +3547,74 @@ func isTransientCheckHTTPError(err error) bool {
 		return true
 	}
 	return me.StatusCode == 0 || me.StatusCode == 429 || me.StatusCode >= 500
+}
+
+// checkMobileCheckpointOnly mirrors the official Windows client's lightweight periodic
+// checkpoint/status probe (nextCheckSeconds=300.0) without calling activation_statuses or invite.
+// Falls back to 401 self-healing refresh when allowRefresh is true.
+func (e *Engine) checkMobileCheckpointOnly(mc *StefiMobileClient, logFn func(string), modeTag string, allowRefresh bool) (cls Classification, networkRetry bool, refreshed bool) {
+	tryHeal := func(reason string) (healed bool, retry bool, fatalCls *Classification) {
+		if !allowRefresh || refreshed {
+			return false, false, nil
+		}
+		refreshed = true
+		e.log(logFn, "[%s] [自愈探测] 遇到 %s，尝试 Refresh -> FRL -> DBL 无感续签...", modeTag, reason)
+		okRef, revoked, refErr := mc.EnsureFreshMobileSession(logFn)
+		if okRef {
+			return true, false, nil
+		}
+		if revoked {
+			e.log(logFn, "[%s] [自愈确认失效] 凭据已被明确吊销 (revoked): %v", modeTag, refErr)
+			c := ClassifyRegisteredAccount(false, false, "", "session_revoked", fmt.Sprintf("%s (%v)", reason, refErr), false, "", "")
+			return false, false, &c
+		}
+		if refErr != nil && isTransientCheckHTTPError(refErr) {
+			e.log(logFn, "[%s] [自愈临时异常] 续签遇网络/临时错误，保留原状态: %v", modeTag, refErr)
+			return false, true, nil
+		}
+		return false, false, nil
+	}
+
+probeLoop:
+	cpMap, cpErr := mc.CheckpointStatus()
+	if cpErr != nil {
+		if isTransientCheckHTTPError(cpErr) {
+			e.log(logFn, "[%s] [轻检] checkpoint/status 临时异常: %v", modeTag, cpErr)
+			return Classification{}, true, refreshed
+		}
+		if me, ok := cpErr.(*MuseError); ok {
+			if IsDeadAgeError(me.ErrorType) || IsDeadAgeError(me.Message) {
+				return ClassifyRegisteredAccount(false, false, "", "", me.ErrorType, true, "", ""), false, refreshed
+			}
+			if me.StatusCode == 401 || strings.EqualFold(me.ErrorType, "session_invalid") {
+				healed, retry, fatalCls := tryHeal(fmt.Sprintf("checkpoint/status %d", me.StatusCode))
+				if retry {
+					return Classification{}, true, refreshed
+				}
+				if healed {
+					goto probeLoop
+				}
+				if fatalCls != nil {
+					return *fatalCls, false, refreshed
+				}
+				return ClassifyRegisteredAccount(false, false, "", "session_invalid", me.Message, false, "", ""), false, refreshed
+			}
+			if me.StatusCode == 403 || IsDeadCheckpointError(me.ErrorType) || IsDeadCheckpointError(me.Message) {
+				return ClassifyRegisteredAccount(false, false, "", "checkpointRequired", me.Message, false, "", ""), false, refreshed
+			}
+		}
+		return Classification{}, true, refreshed
+	}
+	if len(cpMap) > 0 {
+		if cpHit, cpNote := IsCheckpointed(cpMap); cpHit {
+			return ClassifyRegisteredAccount(false, false, "", "checkpointRequired", cpNote, false, "", ""), false, refreshed
+		}
+		chk, rsn, ageReq := detectMobileDeadSignals(cpMap, nil, nil)
+		if ageReq || chk != "" {
+			return ClassifyRegisteredAccount(false, false, "", chk, rsn, ageReq, "", ""), false, refreshed
+		}
+	}
+	return ClassifyRegisteredAccount(true, false, "", "", "", false, "", ""), false, refreshed
 }
 
 func (e *Engine) checkMobileSessionStatus(mc *StefiMobileClient, logFn func(string), modeTag string, allowRefresh bool) (cls Classification, networkRetry bool, refreshed bool) {
@@ -3908,16 +4217,18 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 					AccountStatus: cls.Status,
 				}, nil
 			}
-			if strings.TrimSpace(acc.VMID) == "" {
+			vmReady := strings.TrimSpace(acc.VMID) != ""
+			if !vmReady {
 				if vmID, vErr := mc.WakeVM(""); vErr == nil && vmID != "" {
 					acc.VMID = vmID
+					vmReady = true
 				}
 			}
-			ok, reason, rErr := mc.Redeem(code)
+			ok, reason, rawDetail, rErr := mc.RedeemWithDetail(code)
 			if rErr == nil && !ok && strings.HasPrefix(reason, "http-401:") {
 				if okRef, _, _ := mc.EnsureFreshMobileSession(logFn); okRef {
 					e.syncMobileClientToAccount(acc, mc)
-					ok, reason, rErr = mc.Redeem(code)
+					ok, reason, rawDetail, rErr = mc.RedeemWithDetail(code)
 				}
 			}
 			if rErr != nil {
@@ -3928,7 +4239,8 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 				}
 				return nil, rErr
 			}
-			e.log(logFn, "[%s] 兑换邀请码 %s -> ok=%v reason=%s", modeTag, code, ok, reason)
+			auditDetail := fmt.Sprintf("vm_ready=%v %s", vmReady, rawDetail)
+			e.log(logFn, "[%s] 兑换邀请码 %s -> ok=%v reason=%s %s", modeTag, code, ok, reason, auditDetail)
 			e.syncMobileClientToAccount(acc, mc)
 			mc.Close()
 			if !ok && strings.HasPrefix(reason, "http-") && hasWebCookies &&
@@ -3942,11 +4254,12 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 			if ok {
 				acc.RedeemedInviteCode = code
 				_, _ = e.Store.UpsertAccount(acc)
-				_ = e.Store.RecordInviteRedemption(codeID, code, acc.ID, acc.Email, "ok", reason)
+				_ = e.Store.RecordInviteRedemption(codeID, code, acc.ID, acc.Email, "ok", auditDetail)
 				return &RedeemResult{
 					OK:            true,
 					InviteCode:    code,
 					Reason:        reason,
+					Detail:        auditDetail,
 					ExitIP:        ipInfo.IP,
 					ProxyURI:      mproxy.MaskProxyDisplay(uri),
 					AccountStatus: acc.Status,
@@ -3960,6 +4273,7 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 					OK:            false,
 					InviteCode:    code,
 					Reason:        reason,
+					Detail:        auditDetail,
 					ExitIP:        ipInfo.IP,
 					ProxyURI:      mproxy.MaskProxyDisplay(uri),
 					Dead:          true,
@@ -3968,13 +4282,16 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 			}
 			if reason == "already_redeemed" && strings.TrimSpace(acc.RedeemedInviteCode) == "" {
 				acc.RedeemedInviteCode = "ALREADY_REDEEMED"
+			} else if reason == "pending" && strings.TrimSpace(acc.RedeemedInviteCode) == "" {
+				acc.RedeemedInviteCode = "PENDING:" + code
 			}
 			_, _ = e.Store.UpsertAccount(acc)
-			_ = e.Store.RecordInviteRedemption(codeID, code, acc.ID, acc.Email, reason, "mobile redeem failed")
+			_ = e.Store.RecordInviteRedemption(codeID, code, acc.ID, acc.Email, reason, auditDetail)
 			return &RedeemResult{
 				OK:            false,
 				InviteCode:    code,
 				Reason:        reason,
+				Detail:        auditDetail,
 				ExitIP:        ipInfo.IP,
 				ProxyURI:      mproxy.MaskProxyDisplay(uri),
 				Dead:          false,
@@ -4054,13 +4371,13 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 			}, nil
 		}
 
-		ok, reason, rErr := c.Redeem(code)
+		ok, reason, rawDetail, rErr := c.RedeemWithDetail(code)
 		if rErr != nil {
 			c.Close()
 			e.log(logFn, "[WEB] 兑码网络异常，切换下一代理: %v", rErr)
 			continue
 		}
-		e.log(logFn, "兑换邀请码 %s -> ok=%v reason=%s", code, ok, reason)
+		e.log(logFn, "兑换邀请码 %s -> ok=%v reason=%s %s", code, ok, reason, rawDetail)
 
 		if hdr, exps := c.ExportCookiesWithExpiry(); hdr != "" {
 			acc.Cookies = hdr
@@ -4072,11 +4389,12 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 		if ok {
 			acc.RedeemedInviteCode = code
 			_, _ = e.Store.UpsertAccount(acc)
-			_ = e.Store.RecordInviteRedemption(codeID, code, acc.ID, acc.Email, "ok", reason)
+			_ = e.Store.RecordInviteRedemption(codeID, code, acc.ID, acc.Email, "ok", rawDetail)
 			return &RedeemResult{
 				OK:            true,
 				InviteCode:    code,
 				Reason:        reason,
+				Detail:        rawDetail,
 				ExitIP:        ipInfo.IP,
 				ProxyURI:      mproxy.MaskProxyDisplay(uri),
 				AccountStatus: acc.Status,
@@ -4090,6 +4408,7 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 				OK:            false,
 				InviteCode:    code,
 				Reason:        reason,
+				Detail:        rawDetail,
 				ExitIP:        ipInfo.IP,
 				ProxyURI:      mproxy.MaskProxyDisplay(uri),
 				Dead:          true,
@@ -4098,13 +4417,16 @@ func (e *Engine) RedeemAccountInviteWithOptions(ctx context.Context, accID int64
 		}
 		if reason == "already_redeemed" && strings.TrimSpace(acc.RedeemedInviteCode) == "" {
 			acc.RedeemedInviteCode = "ALREADY_REDEEMED"
+		} else if reason == "pending" && strings.TrimSpace(acc.RedeemedInviteCode) == "" {
+			acc.RedeemedInviteCode = "PENDING:" + code
 		}
 		_, _ = e.Store.UpsertAccount(acc)
-		_ = e.Store.RecordInviteRedemption(codeID, code, acc.ID, acc.Email, reason, "manual redeem failed")
+		_ = e.Store.RecordInviteRedemption(codeID, code, acc.ID, acc.Email, reason, rawDetail)
 		return &RedeemResult{
 			OK:            false,
 			InviteCode:    code,
 			Reason:        reason,
+			Detail:        rawDetail,
 			ExitIP:        ipInfo.IP,
 			ProxyURI:      mproxy.MaskProxyDisplay(uri),
 			AccountStatus: acc.Status,
@@ -4255,6 +4577,7 @@ type SyncWebOptions struct {
 	ExplicitProxyID int64
 	UseOriginalIP   bool
 	SilentOnly      bool
+	OIDCOnly        bool
 	SkipProxyURIs   *sync.Map
 	LogFn           func(string)
 }
@@ -4402,7 +4725,7 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 		exps := ParseCookiesExpJSON(acc.CookiesExpJSON)
 		if hasExistingWeb {
 			wc.LoadCookiesHeader(acc.Cookies)
-			sc, sm, _ := wc.SessionStatus()
+			sc, sm, sErr := wc.SessionStatus()
 			if acc.VMID == "" && sm != nil {
 				if vid := extractVMID(sm); vid != "" {
 					acc.VMID = vid
@@ -4411,12 +4734,12 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 			var freshExps map[string]int64
 			hdr, freshExps = wc.ExportCookiesWithExpiry()
 			exps = mergeCookieExpiryMaps(exps, freshExps)
-			if sc == 401 {
+			if sErr != nil || sc != 200 {
 				hdr = ""
 			}
 			nowUnix := time.Now().Unix()
 			sessExp := exps["hatch_sess"]
-			needOneTap := HasOneTapCookie(acc.Cookies) && (!HasWebSessionCookies(hdr) || sc == 401 || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec)
+			needOneTap := HasOneTapCookie(acc.Cookies) && (!HasWebSessionCookies(hdr) || sErr != nil || sc != 200 || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec)
 			if needOneTap {
 				if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
 					hdr = otHdr
@@ -4426,23 +4749,101 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 			}
 		}
 
-		if opts.SilentOnly {
+		if opts.OIDCOnly && !HasWebSessionCookies(hdr) {
+			if mc == nil || strings.TrimSpace(mc.FRLAccessToken) == "" {
+				wc.Close()
+				if mc != nil {
+					mc.Close()
+				}
+				return nil, fmt.Errorf("账号 %s 缺少 frl_access_token，无法免密 OIDC 换取 hatch_sess", acc.Email)
+			}
+			oidcHdr, oidcExps, authErr, oErr := wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+			if oErr != nil && authErr {
+				if ref, _, hErr := mc.EnsureFreshMobileSession(nil); ref && hErr == nil && strings.TrimSpace(mc.FRLAccessToken) != "" {
+					oidcHdr, oidcExps, _, oErr = wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+				}
+			}
+			if oErr == nil && HasWebSessionCookies(oidcHdr) {
+				exps = mergeCookieExpiryMaps(exps, oidcExps)
+				verifiedHdr, verifiedExps, vErr := e.verifyWebCookiesAfterSync(wc, acc, mc, exps, oidcHdr, logFn)
+				wc.Close()
+				mc.Close()
+				if vErr != nil {
+					return nil, vErr
+				}
+				acc.Cookies = verifiedHdr
+				if ej := ExportCookiesExpJSON(verifiedExps); ej != "" {
+					acc.CookiesExpJSON = ej
+				}
+				if acc.AccountIDMeta == "" && wc.AccountID != "" {
+					acc.AccountIDMeta = wc.AccountID
+				}
+				e.syncMobileClientToAccount(acc, mc)
+				_, _ = e.Store.UpsertAccount(acc)
+				e.log(logFn, "[Web-Cookies] [批量OIDC免密] 账号 %s 已通过 frl_access_token 免密换取 hatch_sess (IP=%s, 长度=%dB)", acc.Email, ipInfo.IP, len(verifiedHdr))
+				return acc, nil
+			}
+			wc.Close()
+			e.syncMobileClientToAccount(acc, mc)
+			mc.Close()
+			if oErr == nil {
+				oErr = fmt.Errorf("OIDC 流程未返回 hatch_sess Cookie")
+			}
+			return nil, fmt.Errorf("账号 %s 免密 OIDC 换取 hatch_sess 失败: %w", acc.Email, oErr)
+		}
+
+		if opts.OIDCOnly && HasWebSessionCookies(hdr) {
+			verifiedHdr, verifiedExps, vErr := e.verifyWebCookiesAfterSync(wc, acc, mc, exps, hdr, logFn)
 			wc.Close()
 			if mc != nil {
-				e.syncMobileClientToAccount(acc, mc)
 				mc.Close()
 			}
+			if vErr != nil {
+				return nil, vErr
+			}
+			if mc != nil {
+				e.syncMobileClientToAccount(acc, mc)
+			}
+			acc.Cookies = verifiedHdr
+			if ej := ExportCookiesExpJSON(verifiedExps); ej != "" {
+				acc.CookiesExpJSON = ej
+			}
+			if acc.AccountIDMeta == "" && wc.AccountID != "" {
+				acc.AccountIDMeta = wc.AccountID
+			}
+			_, _ = e.Store.UpsertAccount(acc)
+			e.log(logFn, "[Web-Cookies] [批量OIDC免密] 账号 %s 已有可用 hatch_sess (IP=%s, 长度=%dB)", acc.Email, ipInfo.IP, len(verifiedHdr))
+			return acc, nil
+		}
+
+		if opts.SilentOnly {
 			if HasWebSessionCookies(hdr) {
-				acc.Cookies = hdr
-				if ej := ExportCookiesExpJSON(exps); ej != "" {
+				verifiedHdr, verifiedExps, vErr := e.verifyWebCookiesAfterSync(wc, acc, mc, exps, hdr, logFn)
+				wc.Close()
+				if mc != nil {
+					mc.Close()
+				}
+				if vErr != nil {
+					return nil, vErr
+				}
+				if mc != nil {
+					e.syncMobileClientToAccount(acc, mc)
+				}
+				acc.Cookies = verifiedHdr
+				if ej := ExportCookiesExpJSON(verifiedExps); ej != "" {
 					acc.CookiesExpJSON = ej
 				}
 				if acc.AccountIDMeta == "" && wc.AccountID != "" {
 					acc.AccountIDMeta = wc.AccountID
 				}
 				_, _ = e.Store.UpsertAccount(acc)
-				e.log(logFn, "[Web-Cookies] [免登续签] 账号 %s 成功刷新 hatch_sess (IP=%s, 长度=%dB)", acc.Email, ipInfo.IP, len(hdr))
+				e.log(logFn, "[Web-Cookies] [免登续签] 账号 %s 成功刷新 hatch_sess (IP=%s, 长度=%dB)", acc.Email, ipInfo.IP, len(verifiedHdr))
 				return acc, nil
+			}
+			wc.Close()
+			if mc != nil {
+				e.syncMobileClientToAccount(acc, mc)
+				mc.Close()
 			}
 			return nil, fmt.Errorf("账号 %s Web 会话与 One-Tap 均已失效，免登续签未拿到 hatch_sess，需使用「Web重登取CK」重新登录", acc.Email)
 		}
@@ -4456,6 +4857,39 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 					mc.Close()
 				}
 				continue
+			}
+			// 1.5) Try passwordless Windows desktop OIDC PKCE bridge (frl_access_token -> hatch_sess)
+			// before falling back to OTP / password + 2FA Web re-login.
+			if mc != nil && strings.TrimSpace(mc.FRLAccessToken) != "" {
+				oidcHdr, oidcExps, authErr, oErr := wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+				if oErr != nil && authErr {
+					if ref, _, hErr := mc.EnsureFreshMobileSession(nil); ref && hErr == nil && strings.TrimSpace(mc.FRLAccessToken) != "" {
+						oidcHdr, oidcExps, _, oErr = wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+					}
+				}
+				if oErr == nil && HasWebSessionCookies(oidcHdr) {
+					exps = mergeCookieExpiryMaps(exps, oidcExps)
+					verifiedHdr, verifiedExps, vErr := e.verifyWebCookiesAfterSync(wc, acc, mc, exps, oidcHdr, logFn)
+					wc.Close()
+					mc.Close()
+					if vErr != nil {
+						return nil, vErr
+					}
+					acc.Cookies = verifiedHdr
+					if ej := ExportCookiesExpJSON(verifiedExps); ej != "" {
+						acc.CookiesExpJSON = ej
+					}
+					if acc.AccountIDMeta == "" && wc.AccountID != "" {
+						acc.AccountIDMeta = wc.AccountID
+					}
+					e.syncMobileClientToAccount(acc, mc)
+					_, _ = e.Store.UpsertAccount(acc)
+					e.log(logFn, "[Web-Cookies] [OIDC免密换CK] 账号 %s 已通过 frl_access_token 免密换取 hatch_sess (IP=%s, 长度=%dB)", acc.Email, ipInfo.IP, len(verifiedHdr))
+					return acc, nil
+				}
+				if oErr != nil {
+					e.log(logFn, "[Web-Cookies] [OIDC免密换CK] 账号 %s 跳过回退传统登录: %v", acc.Email, oErr)
+				}
 			}
 			_, _ = wc.ConsentStatus()
 			if _, rErr := wc.Restart(); rErr != nil {
@@ -4608,33 +5042,36 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 			}
 		}
 
-		// 3) Call /api/session to harvest 48h hatch_vml cookie expiry & workspace vm_id
-		if sc, sm, sErr := wc.SessionStatus(); sErr == nil && sc == 200 && sm != nil {
-			if acc.VMID == "" {
-				if vid := extractVMID(sm); vid != "" {
-					acc.VMID = vid
-				}
-			}
-		}
+		// 3) Validate /api/session == 200 + auth/check (checkWebSessionStatus) before persisting cookies
 		hdr, freshExps := wc.ExportCookiesWithExpiry()
 		exps = mergeCookieExpiryMaps(exps, freshExps)
-
-		wc.Close()
-		if mc != nil {
-			e.syncMobileClientToAccount(acc, mc)
-			mc.Close()
-		}
 		if HasWebSessionCookies(hdr) {
-			acc.Cookies = hdr
-			if ej := ExportCookiesExpJSON(exps); ej != "" {
+			verifiedHdr, verifiedExps, vErr := e.verifyWebCookiesAfterSync(wc, acc, mc, exps, hdr, logFn)
+			wc.Close()
+			if mc != nil {
+				mc.Close()
+			}
+			if vErr != nil {
+				return nil, vErr
+			}
+			if mc != nil {
+				e.syncMobileClientToAccount(acc, mc)
+			}
+			acc.Cookies = verifiedHdr
+			if ej := ExportCookiesExpJSON(verifiedExps); ej != "" {
 				acc.CookiesExpJSON = ej
 			}
 			if acc.AccountIDMeta == "" && wc.AccountID != "" {
 				acc.AccountIDMeta = wc.AccountID
 			}
 			_, _ = e.Store.UpsertAccount(acc)
-			e.log(logFn, "[Web-Cookies] 账号 %s 已成功同步导出 hatch_sess (IP=%s, 长度=%dB)", acc.Email, ipInfo.IP, len(hdr))
+			e.log(logFn, "[Web-Cookies] 账号 %s 已成功同步导出 hatch_sess (IP=%s, 长度=%dB)", acc.Email, ipInfo.IP, len(verifiedHdr))
 			return acc, nil
+		}
+		wc.Close()
+		if mc != nil {
+			e.syncMobileClientToAccount(acc, mc)
+			mc.Close()
 		}
 		lastErr = fmt.Errorf("Web 登录后仍未下发 hatch_sess Cookie (出口IP=%s)", ipInfo.IP)
 		break
@@ -4643,6 +5080,62 @@ func (e *Engine) SyncWebCookiesWithOptions(ctx context.Context, accID int64, opt
 		return nil, lastErr
 	}
 	return nil, fmt.Errorf("换取 Web-Cookies 未拿到 hatch_sess，请检查代理节点状态")
+}
+
+// verifyWebCookiesAfterSync validates a freshly acquired or reused hatch_sess cookie against both
+// /api/session (requiring HTTP 200) and checkWebSessionStatus (/api/auth/check).
+// Hits on checkpointRequired / HTTP 401 / HTTP 403 fail the sync and mark the account dead_checkpoint
+// (or dead_age_verification when applicable) without persisting the invalid cookies.
+func (e *Engine) verifyWebCookiesAfterSync(wc *Client, acc *store.AccountRecord, mc *StefiMobileClient, exps map[string]int64, hdr string, logFn func(string)) (string, map[string]int64, error) {
+	sc, sm, sErr := wc.SessionStatus()
+	if sErr != nil {
+		return "", exps, fmt.Errorf("账号 %s 换取到 hatch_sess (%dB) 但 /api/session 复检网络异常: %w", acc.Email, len(hdr), sErr)
+	}
+	if sc == 401 || sc == 403 {
+		cls := ClassifyRegisteredAccount(false, false, "", "checkpointRequired", fmt.Sprintf("/api/session HTTP %d", sc), false, "", "")
+		if sc == 401 {
+			cls = ClassifyRegisteredAccount(false, false, "", "session_invalid", "/api/session HTTP 401", false, "", "")
+		}
+		acc.Status = cls.Status
+		acc.StatusDetail = fmt.Sprintf("[WEB-换CK复检] %s", cls.Label)
+		acc.StatusTag = cls.Tag
+		acc.KeepaliveEnabled = false
+		acc.KeepaliveStatus = "stopped_dead"
+		acc.KeepaliveNote = fmt.Sprintf("换取CK后复检命中 /api/session HTTP %d (%s)，已停止保活", sc, cls.Label)
+		e.syncMobileClientToAccount(acc, mc)
+		_, _ = e.Store.UpsertAccount(acc)
+		e.log(logFn, "[Web-Cookies] [换后复检拦截] #%d %s /api/session HTTP %d -> %s (%s)", acc.ID, acc.Email, sc, cls.Status, cls.Label)
+		return "", exps, fmt.Errorf("账号 %s 换取到 hatch_sess (%dB) 但 /api/session 返回 HTTP %d，已更新为 %s", acc.Email, len(hdr), sc, cls.Status)
+	}
+	if sc != 200 {
+		return "", exps, fmt.Errorf("账号 %s 换取到 hatch_sess (%dB) 但 /api/session 返回非 200 状态 (HTTP %d)，未确认有效", acc.Email, len(hdr), sc)
+	}
+	if acc.VMID == "" && sm != nil {
+		if vid := extractVMID(sm); vid != "" {
+			acc.VMID = vid
+		}
+	}
+	if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
+		hdr = freshHdr
+		exps = mergeCookieExpiryMaps(exps, freshExps)
+	}
+	cls, netRetry := e.checkWebSessionStatus(wc, logFn)
+	if netRetry {
+		return "", exps, fmt.Errorf("账号 %s 换取到 hatch_sess (%dB) 但 auth/check 复检临时异常，未确认有效", acc.Email, len(hdr))
+	}
+	if cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification {
+		acc.Status = cls.Status
+		acc.StatusDetail = fmt.Sprintf("[WEB-换CK复检] %s", cls.Label)
+		acc.StatusTag = cls.Tag
+		acc.KeepaliveEnabled = false
+		acc.KeepaliveStatus = "stopped_dead"
+		acc.KeepaliveNote = fmt.Sprintf("换取CK后复检确认死号 (%s)，已停止保活", cls.Label)
+		e.syncMobileClientToAccount(acc, mc)
+		_, _ = e.Store.UpsertAccount(acc)
+		e.log(logFn, "[Web-Cookies] [换后复检拦截] #%d %s auth/check -> %s (%s)", acc.ID, acc.Email, cls.Status, cls.Label)
+		return "", exps, fmt.Errorf("账号 %s 换取到 hatch_sess (%dB) 但复检失败 (%s)，已更新为 %s", acc.Email, len(hdr), cls.Label, cls.Status)
+	}
+	return hdr, exps, nil
 }
 
 // SyncMobileOptions configures proxy strictness for SyncMobileSession.

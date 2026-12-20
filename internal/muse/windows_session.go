@@ -1,0 +1,682 @@
+package muse
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+
+	http "github.com/bogdanfinn/fhttp"
+	"muse-go/internal/store"
+)
+
+const (
+	// Reversed verbatim from official Windows Muse 6.36.100.0 (Muse.Auth.dll / Muse.Core.dll).
+	MetaConfigEndpointURL = "https://api.meta.ai/metaconfig/metaconfig"
+	GatewayNodeAppID      = "1831149514895559"
+	nodeServiceDaemon     = uint32(0) // Meta.TigonNoise.TnService.Daemon = 0
+	defaultNodeDwellSec   = 12
+)
+
+// nativeMetaConfigParams merges the 28 native Muse.Auth params, 80 unitType=2 Embed/hatch/metaconfig.json params,
+// and 24 observed hatch_windows switches (129 unique params across 12 namespaces).
+var nativeMetaConfigParams = []string{
+	"endo_rollout:alpha_takeover_download_url",
+	"endo_rollout:alpha_takeover_enabled",
+	"endo_rollout:alpha_takeover_snooze_hours",
+	"endo_rollout:auth_token_refresh_enabled",
+	"endo_rollout:browser_node_enabled",
+	"endo_rollout:chrome_extension_upsell_auto_show_cooldown_hours",
+	"endo_rollout:chrome_extension_upsell_auto_show_enabled",
+	"endo_rollout:chrome_extension_upsell_auto_show_max_count",
+	"endo_rollout:chrome_extension_upsell_enabled",
+	"endo_rollout:is_internal_build_available",
+	"endo_rollout:native_spaces_enabled",
+	"endo_voice:voice_entrypoint_variant",
+	"hatch_config:hatch_big_boy_models",
+	"hatch_desktop:attestation_enforce_mode",
+	"hatch_desktop:delete_svm_during_cvm_upgrade",
+	"hatch_desktop:enable_device_approval_binding",
+	"hatch_desktop:enable_dictation_traditional_chinese",
+	"hatch_desktop:endo_blocked_apps_enabled",
+	"hatch_desktop:endo_chrome_extension_browser_enabled",
+	"hatch_desktop:endo_chrome_extension_install_url",
+	"hatch_desktop:presence_requires_muse_engagement",
+	"hatch_desktop:show_subscription_usage_on_cvm",
+	"hatch_desktop:show_whatsapp_on_cvm",
+	"hatch_desktop:vm_recovery_screen_enabled",
+	"hatch_desktop:vm_recovery_server_tier_enabled",
+	"hatch_gtm:hatch_us_pjs",
+	"hatch_gtm:invite_enabled",
+	"hatch_gtm:redeem_invite_enabled",
+	"hatch_ios:enable_passkey_chat_upsell",
+	"hatch_ios:enable_passkey_connector_upsell",
+	"hatch_ios:enable_passkey_login_upsell",
+	"hatch_ios:enable_passkey_registration_upsell",
+	"hatch_link:sandbox_subscription_real_device_orders",
+	"hatch_web:chat_cache_warmup_enabled",
+	"hatch_web:chrome_extension_setup_hint_enabled",
+	"hatch_web:chrome_extension_upsell_auto_open_enabled",
+	"hatch_web:chrome_extension_upsell_enabled",
+	"hatch_web:chrome_extension_upsell_standalone_card_enabled",
+	"hatch_web:cvm_hard_replacement_enabled",
+	"hatch_web:cvm_upgrade_downgrade_migrate_option_enabled",
+	"hatch_web:delete_svm_during_cvm_upgrade",
+	"hatch_web:ecto1_is_employee",
+	"hatch_web:ecto1_redteaming",
+	"hatch_web:enable_dictation_asr_streaming",
+	"hatch_web:enable_idea_color_icons",
+	"hatch_web:enable_meta_pay_on_hatch",
+	"hatch_web:enable_surveys",
+	"hatch_web:hatch_alternate_auth_method_credentials",
+	"hatch_web:hatch_browser_cookie_clear",
+	"hatch_web:hatch_channel_messenger_enabled",
+	"hatch_web:hatch_channel_telegram_enabled",
+	"hatch_web:hatch_channel_texting_enabled",
+	"hatch_web:hatch_channel_whatsapp_enabled",
+	"hatch_web:hatch_eu_pjs",
+	"hatch_web:hatch_feed_infinite_scroll_enabled_gk",
+	"hatch_web:hatch_link_enabled",
+	"hatch_web:hatch_login_provider_support",
+	"hatch_web:hatch_macos_download_link_gating",
+	"hatch_web:hatch_meeting_bot_enabled",
+	"hatch_web:hatch_multi_login_support",
+	"hatch_web:hatch_pdp_save_button",
+	"hatch_web:hatch_place_save_button",
+	"hatch_web:hatch_public_rollout_united_kingdom",
+	"hatch_web:hatch_reset_vm",
+	"hatch_web:hatch_scheduled_task_usage",
+	"hatch_web:hatch_share_link",
+	"hatch_web:hatch_subscription_enabled",
+	"hatch_web:hatch_voice_announcement_body_variant",
+	"hatch_web:hatch_voice_announcement_enabled",
+	"hatch_web:hatch_voice_announcement_flow",
+	"hatch_web:hatch_voice_announcement_variant",
+	"hatch_web:hatch_voice_avatar_switching_enabled",
+	"hatch_web:hatch_voice_design_enabled",
+	"hatch_web:hatch_voice_embodiment_enabled",
+	"hatch_web:hatch_voice_feat",
+	"hatch_web:hatch_voice_id",
+	"hatch_web:hatch_wallet_preapproved_purchases",
+	"hatch_web:hatch_web_cvm",
+	"hatch_web:hatch_whitehat_cohort",
+	"hatch_web:home_device_help_url",
+	"hatch_web:home_link_claim_enabled",
+	"hatch_web:ios_app_store_uri",
+	"hatch_web:is_debug_build",
+	"hatch_web:is_tool_mocking_enabled_for_hatch",
+	"hatch_web:map_political_view",
+	"hatch_web:map_vector_style_dark",
+	"hatch_web:map_vector_style_grayscale",
+	"hatch_web:map_vector_style_light",
+	"hatch_web:muse_shopping_tryon_eligibility_in_pdp_enable",
+	"hatch_web:network_privacy_url",
+	"hatch_web:presence_requires_recent_input",
+	"hatch_web:ptt_skip_certs_verification_by_payment_env",
+	"hatch_web:share_music_metadata",
+	"hatch_web:show_whatsapp_on_cvm",
+	"hatch_web:spaces_copy_template",
+	"hatch_web:spaces_enabled",
+	"hatch_web:subs_employee_hatch_lower_price",
+	"hatch_web:texting_apple_business_id",
+	"hatch_web:texting_provider",
+	"hatch_web:voice_entrypoint_variant",
+	"hatch_web:whatsapp_settings_learn_more_url",
+	"hatch_web_media:editing_lightbox_enabled",
+	"hatch_web_media:lightbox_comment_enabled",
+	"hatch_windows:aa_check",
+	"hatch_windows:disable_agent_cursor",
+	"hatch_windows:disable_dictation",
+	"hatch_windows:disable_dictation_streaming",
+	"hatch_windows:disable_external_dictation_zdr",
+	"hatch_windows:disable_voice_calls",
+	"hatch_windows:embed_chunks_on_request",
+	"hatch_windows:enable_camera",
+	"hatch_windows:enable_computer_control",
+	"hatch_windows:enable_contained_files",
+	"hatch_windows:enable_cvm",
+	"hatch_windows:enable_files_read",
+	"hatch_windows:enable_files_write",
+	"hatch_windows:enable_location",
+	"hatch_windows:enable_notify",
+	"hatch_windows:enable_voice_embodiment",
+	"hatch_windows:enable_window_list",
+	"hatch_windows:endo_block_files_commands",
+	"hatch_windows:endo_enable_screen_recording",
+	"hatch_windows:is_internal_build_available",
+	"hatch_windows:minimum_version",
+	"hatch_windows:node_enabled",
+	"hatch_windows:voyager_dictation_model",
+	"hatch_windows:voyager_dictation_ogg_opus",
+	"mwa_help_and_support:hatch_support_web_april_launch",
+	"silverstone_ios_lobster:experimental_vllm_proxy_api_key",
+}
+
+// DeriveWindowsNodeID mirrors Muse.Core.Node.NodeIdentity.Derive:
+// lowercase_hex(SHA256("muse-windows-node-id:" + seed)) formatted as UUID 8-4-4-4-12.
+func DeriveWindowsNodeID(seed string) string {
+	s := strings.TrimSpace(seed)
+	if s == "" {
+		s = "default"
+	}
+	sum := sha256.Sum256([]byte("muse-windows-node-id:" + s))
+	h := hex.EncodeToString(sum[:])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
+}
+
+// ResolveOrCreateNodeID returns a stable, unique per-account node_id persisted in acc.DeviceInfoJSON.
+func ResolveOrCreateNodeID(acc *store.AccountRecord, mc *StefiMobileClient) string {
+	var dp *DeviceProfile
+	if acc != nil && strings.TrimSpace(acc.DeviceInfoJSON) != "" {
+		if parsed, err := ParseDeviceProfile(acc.DeviceInfoJSON); err == nil && parsed != nil {
+			dp = parsed
+			if id := strings.TrimSpace(dp.NodeID); id != "" {
+				return id
+			}
+		}
+	}
+	seed := ""
+	if mc != nil {
+		seed = firstNonEmptyStr(mc.DeviceID, mc.AbraUserID, mc.FRLAccountID, mc.AccountID)
+	}
+	if seed == "" && dp != nil {
+		seed = strings.TrimSpace(dp.DeviceID)
+	}
+	if seed == "" && acc != nil {
+		seed = firstNonEmptyStr(acc.AccountIDMeta, acc.Email, fmt.Sprintf("acct-%d", acc.ID))
+	}
+	nodeID := DeriveWindowsNodeID(seed)
+	if acc != nil && dp != nil {
+		dp.NodeID = nodeID
+		if raw, err := json.Marshal(dp); err == nil {
+			acc.DeviceInfoJSON = string(raw)
+		}
+	}
+	return nodeID
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// BuildMetaConfigQueries matches Muse.Auth.MobileConfigPayload.BuildQueries verbatim:
+// sorted array of "config_name:param1:param2:..." strings.
+func BuildMetaConfigQueries() []string {
+	groups := make(map[string]map[string]struct{}, 8)
+	for _, full := range nativeMetaConfigParams {
+		cfg, param, ok := strings.Cut(full, ":")
+		if !ok || cfg == "" || param == "" {
+			continue
+		}
+		if groups[cfg] == nil {
+			groups[cfg] = map[string]struct{}{}
+		}
+		groups[cfg][param] = struct{}{}
+	}
+	cfgs := make([]string, 0, len(groups))
+	for cfg := range groups {
+		cfgs = append(cfgs, cfg)
+	}
+	sort.Strings(cfgs)
+	out := make([]string, 0, len(cfgs))
+	for _, cfg := range cfgs {
+		params := make([]string, 0, len(groups[cfg]))
+		for p := range groups[cfg] {
+			params = append(params, p)
+		}
+		sort.Strings(params)
+		parts := make([]string, 0, 1+len(params))
+		parts = append(parts, cfg)
+		parts = append(parts, params...)
+		out = append(out, strings.Join(parts, ":"))
+	}
+	return out
+}
+
+// MetaConfigResult summarizes a MetaConfig fetch.
+type MetaConfigResult struct {
+	OK          bool   `json:"ok"`
+	StatusCode  int    `json:"status_code"`
+	QueryCount  int    `json:"query_count"`
+	ValueCount  int    `json:"value_count"`
+	ErrorDetail string `json:"error,omitempty"`
+	DurationMs  int64  `json:"duration_ms"`
+}
+
+// FetchMetaConfig sends POST https://api.meta.ai/metaconfig/metaconfig over the client's exact proxy & TLS profile.
+func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverride string) *MetaConfigResult {
+	t0 := time.Now()
+	res := &MetaConfigResult{}
+	if mc == nil || mc.Bundle == nil || mc.Bundle.Client == nil {
+		res.ErrorDetail = "client_unavailable"
+		return res
+	}
+	token := strings.TrimSpace(mc.AccessToken)
+	if token == "" {
+		res.ErrorDetail = "abra_token_missing"
+		return res
+	}
+	queries := BuildMetaConfigQueries()
+	res.QueryCount = len(queries)
+	bodyBytes, err := json.Marshal(map[string]any{
+		"fetch_type": "ASYNC_FULL",
+		"queries":    queries,
+		"unit_type":  2,
+	})
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	target := strings.TrimSpace(endpointOverride)
+	if target == "" {
+		target = MetaConfigEndpointURL
+	}
+	reqCtx := ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(bodyBytes))
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	ua := strings.TrimSpace(mc.UserAgent)
+	if ua == "" {
+		ua = BuildWindowsUserAgent(mc.Lang, mc.windowsOS)
+	}
+	req.Header.Set("User-Agent", ua)
+
+	resp, err := mc.Bundle.Client.Do(req)
+	res.DurationMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	res.StatusCode = resp.StatusCode
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(raw))
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		res.ErrorDetail = fmt.Sprintf("HTTP %d %s", resp.StatusCode, msg)
+		return res
+	}
+	var parsed struct {
+		Configs map[string]struct {
+			Fields []json.RawMessage `json:"fields"`
+		} `json:"configs"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		res.ErrorDetail = "invalid_json"
+		return res
+	}
+	valCnt := 0
+	for _, cfg := range parsed.Configs {
+		valCnt += len(cfg.Fields)
+	}
+	res.ValueCount = valCnt
+	res.OK = true
+	return res
+}
+
+// NodeSessionOptions configures a simulated Windows Muse desktop open-and-close Node session.
+type NodeSessionOptions struct {
+	DwellDuration     time.Duration
+	Platform          string // default "windows"
+	AppVersion        string // default WindowsBuildVersion ("6.36.100.0")
+	DisplayName       string // default "Windows PC"
+	SendRuntimeState  bool   // default true
+	SkipMetaConfig    bool
+	MetaConfigURL     string // test override
+	GatewayAuthToken  string // optional bearer token for Node RPC headers
+	LogFn             func(string)
+}
+
+// NodeSessionResult captures structured diagnostics for a Windows Node session lifecycle.
+type NodeSessionResult struct {
+	OK                 bool              `json:"ok"`
+	NodeID             string            `json:"node_id"`
+	VMID               string            `json:"vm_id,omitempty"`
+	WSOK               bool              `json:"ws_ok"`
+	StreamOpen         bool              `json:"stream_open"`
+	StreamStatus       int               `json:"stream_status,omitempty"`
+	Registered         bool              `json:"registered"`
+	RegisterStatus     int               `json:"register_status,omitempty"`
+	DaemonCapabilities []string          `json:"daemon_capabilities,omitempty"`
+	RejectedIDs        []string          `json:"rejected_ids,omitempty"`
+	PingStatus         int               `json:"ping_status,omitempty"`
+	PingResponse       string            `json:"ping_response,omitempty"`
+	Presence           string            `json:"presence,omitempty"`
+	RuntimeStateStatus int               `json:"runtime_state_status,omitempty"`
+	RuntimeStateOK     bool              `json:"runtime_state_ok,omitempty"`
+	RuntimeStateResp   string            `json:"runtime_state_response,omitempty"`
+	MetaConfig         *MetaConfigResult `json:"metaconfig,omitempty"`
+	DwellMs            int64             `json:"dwell_ms"`
+	TotalMs            int64             `json:"total_ms"`
+	Error              string            `json:"error,omitempty"`
+}
+
+func nodeRPCHeaders(authToken string) []NoiseHeader {
+	hdrs := []NoiseHeader{
+		{Name: "content-type", Value: "application/json"},
+		{Name: "x-app-id", Value: GatewayNodeAppID},
+		{Name: "accept", Value: "application/json"},
+	}
+	if tok := strings.TrimSpace(authToken); tok != "" {
+		hdrs = append(hdrs, NoiseHeader{Name: "authorization", Value: "Bearer " + tok})
+	}
+	return hdrs
+}
+
+func buildRegisterCapabilitiesPayload(nodeID, platform, displayName, version string) []byte {
+	if strings.TrimSpace(platform) == "" {
+		platform = "windows"
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = "Windows PC"
+	}
+	if strings.TrimSpace(version) == "" {
+		version = WindowsBuildVersion
+	}
+	body := map[string]any{
+		"client_id":    nodeID,
+		"platform":     platform,
+		"display_name": displayName,
+		"version":      version,
+		"device_metadata": map[string]any{
+			"device_family":       "PC",
+			"model_id":            "PC",
+			"is_wakeup_supported": false,
+			"delivery_app":        "hatch",
+		},
+		"enabled_permissions": []string{},
+		"capabilities":        []string{},
+		"data_sources":        []string{},
+		"device_commands":     []any{},
+		"hatch_app_commands":  []any{},
+	}
+	raw, _ := json.Marshal(body)
+	return raw
+}
+
+func parseNoiseRPCEnvelope(raw []byte) (ok bool, result map[string]any, errMsg string) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false, nil, "empty_response"
+	}
+	var env map[string]any
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return false, nil, "unparseable"
+	}
+	if b, exists := env["ok"].(bool); exists {
+		ok = b
+	} else {
+		ok = true
+	}
+	if res, exists := env["result"].(map[string]any); exists {
+		result = res
+	} else {
+		result = env
+	}
+	if !ok {
+		if em, exists := env["error"].(map[string]any); exists {
+			code := strings.TrimSpace(fmt.Sprintf("%v", em["code"]))
+			msg := strings.TrimSpace(fmt.Sprintf("%v", em["message"]))
+			if code == "<nil>" {
+				code = ""
+			}
+			if msg == "<nil>" {
+				msg = ""
+			}
+			errMsg = strings.TrimSpace(code + ": " + msg)
+		} else if ems, exists := env["error"].(string); exists {
+			errMsg = ems
+		}
+	}
+	return ok, result, errMsg
+}
+
+func extractStringSlice(v any) []string {
+	arr, ok := v.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, it := range arr {
+		if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+// RunWindowsNodeSession runs the exact official Windows Muse 6.36.100.0 Noise Node startup lifecycle
+// over an already-connected NoiseGatewayClient (TnService.Daemon = 0, x-app-id = 1831149514895559):
+//  1. POST /chat/subscribe (keeps stream open in background until dwell ends)
+//  2. POST /client/register-capabilities (node_id + platform="windows" + device_metadata)
+//  3. POST /api/ping (reads presence: active/away)
+//  4. Optional POST /client/runtime-state (app_visibility="shown")
+//  5. Dwell for opts.DwellDuration, then gracefully close stream and gateway.
+func RunWindowsNodeSession(ctx context.Context, gw *NoiseGatewayClient, nodeID string, opts NodeSessionOptions) *NodeSessionResult {
+	t0 := time.Now()
+	res := &NodeSessionResult{
+		NodeID: nodeID,
+		WSOK:   gw != nil,
+	}
+	if gw == nil {
+		res.Error = "gateway_nil"
+		res.TotalMs = time.Since(t0).Milliseconds()
+		return res
+	}
+	defer func() {
+		_ = gw.Close()
+		res.TotalMs = time.Since(t0).Milliseconds()
+	}()
+
+	logf := func(format string, args ...any) {
+		if opts.LogFn != nil {
+			opts.LogFn(fmt.Sprintf(format, args...))
+		}
+	}
+	rpcHdrs := nodeRPCHeaders(opts.GatewayAuthToken)
+
+	// 1. Open /chat/subscribe stream in background and wait briefly for response head.
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	headCh := make(chan int, 1)
+	go func() {
+		sc, _, _ := gw.DoHTTPStreamWithHead(streamCtx, nodeServiceDaemon, "POST", "/chat/subscribe", rpcHdrs, []byte("{}"), func(status int, _ []NoiseHeader) {
+			select {
+			case headCh <- status:
+			default:
+			}
+		}, func(_ []byte) error {
+			return nil
+		})
+		select {
+		case headCh <- sc:
+		default:
+		}
+	}()
+
+	select {
+	case sc := <-headCh:
+		res.StreamStatus = sc
+		if sc >= 200 && sc < 300 {
+			res.StreamOpen = true
+			logf("[Node] stream open (HTTP %d)", sc)
+		} else {
+			logf("[Node] stream subscribe returned HTTP %d", sc)
+		}
+	case <-time.After(5 * time.Second):
+		logf("[Node] stream subscribe head wait timed out (continuing)")
+	case <-ctx.Done():
+		res.Error = ctx.Err().Error()
+		return res
+	}
+
+	// 2. Register node capabilities
+	regPayload := buildRegisterCapabilitiesPayload(nodeID, opts.Platform, opts.DisplayName, opts.AppVersion)
+	regCtx, regCancel := context.WithTimeout(ctx, 12*time.Second)
+	regCode, _, regBody, regErr := gw.DoHTTPWithService(regCtx, nodeServiceDaemon, "POST", "/client/register-capabilities", rpcHdrs, regPayload)
+	regCancel()
+	res.RegisterStatus = regCode
+	if regErr != nil {
+		logf("[Node] register-capabilities error: %v", regErr)
+		res.Error = fmt.Sprintf("register_capabilities: %v", regErr)
+	} else if regCode >= 200 && regCode < 300 {
+		ok, parsed, errMsg := parseNoiseRPCEnvelope(regBody)
+		if ok {
+			res.Registered = true
+			res.DaemonCapabilities = extractStringSlice(parsed["capabilities"])
+			res.RejectedIDs = extractStringSlice(parsed["rejected_ids"])
+			logf("[Node] registered %s (HTTP %d, daemon_caps=%d)", nodeID, regCode, len(res.DaemonCapabilities))
+		} else {
+			res.Error = "register_rejected: " + errMsg
+			logf("[Node] register-capabilities rejected: %s", errMsg)
+		}
+	} else {
+		res.Error = fmt.Sprintf("register_http_%d", regCode)
+		logf("[Node] register-capabilities HTTP %d", regCode)
+	}
+
+	// 3. Heartbeat /api/ping -> official client sends {"presence":"active"|"away"} in REQUEST body.
+	sentPresence := "active"
+	pingBodyReq, _ := json.Marshal(map[string]any{"presence": sentPresence})
+	pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
+	pingCode, _, pingBody, pingErr := gw.DoHTTPWithService(pingCtx, nodeServiceDaemon, "POST", "/api/ping", rpcHdrs, pingBodyReq)
+	pingCancel()
+	res.PingStatus = pingCode
+	if pingErr != nil {
+		logf("[Node] connection.ping error: %v", pingErr)
+		if res.Error == "" {
+			res.Error = fmt.Sprintf("ping: %v", pingErr)
+		}
+	} else {
+		pStr := strings.TrimSpace(string(pingBody))
+		if len(pStr) > 200 {
+			pStr = pStr[:200]
+		}
+		res.PingResponse = pStr
+		if pingCode >= 200 && pingCode < 300 {
+			ok, parsed, _ := parseNoiseRPCEnvelope(pingBody)
+			if ok {
+				res.Presence = sentPresence
+				if p, has := parsed["presence"].(string); has && strings.TrimSpace(p) != "" {
+					res.Presence = strings.TrimSpace(p)
+				}
+			}
+			logf("[Node] connection.ping HTTP %d presence=%s resp=%s", pingCode, firstNonEmptyStr(res.Presence, "-"), firstNonEmptyStr(pStr, "{}"))
+		} else {
+			logf("[Node] connection.ping HTTP %d resp=%s", pingCode, pStr)
+		}
+	}
+
+	// 4. Optional app_visibility runtime state (BrowserNodeEndpoint.get_AppVisibility => "foreground" | "background").
+	if opts.SendRuntimeState && ctx.Err() == nil {
+		rsCtx, rsCancel := context.WithTimeout(ctx, 8*time.Second)
+		rsCode, _, rsBody, rsErr := gw.DoHTTPWithService(rsCtx, nodeServiceDaemon, "POST", "/client/runtime-state", rpcHdrs, []byte(`{"app_visibility":"foreground"}`))
+		rsCancel()
+		res.RuntimeStateStatus = rsCode
+		rsStr := strings.TrimSpace(string(rsBody))
+		if len(rsStr) > 200 {
+			rsStr = rsStr[:200]
+		}
+		res.RuntimeStateResp = rsStr
+		if rsErr != nil {
+			logf("[Node] runtime-state error: %v", rsErr)
+		} else if rsCode >= 200 && rsCode < 300 {
+			ok, parsed, _ := parseNoiseRPCEnvelope(rsBody)
+			accFlag := true
+			if b, has := parsed["accepted"].(bool); has {
+				accFlag = b
+			}
+			res.RuntimeStateOK = ok && accFlag
+			logf("[Node] runtime-state app_visibility=foreground HTTP %d accepted=%v resp=%s", rsCode, res.RuntimeStateOK, firstNonEmptyStr(rsStr, "{}"))
+		} else {
+			logf("[Node] runtime-state app_visibility=foreground HTTP %d resp=%s", rsCode, rsStr)
+		}
+	}
+
+	// 5. Human-like brief dwell before closing stream + WS
+	dwell := opts.DwellDuration
+	if dwell < 0 {
+		dwell = 0
+	}
+	if dwell > 0 && ctx.Err() == nil {
+		dwStart := time.Now()
+		timer := time.NewTimer(dwell)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+		res.DwellMs = time.Since(dwStart).Milliseconds()
+	}
+
+	cancelStream()
+	res.OK = res.WSOK && (res.Registered || (res.PingStatus >= 200 && res.PingStatus < 300))
+	return res
+}
+
+// ConnectAndRunWindowsNodeSession executes the full returning-desktop lifecycle:
+// optional MetaConfig fetch -> ResolveAndWakeVM -> DialNoiseGateway -> RunWindowsNodeSession.
+func ConnectAndRunWindowsNodeSession(ctx context.Context, mc *StefiMobileClient, acc *store.AccountRecord, proxyURI string, opts NodeSessionOptions) *NodeSessionResult {
+	nodeID := ResolveOrCreateNodeID(acc, mc)
+	res := &NodeSessionResult{NodeID: nodeID}
+	t0 := time.Now()
+
+	if !opts.SkipMetaConfig {
+		mcRes := FetchMetaConfig(ctx, mc, opts.MetaConfigURL)
+		res.MetaConfig = mcRes
+		if opts.LogFn != nil {
+			if mcRes.OK {
+				opts.LogFn(fmt.Sprintf("[MetaConfig] Fetched %d value(s) across %d queries (%dms)", mcRes.ValueCount, mcRes.QueryCount, mcRes.DurationMs))
+			} else {
+				opts.LogFn(fmt.Sprintf("[MetaConfig] 跳过/失败 (%s, %dms)", mcRes.ErrorDetail, mcRes.DurationMs))
+			}
+		}
+	}
+
+	vmInfo, vmErr := ResolveAndWakeVM(ctx, mc)
+	if vmErr != nil {
+		res.Error = fmt.Sprintf("wake_vm: %v", vmErr)
+		res.TotalMs = time.Since(t0).Milliseconds()
+		return res
+	}
+	res.VMID = vmInfo.VMID
+	if acc != nil && vmInfo.VMID != "" && acc.VMID == "" {
+		acc.VMID = vmInfo.VMID
+	}
+
+	gw, gwErr := DialNoiseGateway(ctx, vmInfo.WSURL, vmInfo.AuthToken, mc.UserAgent, proxyURI)
+	if gwErr != nil {
+		res.Error = fmt.Sprintf("dial_gateway: %v", gwErr)
+		res.TotalMs = time.Since(t0).Milliseconds()
+		return res
+	}
+
+	if opts.GatewayAuthToken == "" {
+		opts.GatewayAuthToken = vmInfo.AuthToken
+	}
+	nodeRes := RunWindowsNodeSession(ctx, gw, nodeID, opts)
+	nodeRes.VMID = vmInfo.VMID
+	nodeRes.MetaConfig = res.MetaConfig
+	nodeRes.TotalMs = time.Since(t0).Milliseconds()
+	return nodeRes
+}

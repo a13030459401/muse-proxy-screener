@@ -28,6 +28,7 @@ const (
 	ClientModeWeb       = "web"
 	ClientModeIOS       = "ios"
 	ClientModeIOSSafari = "ios_safari"
+	ClientModeWindows   = "windows"
 
 	StefiAPIBase   = "https://api.muse.ai"
 	StefiHatchBase = "https://hatch-api.meta.ai"
@@ -44,6 +45,13 @@ const (
 	IOSAppVersion  = "19.2.0.33.145"
 	IOSBuildNumber = "1136963031"
 
+	// Aligned with Windows desktop Muse (Muse.Auth.dll v6.36.100.0, EndoForWindows / HatchWindows)
+	WindowsAppName      = "EndoForWindows"
+	WindowsProductName  = "HatchWindows"
+	WindowsAppVersion   = "6.36.100"
+	WindowsBuildVersion = "6.36.100.0"
+	WindowsNativeAppID  = "1741031240327962"
+
 	DefaultMobileTOSVersion = "ntm_create_account:default_v1_meta_account_v3+docs_v2"
 )
 
@@ -53,6 +61,17 @@ type androidDeviceSpec struct {
 
 type iosDeviceSpec struct {
 	HW, IOSVer, IOSBuild, Scale string
+}
+
+type windowsOSSpec struct {
+	NTVer, OSBuild, Arch, Scale string
+}
+
+var windowsOSProfiles = []windowsOSSpec{
+	{"10.0", "10.0.26100", "Win64; x64", "1"},
+	{"10.0", "10.0.22631", "Win64; x64", "1.25"},
+	{"10.0", "10.0.22621", "Win64; x64", "1.5"},
+	{"10.0", "10.0.19045", "Win64; x64", "1"},
 }
 
 var androidDevices = []androidDeviceSpec{
@@ -84,14 +103,16 @@ var iosSafariViewports = [][2]string{
 	{"440x956", "3"},
 }
 
-// NormalizeClientMode normalizes protocol mode input, defaulting to ios (then android, web, ios_safari).
+// NormalizeClientMode normalizes protocol mode input, defaulting to ios (then android, windows, web, ios_safari).
 func NormalizeClientMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "", "ios", "ios_stefi", "hatch":
 		return ClientModeIOS
 	case "android", "android_stefi", "aura":
 		return ClientModeAndroid
-	case "web", "chrome", "desktop":
+	case "windows", "win", "desktop", "windows_desktop":
+		return ClientModeWindows
+	case "web", "chrome", "desktop_web":
 		return ClientModeWeb
 	case "ios_safari", "safari_ios", "ios_web":
 		return ClientModeIOSSafari
@@ -107,6 +128,8 @@ func ClientModeLabel(mode string) string {
 		return "iOS 原生 (Stefi)"
 	case ClientModeAndroid:
 		return "Android 原生 (Stefi)"
+	case ClientModeWindows:
+		return "Windows 原生 (Stefi)"
 	case ClientModeWeb:
 		return "Web 网页端 (Chrome)"
 	case ClientModeIOSSafari:
@@ -212,6 +235,31 @@ func BuildIOSUserAgent(lang string, dev *iosDeviceSpec) string {
 	)
 }
 
+func BuildWindowsUserAgent(lang string, spec *windowsOSSpec) string {
+	w := windowsOSProfiles[rand.Intn(len(windowsOSProfiles))]
+	if spec != nil {
+		w = *spec
+	}
+	if w.NTVer == "" {
+		w.NTVer = "10.0"
+	}
+	if w.OSBuild == "" {
+		w.OSBuild = "10.0.26100"
+	}
+	if w.Arch == "" {
+		w.Arch = "Win64; x64"
+	}
+	if w.Scale == "" {
+		w.Scale = "1"
+	}
+	return fmt.Sprintf(
+		"%s/%s (Windows NT %s; %s) [FBAN/%s;FBAV/%s;FBBV/%s;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/%s;FBSS/%s;FBCR/;FBID/desktop;FBLC/%s;FBOP/0]",
+		WindowsProductName, WindowsAppVersion, w.NTVer, w.Arch,
+		WindowsAppName, WindowsAppVersion, WindowsBuildVersion,
+		w.OSBuild, w.Scale, localeUnderscore(lang),
+	)
+}
+
 // DeviceProfile locks an account's complete virtual hardware, OS, User-Agent, locale, and TLS fingerprint
 // so every lifecycle step (register, waitlist, recheck, check, redeem, keepalive) reuses the exact same device.
 type DeviceProfile struct {
@@ -227,12 +275,14 @@ type DeviceProfile struct {
 	TLSProfile     string `json:"tls_profile"`
 	DeviceID       string `json:"device_id"`
 	FamilyDeviceID string `json:"family_device_id"`
+	NodeID         string `json:"node_id,omitempty"`
 	AndroidID      string `json:"android_id,omitempty"`
 	ADID           string `json:"adid,omitempty"`
 	IDForAYMH      string `json:"id_for_aymh,omitempty"`
 	Lang           string `json:"lang,omitempty"`
 	AcceptLanguage string `json:"accept_language,omitempty"`
 	Region         string `json:"region,omitempty"`
+	Timezone       string `json:"timezone,omitempty"`
 	UserAgent      string `json:"user_agent"`
 	AndroidMF      string `json:"android_mf,omitempty"`
 	AndroidBD      string `json:"android_bd,omitempty"`
@@ -321,19 +371,22 @@ type StefiMobileClient struct {
 	DisclosureText    string
 	DisclosureVersion string
 
-	androidDev *androidDeviceSpec
-	iosDev     *iosDeviceSpec
-	doHTTPFn   func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) // optional unit-test hook
+	androidDev     *androidDeviceSpec
+	iosDev         *iosDeviceSpec
+	windowsOS      *windowsOSSpec
+	Datr           string
+	ClientTimezone string
+	doHTTPFn       func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) // optional unit-test hook
 }
 
-// NewStefiMobileClient creates an iOS or Android native Stefi protocol client.
+// NewStefiMobileClient creates an iOS, Android, or Windows native Stefi protocol client.
 func NewStefiMobileClient(ctx context.Context, platform, proxyURI, profileName, lang string, timeoutSec int, baseURL string) (*StefiMobileClient, error) {
 	plat := strings.ToLower(strings.TrimSpace(platform))
 	if plat == "" {
 		plat = ClientModeIOS
 	}
-	if plat != ClientModeAndroid && plat != ClientModeIOS {
-		return nil, fmt.Errorf("不支持的移动平台: %q (仅支持 android 或 ios)", platform)
+	if plat != ClientModeAndroid && plat != ClientModeIOS && plat != ClientModeWindows {
+		return nil, fmt.Errorf("不支持的原生平台: %q (仅支持 ios、android 或 windows)", platform)
 	}
 	if timeoutSec <= 0 {
 		timeoutSec = 60
@@ -345,9 +398,12 @@ func NewStefiMobileClient(ctx context.Context, platform, proxyURI, profileName, 
 
 	fp := strings.TrimSpace(profileName)
 	if fp == "" {
-		if plat == ClientModeIOS {
+		switch plat {
+		case ClientModeIOS:
 			fp = "safari260_ios"
-		} else {
+		case ClientModeWindows:
+			fp = "chrome_131"
+		default:
 			fp = "chrome131_android"
 		}
 	}
@@ -389,15 +445,23 @@ func NewStefiMobileClient(ctx context.Context, platform, proxyURI, profileName, 
 		WaterfallID:    uuid.NewString(),
 		TimeoutSec:     timeoutSec,
 		TOSVersion:     DefaultMobileTOSVersion,
+		ClientTimezone: ResolveIPTimezone("", reg, initLang),
 	}
-	if plat == ClientModeIOS {
+	switch plat {
+	case ClientModeIOS:
 		d := iosDevices[rand.Intn(len(iosDevices))]
 		c.iosDev = &d
 		c.UserAgent = BuildIOSUserAgent(initLang, c.iosDev)
 		vp := iosSafariViewports[rand.Intn(len(iosSafariViewports))]
 		c.ViewportWD = vp[0]
 		c.ViewportDPR = vp[1]
-	} else {
+	case ClientModeWindows:
+		w := windowsOSProfiles[rand.Intn(len(windowsOSProfiles))]
+		c.windowsOS = &w
+		c.UserAgent = BuildWindowsUserAgent(initLang, c.windowsOS)
+		c.ViewportWD = "1440x900"
+		c.ViewportDPR = w.Scale
+	default:
 		d := androidDevices[rand.Intn(len(androidDevices))]
 		c.androidDev = &d
 		c.UserAgent = BuildAndroidUserAgent(initLang, c.androidDev)
@@ -440,9 +504,15 @@ func (c *StefiMobileClient) SetLang(lang, region string) {
 	} else {
 		c.Region = regionFromLang(norm)
 	}
-	if c.Platform == ClientModeIOS {
+	if !IsValidIANATimezone(c.ClientTimezone) {
+		c.ClientTimezone = ResolveIPTimezone("", c.Region, norm)
+	}
+	switch c.Platform {
+	case ClientModeIOS:
 		c.UserAgent = BuildIOSUserAgent(norm, c.iosDev)
-	} else {
+	case ClientModeWindows:
+		c.UserAgent = BuildWindowsUserAgent(norm, c.windowsOS)
+	default:
 		c.UserAgent = BuildAndroidUserAgent(norm, c.androidDev)
 	}
 }
@@ -466,7 +536,49 @@ func (c *StefiMobileClient) buildHeaders(auth, jsonBody bool) map[string]string 
 	return c.buildHeadersWithOpts(auth, jsonBody, true, nil)
 }
 
+func (c *StefiMobileClient) SetTimezone(tz string) {
+	if c == nil {
+		return
+	}
+	if s := strings.TrimSpace(tz); s != "" {
+		c.ClientTimezone = s
+	}
+}
+
+func (c *StefiMobileClient) effectiveTimezone() string {
+	if IsValidIANATimezone(c.ClientTimezone) {
+		return strings.TrimSpace(c.ClientTimezone)
+	}
+	return ResolveIPTimezone(c.ClientTimezone, c.Region, c.Lang)
+}
+
 func (c *StefiMobileClient) buildHeadersWithOpts(auth, jsonBody, includeAcceptLanguage bool, extra map[string]string) map[string]string {
+	if c.Platform == ClientModeWindows {
+		h := map[string]string{
+			"Accept":        "application/json",
+			"X-API-Version": "1.0.0",
+			"User-Agent":    c.UserAgent,
+		}
+		if includeAcceptLanguage && c.AcceptLanguage != "" {
+			h["Accept-Language"] = c.AcceptLanguage
+		}
+		if tz := c.effectiveTimezone(); tz != "" {
+			h["X-Hatch-Client-Timezone"] = tz
+		}
+		if jsonBody {
+			h["Content-Type"] = "application/json"
+		}
+		if auth && c.AccessToken != "" {
+			h["Authorization"] = "Bearer " + c.AccessToken
+		}
+		if c.Datr != "" {
+			h["Cookie"] = "datr=" + c.Datr
+		}
+		for k, v := range extra {
+			h[k] = v
+		}
+		return h
+	}
 	httpEngine := "Tigon/MNS"
 	if c.Platform == ClientModeIOS {
 		httpEngine = "Tigon/NSURL"
@@ -491,6 +603,9 @@ func (c *StefiMobileClient) buildHeadersWithOpts(auth, jsonBody, includeAcceptLa
 	if c.Platform == ClientModeIOS && c.Region != "" {
 		h["X-Hatch-Region-Hint"] = c.Region
 	}
+	if tz := c.effectiveTimezone(); tz != "" {
+		h["X-Hatch-Client-Timezone"] = tz
+	}
 	if c.Platform == ClientModeAndroid && c.AndroidID != "" {
 		h["X-ANDROID-ID"] = c.AndroidID
 	}
@@ -510,7 +625,7 @@ func (c *StefiMobileClient) buildHeadersWithOpts(auth, jsonBody, includeAcceptLa
 }
 
 func (c *StefiMobileClient) applyMobileHeaderOrder(req *http.Request) {
-	if req == nil {
+	if req == nil || c.Platform == ClientModeWindows {
 		return
 	}
 	if c.Platform == ClientModeIOS {
@@ -533,6 +648,7 @@ func (c *StefiMobileClient) applyMobileHeaderOrder(req *http.Request) {
 			"x-fb-integrity-machine-id",
 			"x-fb-qpl-join-id",
 			"x-fb-server-cluster",
+			"x-hatch-client-timezone",
 			"x-hatch-region-hint",
 			"x-tigon-is-retry",
 		}
@@ -558,6 +674,7 @@ func (c *StefiMobileClient) applyMobileHeaderOrder(req *http.Request) {
 		"x-fb-integrity-machine-id",
 		"x-fb-qpl-join-id",
 		"x-fb-server-cluster",
+		"x-hatch-client-timezone",
 		"x-tigon-is-retry",
 	}
 }
@@ -685,6 +802,93 @@ func (c *StefiMobileClient) makeErr(step string, r *rawResp) error {
 	}
 }
 
+func isTOSVersionMismatchErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if me, ok := err.(*MuseError); ok {
+		if me.StatusCode == 409 && strings.Contains(strings.ToLower(me.ErrorType+" "+me.Message), "toscontentversionmismatch") {
+			return true
+		}
+		if strings.EqualFold(me.ErrorType, "tosContentVersionMismatch") {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "toscontentversionmismatch")
+}
+
+func isEmailAlreadyInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if me, ok := err.(*MuseError); ok {
+		if strings.EqualFold(me.ErrorType, "emailAlreadyInUse") {
+			return true
+		}
+		low := strings.ToLower(me.ErrorType + " " + me.Message)
+		if strings.Contains(low, "emailalreadyinuse") || strings.Contains(low, "already in use") {
+			return true
+		}
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "emailalreadyinuse") || strings.Contains(low, "already in use")
+}
+
+func extractTOSContentVersion(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	valid := func(v string) string {
+		v = strings.TrimSpace(v)
+		if v == "" || strings.HasPrefix(v, "ntp_welcome:") {
+			return ""
+		}
+		return v
+	}
+	if tos, ok := m["tos"].(map[string]any); ok {
+		if cv := valid(strVal(tos["content_version"])); cv != "" {
+			return cv
+		}
+	}
+	for _, k := range []string{"tos_content_version", "expected_tos_content_version", "current_tos_content_version", "expected_version", "current_version"} {
+		if cv := valid(strVal(m[k])); cv != "" {
+			return cv
+		}
+	}
+	if errObj, ok := m["error"].(map[string]any); ok {
+		if cv := extractTOSContentVersion(errObj); cv != "" {
+			return cv
+		}
+	}
+	return ""
+}
+
+func (c *StefiMobileClient) RefreshTOSVersionFromStart() (string, error) {
+	body := map[string]any{}
+	if c.Platform != ClientModeIOS {
+		body["device_id"] = c.DeviceID
+		body["waterfall_id"] = c.WaterfallID
+	}
+	r, err := c.doReq("POST", "/auth/start", "auth/start(tos_refresh)", false, true, body)
+	if err != nil {
+		return "", err
+	}
+	if r.StatusCode != 200 {
+		return "", c.makeErr("auth/start(tos_refresh)", r)
+	}
+	m := parseJSONMap(r.Body)
+	if cv := extractTOSContentVersion(m); cv != "" {
+		c.TOSVersion = cv
+		return cv, nil
+	}
+	if tos, ok := m["tos"].(map[string]any); ok {
+		if raw := strings.TrimSpace(strVal(tos["content_version"])); raw != "" {
+			return raw, nil
+		}
+	}
+	return c.TOSVersion, nil
+}
+
 func (c *StefiMobileClient) updateTokens(m map[string]any) {
 	if pe, ok := m["password_encryption"].(map[string]any); ok {
 		pub, _ := pe["public_key"].(string)
@@ -699,13 +903,8 @@ func (c *StefiMobileClient) updateTokens(m map[string]any) {
 			c.PasswordEnc = &PasswordEncryption{KeyID: keyID, PublicKey: pub}
 		}
 	}
-	if tos, ok := m["tos"].(map[string]any); ok {
-		if cv, _ := tos["content_version"].(string); cv != "" {
-			cv = strings.TrimSpace(cv)
-			if !strings.HasPrefix(cv, "ntp_welcome:") {
-				c.TOSVersion = cv
-			}
-		}
+	if cv := extractTOSContentVersion(m); cv != "" {
+		c.TOSVersion = cv
 	}
 	if v, _ := m["auth_state"].(string); v != "" {
 		c.AuthState = v
@@ -804,21 +1003,25 @@ func (c *StefiMobileClient) SendOTPWithSource(email, region, registrationSource 
 	contact := strings.TrimSpace(email)
 	c.ContactPoint = contact
 	body := map[string]any{
-		"contact_point":                        contact,
-		"supports_xapp_two_factor_ntp_upsell":  true,
-		"supports_ntp_upsell_account_choice":   true,
+		"contact_point": contact,
 	}
-	if c.Platform == ClientModeIOS {
-		body["supports_meta_two_factor"] = true
+	if c.Platform == ClientModeWindows {
 		body["supported_landing_presentations"] = []string{"standard", "neutral"}
 	} else {
-		body["device_id"] = c.DeviceID
-		body["waterfall_id"] = c.WaterfallID
+		body["supports_xapp_two_factor_ntp_upsell"] = true
+		body["supports_ntp_upsell_account_choice"] = true
+		if c.Platform == ClientModeIOS {
+			body["supports_meta_two_factor"] = true
+			body["supported_landing_presentations"] = []string{"standard", "neutral"}
+		} else {
+			body["device_id"] = c.DeviceID
+			body["waterfall_id"] = c.WaterfallID
+		}
 	}
 	var effRegion string
 	if strings.TrimSpace(region) != "" {
 		effRegion = strings.ToUpper(strings.TrimSpace(region))
-	} else if c.Platform == ClientModeIOS {
+	} else if c.Platform == ClientModeIOS || c.Platform == ClientModeWindows {
 		effRegion = c.Region
 	}
 	if effRegion != "" {
@@ -854,7 +1057,7 @@ func (c *StefiMobileClient) ConfirmOTP(code string) (map[string]any, error) {
 		"supports_reactivation":            true,
 		"supports_inactive_account_labels": true,
 	}
-	if c.Platform == ClientModeIOS {
+	if c.Platform == ClientModeIOS || c.Platform == ClientModeWindows {
 		body["supported_disclosure_presentations"] = []string{"dedicated_prose_screen", "itemized_consent_screen"}
 		body["supported_ntp_upsell_disclosure_presentations"] = []string{"dedicated_prose_screen", "itemized_consent_screen"}
 	} else {
@@ -982,14 +1185,14 @@ func (c *StefiMobileClient) RegisterCompletion(dob, firstName, lastName, tosCont
 		"date_of_birth":       dob,
 		"tos_content_version": ver,
 	}
-	if c.Platform != ClientModeIOS {
+	if c.Platform != ClientModeIOS && c.Platform != ClientModeWindows {
 		body["device_id"] = c.DeviceID
 		body["waterfall_id"] = c.WaterfallID
 	}
 	var effRegion string
 	if strings.TrimSpace(region) != "" {
 		effRegion = strings.ToUpper(strings.TrimSpace(region))
-	} else if c.Platform == ClientModeIOS {
+	} else if c.Platform == ClientModeIOS || c.Platform == ClientModeWindows {
 		effRegion = c.Region
 	}
 	if effRegion != "" {
@@ -1508,6 +1711,17 @@ func (c *StefiMobileClient) JoinCVMWaitlist() (map[string]any, error) {
 	return parseJSONMap(r.Body), nil
 }
 
+func (c *StefiMobileClient) FetchSubscription() (map[string]any, error) {
+	r, err := c.doReq("GET", "/subscription", "subscription", true, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != 200 {
+		return nil, c.makeErr("subscription", r)
+	}
+	return parseJSONMap(r.Body), nil
+}
+
 func (c *StefiMobileClient) FetchVMs() (map[string]any, error) {
 	r, err := c.doReq("GET", "/fetch_vms", "fetch_vms", true, false, nil)
 	if err != nil {
@@ -1604,6 +1818,11 @@ func (c *StefiMobileClient) WakeVM(vmID string) (string, error) {
 }
 
 func (c *StefiMobileClient) Redeem(code string) (bool, string, error) {
+	ok, reason, _, err := c.RedeemWithDetail(code)
+	return ok, reason, err
+}
+
+func (c *StefiMobileClient) RedeemWithDetail(code string) (bool, string, string, error) {
 	body := map[string]any{
 		"code": strings.TrimSpace(code),
 	}
@@ -1612,10 +1831,10 @@ func (c *StefiMobileClient) Redeem(code string) (bool, string, error) {
 	}
 	r, err := c.doReq("POST", "/invite_code/redeem", "invite_code/redeem", true, true, body)
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
 	ok, reason := parseRedeemResponse(r.StatusCode, r.Body)
-	return ok, reason, nil
+	return ok, reason, summarizeRedeemBody(r.StatusCode, r.Body), nil
 }
 
 func (c *StefiMobileClient) ScratchCode() (string, error) {
@@ -1794,7 +2013,7 @@ func deterministicUUID(seed string, upper bool) string {
 // accounts lock onto one permanent virtual device forever.
 func DeterministicDeviceProfile(seed, platform, tlsProfile, lang string) DeviceProfile {
 	plat := strings.ToLower(strings.TrimSpace(platform))
-	if plat != ClientModeAndroid {
+	if plat != ClientModeAndroid && plat != ClientModeWindows {
 		plat = ClientModeIOS
 	}
 	if strings.TrimSpace(seed) == "" {
@@ -1809,6 +2028,32 @@ func DeterministicDeviceProfile(seed, platform, tlsProfile, lang string) DeviceP
 		initLang = "en-US"
 	}
 	fp := strings.TrimSpace(tlsProfile)
+
+	if plat == ClientModeWindows {
+		if fp == "" || strings.Contains(strings.ToLower(fp), "safari") || strings.Contains(strings.ToLower(fp), "android") {
+			fp = "chrome_131"
+		}
+		w := windowsOSProfiles[int(idx1)%len(windowsOSProfiles)]
+		return DeviceProfile{
+			Platform:       ClientModeWindows,
+			Model:          "PC",
+			OSVersion:      w.OSBuild,
+			OSBuild:        w.OSBuild,
+			Scale:          w.Scale,
+			ViewportWD:     "1440x900",
+			ViewportDPR:    w.Scale,
+			AppVersion:     WindowsAppVersion,
+			BuildNumber:    WindowsBuildVersion,
+			TLSProfile:     fp,
+			DeviceID:       deterministicUUID("dev|"+seed, true),
+			FamilyDeviceID: deterministicUUID("fdev|"+seed, true),
+			ADID:           deterministicUUID("adid|"+seed, false),
+			Lang:           initLang,
+			AcceptLanguage: FormatAcceptLanguage(initLang),
+			Region:         regionFromLang(initLang),
+			UserAgent:      BuildWindowsUserAgent(initLang, &w),
+		}
+	}
 
 	if plat == ClientModeAndroid {
 		if fp == "" || strings.Contains(strings.ToLower(fp), "safari") || strings.Contains(strings.ToLower(fp), "ios") {
@@ -1903,11 +2148,17 @@ func DeviceSummary(dp *DeviceProfile) string {
 		parts = append(parts, dp.Model)
 	}
 	if dp.OSVersion != "" {
-		if dp.Platform == ClientModeAndroid {
+		switch dp.Platform {
+		case ClientModeAndroid:
 			parts = append(parts, "Android "+dp.OSVersion)
-		} else {
+		case ClientModeWindows:
+			parts = append(parts, "Windows "+dp.OSVersion)
+		default:
 			parts = append(parts, "iOS "+dp.OSVersion)
 		}
+	}
+	if dp.Timezone != "" {
+		parts = append(parts, dp.Timezone)
 	}
 	if dp.TLSProfile != "" {
 		parts = append(parts, dp.TLSProfile)
@@ -1928,9 +2179,11 @@ func (c *StefiMobileClient) ExportDeviceProfile() DeviceProfile {
 		Lang:           c.Lang,
 		AcceptLanguage: c.AcceptLanguage,
 		Region:         c.Region,
+		Timezone:       c.effectiveTimezone(),
 		UserAgent:      c.UserAgent,
 	}
-	if c.Platform == ClientModeAndroid {
+	switch c.Platform {
+	case ClientModeAndroid:
 		dp.AppVersion = AndroidAppVersion
 		dp.BuildNumber = AndroidBuildNumber
 		dp.AndroidID = c.AndroidID
@@ -1946,7 +2199,16 @@ func (c *StefiMobileClient) ExportDeviceProfile() DeviceProfile {
 			dp.AndroidW = c.androidDev.W
 			dp.AndroidH = c.androidDev.H
 		}
-	} else {
+	case ClientModeWindows:
+		dp.AppVersion = WindowsAppVersion
+		dp.BuildNumber = WindowsBuildVersion
+		dp.Model = "PC"
+		if c.windowsOS != nil {
+			dp.OSVersion = c.windowsOS.OSBuild
+			dp.OSBuild = c.windowsOS.OSBuild
+			dp.Scale = c.windowsOS.Scale
+		}
+	default:
 		dp.AppVersion = IOSAppVersion
 		dp.BuildNumber = IOSBuildNumber
 		if c.iosDev != nil {
@@ -2222,8 +2484,11 @@ func isHTTP429(err error) bool {
 // so repeat requests never change device fingerprint.
 func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, proxyURI, profileName, lang string, timeoutSec int) (*StefiMobileClient, error) {
 	plat := ClientModeIOS
-	if strings.EqualFold(strings.TrimSpace(sess.Platform), ClientModeAndroid) {
+	switch strings.ToLower(strings.TrimSpace(sess.Platform)) {
+	case ClientModeAndroid:
 		plat = ClientModeAndroid
+	case ClientModeWindows, "win", "desktop", "windows_desktop":
+		plat = ClientModeWindows
 	}
 
 	var dp DeviceProfile
@@ -2245,10 +2510,15 @@ func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, pr
 	if dp.TLSProfile == "" {
 		if strings.TrimSpace(profileName) != "" {
 			dp.TLSProfile = strings.TrimSpace(profileName)
-		} else if plat == ClientModeIOS {
-			dp.TLSProfile = "safari260_ios"
 		} else {
-			dp.TLSProfile = "chrome131_android"
+			switch plat {
+			case ClientModeIOS:
+				dp.TLSProfile = "safari260_ios"
+			case ClientModeWindows:
+				dp.TLSProfile = "chrome_131"
+			default:
+				dp.TLSProfile = "chrome131_android"
+			}
 		}
 	}
 
@@ -2265,8 +2535,8 @@ func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, pr
 		return nil, err
 	}
 
-	// Apply locked hardware & UA specs from DeviceProfile
-	if plat == ClientModeIOS {
+	switch plat {
+	case ClientModeIOS:
 		if dp.Model != "" || dp.OSVersion != "" || dp.OSBuild != "" {
 			spec := iosDeviceSpec{
 				HW:       dp.Model,
@@ -2289,7 +2559,28 @@ func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, pr
 		} else {
 			c.AcceptLanguage = iosBCP47Lang(effLang)
 		}
-	} else {
+	case ClientModeWindows:
+		spec := windowsOSSpec{
+			NTVer:   "10.0",
+			OSBuild: dp.OSBuild,
+			Arch:    "Win64; x64",
+			Scale:   dp.Scale,
+		}
+		if spec.OSBuild == "" {
+			spec.OSBuild = dp.OSVersion
+		}
+		c.windowsOS = &spec
+		if strings.TrimSpace(dp.UserAgent) != "" {
+			c.UserAgent = dp.UserAgent
+		} else {
+			c.UserAgent = BuildWindowsUserAgent(effLang, c.windowsOS)
+		}
+		if dp.AcceptLanguage != "" {
+			c.AcceptLanguage = dp.AcceptLanguage
+		} else {
+			c.AcceptLanguage = FormatAcceptLanguage(effLang)
+		}
+	default:
 		if dp.Model != "" || dp.OSVersion != "" {
 			spec := androidDeviceSpec{
 				MF:      dp.AndroidMF,
@@ -2324,6 +2615,7 @@ func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, pr
 	if dp.Region != "" {
 		c.Region = dp.Region
 	}
+	c.ClientTimezone = ResolveIPTimezone(dp.Timezone, c.Region, effLang)
 	if dp.ViewportWD != "" {
 		c.ViewportWD = dp.ViewportWD
 	}
@@ -2385,7 +2677,7 @@ func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, pr
 
 // InspectExitIP probes the exit IP directly through c.Bundle.Client without opening a duplicate VPN tunnel.
 func (c *StefiMobileClient) InspectExitIP(ctx context.Context) (*ExitIPInfo, error) {
-	return inspectExitIPWithGet(func(targetURL, step, accept string) (*rawResp, error) {
+	info, err := inspectExitIPWithGet(func(targetURL, step, accept string) (*rawResp, error) {
 		if c.doHTTPFn != nil {
 			return c.doHTTPFn("GET", targetURL, step, false, false, nil)
 		}
@@ -2414,6 +2706,14 @@ func (c *StefiMobileClient) InspectExitIP(ctx context.Context) (*ExitIPInfo, err
 			FinalURL:   targetURL,
 		}, nil
 	})
+	if err == nil && info != nil {
+		tz := ResolveIPTimezone(info.Timezone, info.CountryCode, c.Lang)
+		info.Timezone = tz
+		if tz != "" && (tz != "UTC" || c.ClientTimezone == "") {
+			c.SetTimezone(tz)
+		}
+	}
+	return info, err
 }
 
 // CompanionWebClient creates a temporary Web Client sharing this mobile client's proxy & TLS profile
@@ -2452,6 +2752,7 @@ func (c *StefiMobileClient) CompanionWebClient(ctx context.Context) (*Client, er
 		Lang:           initLang,
 		AcceptLanguage: c.AcceptLanguage,
 		Region:         c.Region,
+		ClientTimezone: c.effectiveTimezone(),
 		WaterfallID:    uuid.NewString(),
 		ViewportWD:     wd,
 		ViewportDPR:    dpr,
@@ -2488,6 +2789,7 @@ func (c *StefiMobileClient) newAccountCenterWebClient(ctx context.Context, sessi
 		Lang:           initLang,
 		AcceptLanguage: c.AcceptLanguage,
 		Region:         c.Region,
+		ClientTimezone: c.effectiveTimezone(),
 		WaterfallID:    uuid.NewString(),
 		ViewportWD:     c.ViewportWD,
 		ViewportDPR:    c.ViewportDPR,
@@ -2553,4 +2855,52 @@ func (c *StefiMobileClient) SetPasswordViaAccountCenter(ctx context.Context, new
 		aid = strings.TrimSpace(c.AccountID)
 	}
 	return ac.CreatePasswordlessPassword(newPassword, nonceProvider, aid, "FRL", "META_PW_CREATION")
+}
+
+// CookieConsentStatus calls POST /hatch/consent (Windows desktop protocol) to seed datr.
+func (c *StefiMobileClient) CookieConsentStatus() (map[string]any, error) {
+	r, err := c.doReq("POST", "/consent", "consent", false, true, map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != 200 && r.StatusCode != 201 {
+		return nil, c.makeErr("consent", r)
+	}
+	data := parseJSONMap(r.Body)
+	if d, _ := data["datr"].(string); strings.TrimSpace(d) != "" {
+		c.Datr = strings.TrimSpace(d)
+	}
+	return data, nil
+}
+
+// RecordCookieConsent calls POST /hatch/consent_record (Windows desktop protocol).
+func (c *StefiMobileClient) RecordCookieConsent(acceptOnlyEssential, consentToEverything bool) (map[string]any, error) {
+	body := map[string]any{
+		"accept_only_essential": acceptOnlyEssential,
+		"consent_to_everything": consentToEverything,
+	}
+	r, err := c.doReq("POST", "/consent_record", "consent_record", false, true, body)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != 200 && r.StatusCode != 201 {
+		return nil, c.makeErr("consent_record", r)
+	}
+	return parseJSONMap(r.Body), nil
+}
+
+// OnboardingStatuses calls GET /hatch/onboarding_statuses?locale=xx_XX (Windows desktop protocol).
+func (c *StefiMobileClient) OnboardingStatuses(locale string) (map[string]any, error) {
+	loc := strings.TrimSpace(locale)
+	if loc == "" {
+		loc = localeUnderscore(c.Lang)
+	}
+	r, err := c.doReq("GET", "/onboarding_statuses?locale="+loc, "onboarding_statuses", true, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != 200 {
+		return nil, c.makeErr("onboarding_statuses", r)
+	}
+	return parseJSONMap(r.Body), nil
 }
