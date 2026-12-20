@@ -122,19 +122,39 @@ func TimezoneFromCountry(countryCode, fallback string) string {
 	return "UTC"
 }
 
+// singleTimezoneCountries lists countries where a single canonical IANA timezone applies,
+// allowing ResolveIPTimezone to correct mislabelled upstream geo entries (e.g. VN -> Asia/Bangkok).
+var singleTimezoneCountries = map[string]bool{
+	"KR": true, "JP": true, "HK": true, "MO": true, "TW": true, "SG": true, "MY": true,
+	"TH": true, "VN": true, "PH": true, "IN": true, "PK": true, "BD": true, "AE": true,
+	"SA": true, "TR": true, "IL": true, "NZ": true, "GB": true, "UK": true, "IE": true,
+	"FR": true, "DE": true, "NL": true, "BE": true, "CH": true, "AT": true, "IT": true,
+	"ES": true, "PT": true, "SE": true, "NO": true, "DK": true, "FI": true, "PL": true,
+	"CZ": true, "RO": true, "UA": true, "ZA": true, "EG": true, "NG": true, "GR": true,
+	"HU": true, "SK": true, "HR": true, "BG": true, "RS": true, "LT": true, "LV": true,
+	"EE": true, "SI": true, "CO": true, "PE": true, "DO": true, "GT": true,
+}
+
 // ResolveIPTimezone picks the most accurate IANA timezone from IP probe output, region, or language.
+// For known single-timezone countries, countryTimezoneMap overrides mislabelled upstream IP geo data.
 func ResolveIPTimezone(ipTimezone, countryCode, lang string) string {
+	cc := strings.ToUpper(strings.TrimSpace(countryCode))
+	if cc != "" && singleTimezoneCountries[cc] {
+		if tz, ok := countryTimezoneMap[cc]; ok && tz != "" {
+			return tz
+		}
+	}
 	if tz := strings.TrimSpace(ipTimezone); tz != "" && strings.Contains(tz, "/") && !strings.ContainsAny(tz, " \t\r\n") {
 		return tz
 	}
-	if cc := strings.ToUpper(strings.TrimSpace(countryCode)); cc != "" {
+	if cc != "" {
 		if tz, ok := countryTimezoneMap[cc]; ok && tz != "" {
 			return tz
 		}
 	}
 	if strings.TrimSpace(lang) != "" {
-		if cc := regionFromLang(lang); cc != "" {
-			if tz, ok := countryTimezoneMap[cc]; ok && tz != "" {
+		if lcc := regionFromLang(lang); lcc != "" {
+			if tz, ok := countryTimezoneMap[lcc]; ok && tz != "" {
 				return tz
 			}
 		}

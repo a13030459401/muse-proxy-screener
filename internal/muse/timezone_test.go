@@ -23,6 +23,12 @@ func TestResolveIPTimezone(t *testing.T) {
 	if tz := TimezoneFromCountry("DE", "UTC"); tz != "Europe/Berlin" {
 		t.Fatalf("expected DE -> Europe/Berlin, got %q", tz)
 	}
+	if tz := ResolveIPTimezone("Asia/Bangkok", "VN", "vi-VN"); tz != "Asia/Ho_Chi_Minh" {
+		t.Fatalf("expected single-tz VN correction Asia/Bangkok -> Asia/Ho_Chi_Minh, got %q", tz)
+	}
+	if tz := ResolveIPTimezone("Asia/Shanghai", "JP", "ja"); tz != "Asia/Tokyo" {
+		t.Fatalf("expected single-tz JP correction -> Asia/Tokyo, got %q", tz)
+	}
 }
 
 func TestInspectExitIPParsesTimezone(t *testing.T) {

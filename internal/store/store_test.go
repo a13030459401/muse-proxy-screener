@@ -556,10 +556,81 @@ func TestInvitePendingCountsSlot(t *testing.T) {
 	_ = st.RecordInviteRedemption(inv.ID, "PEND3", 101, "a1@example.com", "ok", "ok1")
 	_ = st.RecordInviteRedemption(inv.ID, "PEND3", 102, "a2@example.com", "ok", "ok2")
 	_ = st.RecordInviteRedemption(inv.ID, "PEND3", 103, "a3@example.com", "pending", "pend3")
-	// Duplicate pending for same account must not double-count
+	// Duplicate pending/ok for same account must not double-count; Meta consumes the slot on pending/limited.
 	_ = st.RecordInviteRedemption(inv.ID, "PEND3", 103, "a3@example.com", "ok", "dup")
 	got, _ := st.GetInviteCodeByCode("PEND3")
 	if got.UsedCount != 3 || got.Status != "exhausted" {
 		t.Fatalf("expected PEND3 3/3 exhausted after 2 ok + 1 pending, got %d/%d (%s)", got.UsedCount, got.MaxUses, got.Status)
+	}
+}
+
+func TestRecordActivationOutcomeSyncsExitIP(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "act_sync.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.UpsertProxies([]ProxyRecord{
+		{URI: "sstp://a1:995", ExitIP: "9.9.9.9", Tier: TierActivationOnly, LockedActivation: true, Source: "github_webhook"},
+		{URI: "ovpn://a2:995", ExitIP: "9.9.9.9", Tier: TierWaitlistOnly, LockedActivation: false, Source: "vpngate_ovpn"},
+	}, false)
+	if list, _ := st.FindProxiesByExitIP("9.9.9.9"); len(list) < 2 {
+		_, _ = st.DB.Exec(`INSERT INTO muse_proxies (uri, dedup_key, exit_ip, tier, locked_activation, source, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+			"ovpn://a2:995", "ovpn:9.9.9.9:995", "9.9.9.9", TierWaitlistOnly, "vpngate_ovpn", st.nowStr(), st.nowStr())
+	}
+	bl1, s1 := st.RecordActivationOutcome(0, "9.9.9.9", "dead_age_verification")
+	if bl1 || s1 != 1 {
+		t.Fatalf("expected streak=1 not unblocked, got bl=%v streak=%d", bl1, s1)
+	}
+	bl2, s2 := st.RecordActivationOutcome(0, "9.9.9.9", "dead_age_verification")
+	if !bl2 || s2 != 2 {
+		t.Fatalf("expected streak=2 unblocked, got bl=%v streak=%d", bl2, s2)
+	}
+	list, _ := st.FindProxiesByExitIP("9.9.9.9")
+	if len(list) != 2 {
+		t.Fatalf("expected 2 proxies for 9.9.9.9, got %d", len(list))
+	}
+	for _, p := range list {
+		if p.Tier != TierAgeVerification || p.LockedActivation {
+			t.Fatalf("expected both rows synced to age_verification & unlocked, got %+v", p)
+		}
+	}
+}
+
+func TestReconcileSplitTierExitIPs(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "reconcile.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := st.nowStr()
+	// 1.1.1.1: split between age_verification and waitlist_only -> both must become age_verification
+	_, _ = st.DB.Exec(`INSERT INTO muse_proxies (dedup_key, uri, exit_ip, tier, locked_activation, last_error, created_at, updated_at) VALUES
+		('k1','sstp://a1:995','1.1.1.1','age_verification',0,'age verify',?,?),
+		('k2','ovpn://a2:995','1.1.1.1','waitlist_only',0,'',?,?)`, now, now, now, now)
+	// 2.2.2.2: split between activation_only, waitlist_only, and unusable -> waitlist_only promoted, unusable stays unusable
+	_, _ = st.DB.Exec(`INSERT INTO muse_proxies (dedup_key, uri, exit_ip, tier, locked_activation, last_error, created_at, updated_at) VALUES
+		('k3','sstp://b1:995','2.2.2.2','activation_only',1,'',?,?),
+		('k4','ovpn://b2:995','2.2.2.2','waitlist_only',0,'',?,?),
+		('k5','ovpn://b3:995','2.2.2.2','unusable',0,'timeout',?,?)`, now, now, now, now, now, now)
+
+	updated, err := st.ReconcileSplitTierExitIPs()
+	if err != nil {
+		t.Fatalf("ReconcileSplitTierExitIPs: %v", err)
+	}
+	if updated != 2 {
+		t.Fatalf("expected 2 rows updated, got %d", updated)
+	}
+	for _, p := range func() []ProxyRecord { l, _ := st.FindProxiesByExitIP("1.1.1.1"); return l }() {
+		if p.Tier != TierAgeVerification || p.LockedActivation {
+			t.Fatalf("expected 1.1.1.1 unified to age_verification, got %+v", p)
+		}
+	}
+	tiers2 := map[string]string{}
+	for _, p := range func() []ProxyRecord { l, _ := st.FindProxiesByExitIP("2.2.2.2"); return l }() {
+		tiers2[p.URI] = p.Tier
+	}
+	if tiers2["ovpn://b2:995"] != TierActivationOnly || tiers2["ovpn://b3:995"] != TierUnusable {
+		t.Fatalf("unexpected 2.2.2.2 tiers after reconcile: %+v", tiers2)
 	}
 }

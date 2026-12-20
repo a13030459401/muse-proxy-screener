@@ -19,6 +19,7 @@ type DynamicProxyPool struct {
 	proxies     []store.ProxyRecord
 	blacklisted map[string]bool
 	evicted     map[int64]bool
+	inFlightIPs map[string]int
 	rrIdx       int
 }
 
@@ -33,6 +34,7 @@ func NewDynamicProxyPool(proxies []store.ProxyRecord, initialBlacklist map[strin
 		proxies:     append([]store.ProxyRecord(nil), proxies...),
 		blacklisted: bl,
 		evicted:     map[int64]bool{},
+		inFlightIPs: map[string]int{},
 	}
 	p.RefreshBlacklist(bl)
 	return p
@@ -92,6 +94,54 @@ func (p *DynamicProxyPool) Pick(latest map[string]bool) (store.ProxyRecord, bool
 	rec := p.proxies[p.rrIdx%len(p.proxies)]
 	p.rrIdx = (p.rrIdx + 1) % len(p.proxies)
 	return rec, true, removed
+}
+
+// PickUniqueExitIP selects the next available proxy whose exit_ip is not currently held in-flight
+// by another concurrent worker, marking that exit_ip as occupied until ReleaseExitIP is called.
+// Returns busy=true when proxies remain in the pool but every remaining exit_ip is currently in flight.
+func (p *DynamicProxyPool) PickUniqueExitIP(latest map[string]bool) (store.ProxyRecord, bool, bool, []EvictedProxy) {
+	var removed []EvictedProxy
+	if len(latest) > 0 {
+		removed = p.RefreshBlacklist(latest)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.proxies) == 0 {
+		return store.ProxyRecord{}, false, false, removed
+	}
+	if p.inFlightIPs == nil {
+		p.inFlightIPs = map[string]int{}
+	}
+	n := len(p.proxies)
+	for step := 0; step < n; step++ {
+		idx := (p.rrIdx + step) % n
+		rec := p.proxies[idx]
+		ip := strings.ToLower(strings.TrimSpace(rec.ExitIP))
+		if ip != "" && p.inFlightIPs[ip] > 0 {
+			continue
+		}
+		p.rrIdx = (idx + 1) % n
+		if ip != "" {
+			p.inFlightIPs[ip]++
+		}
+		return rec, true, false, removed
+	}
+	return store.ProxyRecord{}, false, true, removed
+}
+
+// ReleaseExitIP releases an in-flight lease acquired by PickUniqueExitIP.
+func (p *DynamicProxyPool) ReleaseExitIP(exitIP string) {
+	ip := strings.ToLower(strings.TrimSpace(exitIP))
+	if ip == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cur := p.inFlightIPs[ip]; cur <= 1 {
+		delete(p.inFlightIPs, ip)
+	} else {
+		p.inFlightIPs[ip] = cur - 1
+	}
 }
 
 // Snapshot returns a copy of currently live (non-evicted) proxies for waitlist fallback retries.

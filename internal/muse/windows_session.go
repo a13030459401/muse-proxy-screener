@@ -13,6 +13,7 @@ import (
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
+	"github.com/google/uuid"
 	"muse-go/internal/store"
 )
 
@@ -20,6 +21,7 @@ const (
 	// Reversed verbatim from official Windows Muse 6.36.100.0 (Muse.Auth.dll / Muse.Core.dll).
 	MetaConfigEndpointURL = "https://api.meta.ai/metaconfig/metaconfig"
 	GatewayNodeAppID      = "1831149514895559"
+	IOSAppID              = "1408214714122653"
 	nodeServiceDaemon     = uint32(0) // Meta.TigonNoise.TnService.Daemon = 0
 	defaultNodeDwellSec   = 12
 )
@@ -170,16 +172,41 @@ func DeriveWindowsNodeID(seed string) string {
 	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
 }
 
+// DeriveIOSNodeID derives a stable iOS-namespaced node_id for new iOS accounts without altering existing persisted IDs.
+func DeriveIOSNodeID(seed string) string {
+	s := strings.TrimSpace(seed)
+	if s == "" {
+		s = "default"
+	}
+	sum := sha256.Sum256([]byte("muse-ios-node-id:" + s))
+	h := hex.EncodeToString(sum[:])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
+}
+
 // ResolveOrCreateNodeID returns a stable, unique per-account node_id persisted in acc.DeviceInfoJSON.
+// Existing persisted node_ids are always preserved unchanged across both Windows and iOS keepalive runs.
 func ResolveOrCreateNodeID(acc *store.AccountRecord, mc *StefiMobileClient) string {
 	var dp *DeviceProfile
 	if acc != nil && strings.TrimSpace(acc.DeviceInfoJSON) != "" {
 		if parsed, err := ParseDeviceProfile(acc.DeviceInfoJSON); err == nil && parsed != nil {
 			dp = parsed
 			if id := strings.TrimSpace(dp.NodeID); id != "" {
+				if mc != nil {
+					mc.NodeID = id
+				}
 				return id
 			}
 		}
+	}
+	if mc != nil && strings.TrimSpace(mc.NodeID) != "" {
+		id := strings.TrimSpace(mc.NodeID)
+		if acc != nil && dp != nil {
+			dp.NodeID = id
+			if raw, err := json.Marshal(dp); err == nil {
+				acc.DeviceInfoJSON = string(raw)
+			}
+		}
+		return id
 	}
 	seed := ""
 	if mc != nil {
@@ -191,7 +218,19 @@ func ResolveOrCreateNodeID(acc *store.AccountRecord, mc *StefiMobileClient) stri
 	if seed == "" && acc != nil {
 		seed = firstNonEmptyStr(acc.AccountIDMeta, acc.Email, fmt.Sprintf("acct-%d", acc.ID))
 	}
+	plat := ""
+	if mc != nil && strings.TrimSpace(mc.Platform) != "" {
+		plat = strings.ToLower(strings.TrimSpace(mc.Platform))
+	} else if dp != nil {
+		plat = strings.ToLower(strings.TrimSpace(dp.Platform))
+	}
 	nodeID := DeriveWindowsNodeID(seed)
+	if plat == ClientModeIOS {
+		nodeID = DeriveIOSNodeID(seed)
+	}
+	if mc != nil {
+		mc.NodeID = nodeID
+	}
 	if acc != nil && dp != nil {
 		dp.NodeID = nodeID
 		if raw, err := json.Marshal(dp); err == nil {
@@ -337,15 +376,39 @@ func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverrid
 
 // NodeSessionOptions configures a simulated Windows Muse desktop open-and-close Node session.
 type NodeSessionOptions struct {
-	DwellDuration     time.Duration
-	Platform          string // default "windows"
-	AppVersion        string // default WindowsBuildVersion ("6.36.100.0")
-	DisplayName       string // default "Windows PC"
-	SendRuntimeState  bool   // default true
-	SkipMetaConfig    bool
-	MetaConfigURL     string // test override
-	GatewayAuthToken  string // optional bearer token for Node RPC headers
-	LogFn             func(string)
+	DwellDuration      time.Duration
+	Platform           string // default "windows"
+	AppVersion         string // default WindowsBuildVersion ("6.36.100.0")
+	DisplayName        string // default "Windows PC"
+	AppID              string // optional x-app-id override (default GatewayNodeAppID)
+	PingPath           string // optional ping path override (default "/api/ping"; iOS "/connection/ping")
+	RuntimeStatePath   string // optional runtime-state path override (default "/client/runtime-state"; iOS "/api/client/runtime-state")
+	IncludeNoiseConnID bool   // optional x-noise-connection-id header for iOS gray testing
+	SendRuntimeState   bool   // default true
+	SkipMetaConfig     bool
+	MetaConfigURL      string // test override
+	GatewayAuthToken   string // optional bearer token for Node RPC headers
+	LogFn              func(string)
+}
+
+// DefaultIOSNodeSessionOptions returns gray-test options aligned with muse.ipa (19.2.0) identifiers and routes.
+func DefaultIOSNodeSessionOptions(dwell time.Duration, model string, skipMetaConfig bool, logFn func(string)) NodeSessionOptions {
+	if strings.TrimSpace(model) == "" {
+		model = "iPhone"
+	}
+	return NodeSessionOptions{
+		DwellDuration:      dwell,
+		Platform:           ClientModeIOS,
+		AppVersion:         IOSAppVersion,
+		DisplayName:        model,
+		AppID:              IOSAppID,
+		PingPath:           "/connection/ping",
+		RuntimeStatePath:   "/api/client/runtime-state",
+		IncludeNoiseConnID: true,
+		SendRuntimeState:   true,
+		SkipMetaConfig:     skipMetaConfig,
+		LogFn:              logFn,
+	}
 }
 
 // NodeSessionResult captures structured diagnostics for a Windows Node session lifecycle.
@@ -372,11 +435,18 @@ type NodeSessionResult struct {
 	Error              string            `json:"error,omitempty"`
 }
 
-func nodeRPCHeaders(authToken string) []NoiseHeader {
+func nodeRPCHeaders(authToken, appID, noiseConnID string) []NoiseHeader {
+	effAppID := strings.TrimSpace(appID)
+	if effAppID == "" {
+		effAppID = GatewayNodeAppID
+	}
 	hdrs := []NoiseHeader{
 		{Name: "content-type", Value: "application/json"},
-		{Name: "x-app-id", Value: GatewayNodeAppID},
+		{Name: "x-app-id", Value: effAppID},
 		{Name: "accept", Value: "application/json"},
+	}
+	if cid := strings.TrimSpace(noiseConnID); cid != "" {
+		hdrs = append(hdrs, NoiseHeader{Name: "x-noise-connection-id", Value: cid})
 	}
 	if tok := strings.TrimSpace(authToken); tok != "" {
 		hdrs = append(hdrs, NoiseHeader{Name: "authorization", Value: "Bearer " + tok})
@@ -394,14 +464,18 @@ func buildRegisterCapabilitiesPayload(nodeID, platform, displayName, version str
 	if strings.TrimSpace(version) == "" {
 		version = WindowsBuildVersion
 	}
+	devFamily, modelID := "PC", "PC"
+	if strings.EqualFold(platform, ClientModeIOS) {
+		devFamily, modelID = "phone", displayName
+	}
 	body := map[string]any{
 		"client_id":    nodeID,
 		"platform":     platform,
 		"display_name": displayName,
 		"version":      version,
 		"device_metadata": map[string]any{
-			"device_family":       "PC",
-			"model_id":            "PC",
+			"device_family":       devFamily,
+			"model_id":            modelID,
 			"is_wakeup_supported": false,
 			"delivery_app":        "hatch",
 		},
@@ -493,7 +567,20 @@ func RunWindowsNodeSession(ctx context.Context, gw *NoiseGatewayClient, nodeID s
 			opts.LogFn(fmt.Sprintf(format, args...))
 		}
 	}
-	rpcHdrs := nodeRPCHeaders(opts.GatewayAuthToken)
+	noiseConnID := ""
+	if opts.IncludeNoiseConnID {
+		// x-noise-connection-id identifies this single Noise WS session, not the persistent device/node_id.
+		noiseConnID = uuid.NewString()
+	}
+	rpcHdrs := nodeRPCHeaders(opts.GatewayAuthToken, opts.AppID, noiseConnID)
+	pingPath := strings.TrimSpace(opts.PingPath)
+	if pingPath == "" {
+		pingPath = "/api/ping"
+	}
+	runtimeStatePath := strings.TrimSpace(opts.RuntimeStatePath)
+	if runtimeStatePath == "" {
+		runtimeStatePath = "/client/runtime-state"
+	}
 
 	// 1. Open /chat/subscribe stream in background and wait briefly for response head.
 	streamCtx, cancelStream := context.WithCancel(ctx)
@@ -559,7 +646,7 @@ func RunWindowsNodeSession(ctx context.Context, gw *NoiseGatewayClient, nodeID s
 	sentPresence := "active"
 	pingBodyReq, _ := json.Marshal(map[string]any{"presence": sentPresence})
 	pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
-	pingCode, _, pingBody, pingErr := gw.DoHTTPWithService(pingCtx, nodeServiceDaemon, "POST", "/api/ping", rpcHdrs, pingBodyReq)
+	pingCode, _, pingBody, pingErr := gw.DoHTTPWithService(pingCtx, nodeServiceDaemon, "POST", pingPath, rpcHdrs, pingBodyReq)
 	pingCancel()
 	res.PingStatus = pingCode
 	if pingErr != nil {
@@ -590,7 +677,7 @@ func RunWindowsNodeSession(ctx context.Context, gw *NoiseGatewayClient, nodeID s
 	// 4. Optional app_visibility runtime state (BrowserNodeEndpoint.get_AppVisibility => "foreground" | "background").
 	if opts.SendRuntimeState && ctx.Err() == nil {
 		rsCtx, rsCancel := context.WithTimeout(ctx, 8*time.Second)
-		rsCode, _, rsBody, rsErr := gw.DoHTTPWithService(rsCtx, nodeServiceDaemon, "POST", "/client/runtime-state", rpcHdrs, []byte(`{"app_visibility":"foreground"}`))
+		rsCode, _, rsBody, rsErr := gw.DoHTTPWithService(rsCtx, nodeServiceDaemon, "POST", runtimeStatePath, rpcHdrs, []byte(`{"app_visibility":"foreground"}`))
 		rsCancel()
 		res.RuntimeStateStatus = rsCode
 		rsStr := strings.TrimSpace(string(rsBody))

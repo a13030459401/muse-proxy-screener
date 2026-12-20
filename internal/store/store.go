@@ -418,6 +418,10 @@ func Open(driver, dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := st.ReconcileSplitTierExitIPs(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := st.migrateV160DefaultsAndKeepalive(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -1095,13 +1099,15 @@ func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*Upser
 			s.RememberIPCountry(p.ExitIP, p.CountryCode)
 		}
 
-		// Check if an existing row matches dedup_key OR exit_ip
+		// Check if an existing row matches dedup_key OR exit_ip.
+		// Prefer the highest-priority tier row when duplicate exit_ips exist so blocked/activation_only
+		// status is never shadowed by a stale lower-tier row.
 		var existID int64
 		var existTier string
 		var existLocked int
 		var existLastError string
 		err := s.DB.QueryRow(
-			"SELECT id, tier, locked_activation, last_error FROM muse_proxies WHERE dedup_key = ? OR (exit_ip <> '' AND exit_ip = ?) LIMIT 1",
+			"SELECT id, tier, locked_activation, last_error FROM muse_proxies WHERE dedup_key = ? OR (exit_ip <> '' AND exit_ip = ?) ORDER BY CASE WHEN tier IN ('blacklisted','age_verification') THEN 0 WHEN tier = 'activation_only' OR locked_activation = 1 THEN 1 WHEN tier = 'waitlist_only' THEN 2 ELSE 3 END, id ASC LIMIT 1",
 			dk, p.ExitIP,
 		).Scan(&existID, &existTier, &existLocked, &existLastError)
 
@@ -1631,6 +1637,104 @@ func (s *Store) recordBlockedIP(exitIP, uri, targetTier, source, reason string) 
 	return (stats.Inserted + stats.Updated) > 0, nil
 }
 
+// ReconcileSplitTierExitIPs unifies historical proxy rows that share the same exit_ip
+// but drifted into conflicting tiers:
+//   - Any exit_ip with blacklisted or age_verification propagates that blocked tier & locked_activation=0
+//     across all rows sharing that exit_ip (age_verification wins when both exist).
+//   - Otherwise, any exit_ip with activation_only (locked_activation=1) promotes healthy waitlist_only/candidate
+//     rows sharing that exit_ip to activation_only (leaving dead/unusable URIs untouched so broken ports are not resurrected).
+func (s *Store) ReconcileSplitTierExitIPs() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.DB.Query(`SELECT id, exit_ip, tier, locked_activation, last_error FROM muse_proxies WHERE exit_ip <> ''`)
+	if err != nil {
+		return 0, err
+	}
+	type rowInfo struct {
+		id     int64
+		tier   string
+		locked int
+		errMsg string
+	}
+	byIP := map[string][]rowInfo{}
+	for rows.Next() {
+		var r rowInfo
+		var ip string
+		if err := rows.Scan(&r.id, &ip, &r.tier, &r.locked, &r.errMsg); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ip = strings.TrimSpace(ip)
+		if ip != "" {
+			byIP[ip] = append(byIP[ip], r)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	now := s.nowStr()
+	var updated int64
+	for ip, group := range byIP {
+		if len(group) < 2 {
+			continue
+		}
+		hasAge, hasBL, hasAct := false, false, false
+		blockReason := ""
+		for _, r := range group {
+			switch r.tier {
+			case TierAgeVerification:
+				hasAge = true
+				if blockReason == "" {
+					blockReason = r.errMsg
+				}
+			case TierBlacklisted:
+				hasBL = true
+				if !hasAge && blockReason == "" {
+					blockReason = r.errMsg
+				}
+			case TierActivationOnly:
+				hasAct = true
+			}
+			if r.locked == 1 && !hasAge && !hasBL {
+				hasAct = true
+			}
+		}
+		if hasAge || hasBL {
+			target := TierBlacklisted
+			if hasAge {
+				target = TierAgeVerification
+			}
+			if strings.TrimSpace(blockReason) == "" {
+				blockReason = "同出口IP状态对齐隔离"
+			}
+			blockReason = truncateRunes(strings.TrimSpace(blockReason), 250)
+			res, err := s.DB.Exec(
+				`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = CASE WHEN COALESCE(last_error,'') = '' THEN ? ELSE last_error END, updated_at = ? WHERE exit_ip = ? AND (tier <> ? OR locked_activation <> 0)`,
+				target, blockReason, now, ip, target,
+			)
+			if err == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					updated += n
+				}
+			}
+		} else if hasAct {
+			res, err := s.DB.Exec(
+				`UPDATE muse_proxies SET tier = ?, locked_activation = 1, updated_at = ? WHERE exit_ip = ? AND tier IN (?, ?) AND (tier <> ? OR locked_activation <> 1)`,
+				TierActivationOnly, now, ip, TierWaitlistOnly, TierCandidate, TierActivationOnly,
+			)
+			if err == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					updated += n
+				}
+			}
+		}
+	}
+	if updated > 0 {
+		s.InvalidateSummaryCache()
+	}
+	return updated, nil
+}
+
 // RecordDeadIP marks an exit IP as blacklisted unless it is protected as activation_only.
 // It returns true if the IP was recorded/updated as blacklisted, or false if skipped (empty or protected).
 func (s *Store) RecordDeadIP(exitIP, uri, reason string) (bool, error) {
@@ -1673,28 +1777,36 @@ func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountSta
 	ip := strings.TrimSpace(exitIP)
 	st := strings.ToLower(strings.TrimSpace(accountStatus))
 	if st == "dead_checkpoint" || st == "dead_age_verification" {
-		if proxyID > 0 {
+		targetTier := TierBlacklisted
+		if st == "dead_age_verification" {
+			targetTier = TierAgeVerification
+		}
+		if ip == "" && proxyID > 0 {
+			_ = s.DB.QueryRow(`SELECT COALESCE(exit_ip,'') FROM muse_proxies WHERE id = ?`, proxyID).Scan(&ip)
+			ip = strings.TrimSpace(ip)
+		}
+		if ip != "" {
+			_, _ = s.DB.Exec(
+				`UPDATE muse_proxies SET fail_count = fail_count + 1, activation_dead_streak = activation_dead_streak + 1, last_checked_at = ?, updated_at = ? WHERE exit_ip = ? AND (tier = ? OR locked_activation = 1)`,
+				now, now, ip, TierActivationOnly,
+			)
+			_ = s.DB.QueryRow(`SELECT COALESCE(MAX(activation_dead_streak),0) FROM muse_proxies WHERE exit_ip = ? AND (tier = ? OR locked_activation = 1)`, ip, TierActivationOnly).Scan(&streak)
+			if streak >= 2 {
+				reason := truncateRunes(fmt.Sprintf("激活专用IP连续%d次死号(%s)，自动解锁并移出", streak, st), 250)
+				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE exit_ip = ? AND (tier = ? OR locked_activation = 1 OR tier = ?)`,
+					targetTier, reason, now, ip, TierActivationOnly, TierWaitlistOnly)
+				blacklisted = true
+			}
+		} else if proxyID > 0 {
 			_, _ = s.DB.Exec(
 				`UPDATE muse_proxies SET fail_count = fail_count + 1, activation_dead_streak = activation_dead_streak + 1, last_checked_at = ?, updated_at = ? WHERE id = ?`,
 				now, now, proxyID,
 			)
 			_ = s.DB.QueryRow(`SELECT COALESCE(activation_dead_streak,0) FROM muse_proxies WHERE id = ?`, proxyID).Scan(&streak)
 			if streak >= 2 {
-				reason := truncateRunes(fmt.Sprintf("激活专用IP连续%d次激活死号(%s)，自动移入黑名单", streak, st), 250)
+				reason := truncateRunes(fmt.Sprintf("激活专用IP连续%d次死号(%s)，自动解锁并移出", streak, st), 250)
 				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE id = ? AND activation_dead_streak >= 2`,
-					TierBlacklisted, reason, now, proxyID)
-				blacklisted = true
-			}
-		} else if ip != "" {
-			_, _ = s.DB.Exec(
-				`UPDATE muse_proxies SET fail_count = fail_count + 1, activation_dead_streak = activation_dead_streak + 1, last_checked_at = ?, updated_at = ? WHERE exit_ip = ? AND tier = ?`,
-				now, now, ip, TierActivationOnly,
-			)
-			_ = s.DB.QueryRow(`SELECT COALESCE(MAX(activation_dead_streak),0) FROM muse_proxies WHERE exit_ip = ? AND tier = ?`, ip, TierActivationOnly).Scan(&streak)
-			if streak >= 2 {
-				reason := truncateRunes(fmt.Sprintf("激活专用IP连续%d次激活死号(%s)，自动移入黑名单", streak, st), 250)
-				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE exit_ip = ? AND tier = ? AND activation_dead_streak >= 2`,
-					TierBlacklisted, reason, now, ip, TierActivationOnly)
+					targetTier, reason, now, proxyID)
 				blacklisted = true
 			}
 		}
@@ -2063,11 +2175,12 @@ func (s *Store) PromoteActivationProxy(exitIP, uri, source string) (bool, error)
 	now := s.nowStr()
 	if ip != "" {
 		res, err := s.DB.Exec(
-			"UPDATE muse_proxies SET tier = ?, locked_activation = 1, success_count = success_count + 1, last_error = '', updated_at = ? WHERE exit_ip = ? AND locked_activation = 0 AND tier <> ? AND tier NOT IN (?, ?)",
-			TierActivationOnly, now, ip, TierActivationOnly, TierBlacklisted, TierAgeVerification,
+			"UPDATE muse_proxies SET tier = ?, locked_activation = 1, success_count = success_count + 1, activation_dead_streak = 0, last_error = '', updated_at = ? WHERE exit_ip = ? AND tier NOT IN (?, ?)",
+			TierActivationOnly, now, ip, TierBlacklisted, TierAgeVerification,
 		)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n > 0 {
+				s.InvalidateSummaryCache()
 				return true, nil
 			}
 		}
@@ -3316,6 +3429,8 @@ func (s *Store) RecordInviteRedemption(codeID int64, code string, redeemedAccoun
 					return tx.Commit()
 				}
 			}
+			// Meta consumes a code slot even when returning redemption_status=pending (waitlist_status=limited).
+			// Increment used_count and auto-exhaust so local quota matches Meta, while only deducting license keys on confirmed ok/redeemed.
 			// Evaluate status before incrementing used_count so MySQL (left-to-right SET) matches SQLite semantics.
 			res, uErr := tx.Exec(`UPDATE muse_invite_codes
 				SET status = CASE WHEN used_count + 1 >= max_uses THEN 'exhausted' ELSE status END,

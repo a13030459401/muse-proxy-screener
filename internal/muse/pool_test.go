@@ -84,3 +84,64 @@ func TestDynamicProxyPoolEvictExitIP(t *testing.T) {
 		t.Fatalf("expected last proxy preserved, got ev=%+v len=%d", evLast, pool.Len())
 	}
 }
+
+func TestDynamicProxyPoolUniqueExitIP(t *testing.T) {
+	proxies := []store.ProxyRecord{
+		{ID: 1, URI: "sstp://a1:995", ExitIP: "5.5.5.5"},
+		{ID: 2, URI: "ovpn://a2:995", ExitIP: "5.5.5.5"},
+		{ID: 3, URI: "sstp://b:995", ExitIP: "6.6.6.6"},
+	}
+	pool := NewDynamicProxyPool(proxies, nil)
+	p1, ok, busy, _ := pool.PickUniqueExitIP(nil)
+	if !ok || busy || p1.ExitIP != "5.5.5.5" {
+		t.Fatalf("expected 5.5.5.5, got %+v ok=%v busy=%v", p1, ok, busy)
+	}
+	// Second concurrent pick must skip proxy #2 because exit_ip 5.5.5.5 is already in flight
+	p2, ok, busy, _ := pool.PickUniqueExitIP(nil)
+	if !ok || busy || p2.ExitIP != "6.6.6.6" {
+		t.Fatalf("expected 6.6.6.6 skipping duplicate exit_ip, got %+v ok=%v busy=%v", p2, ok, busy)
+	}
+	// Third concurrent pick must report busy=true (not exhausted)
+	_, ok, busy, _ = pool.PickUniqueExitIP(nil)
+	if ok || !busy {
+		t.Fatalf("expected busy=true when all exit IPs are in flight, got ok=%v busy=%v", ok, busy)
+	}
+	pool.ReleaseExitIP("5.5.5.5")
+	p3, ok, busy, _ := pool.PickUniqueExitIP(nil)
+	if !ok || busy || p3.ExitIP != "5.5.5.5" {
+		t.Fatalf("expected 5.5.5.5 reusable after release, got %+v ok=%v busy=%v", p3, ok, busy)
+	}
+}
+
+func TestActivationProxyLeaseAndCooldownCoalesce(t *testing.T) {
+	e := NewEngine(nil)
+	rel := e.acquireActivationProxy(10)
+	ordered := e.OrderActivationProxies([]store.ProxyRecord{
+		{ID: 10, ExitIP: "10.0.0.1", Tier: store.TierActivationOnly},
+		{ID: 20, ExitIP: "10.0.0.2", Tier: store.TierActivationOnly},
+	})
+	if len(ordered) != 2 || ordered[0].ID != 20 {
+		t.Fatalf("expected idle proxy #20 ranked ahead of in-flight #10, got %+v", ordered)
+	}
+	rel()
+
+	// Coalesce concurrent dial failures within 45s
+	e.recordActivationDialFailure(10, "10.0.0.1", "timeout1", nil)
+	e.recordActivationDialFailure(10, "10.0.0.1", "timeout2", nil)
+	e.actRotMu.Lock()
+	streak := e.actFailStreak[10]
+	e.actRotMu.Unlock()
+	if streak != 1 {
+		t.Fatalf("expected coalesced fail streak=1 within 45s, got %d", streak)
+	}
+
+	raw := `open_home 网络异常: Get "https://www.facebook.com/aymh/redirect-cycle/?t=6&rcs=SUPER_LONG_SECRET_TOKEN_XYZ": EOF`
+	cleaned := sanitizeProbeErr(raw)
+	if len(cleaned) >= len(raw) || !isTransientProbeNetErr(errString(raw)) {
+		t.Fatalf("expected sanitized shorter error and transient true, got %q", cleaned)
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }

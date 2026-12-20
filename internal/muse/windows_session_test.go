@@ -353,3 +353,72 @@ func TestCheckMobileCheckpointOnlySkipsInviteAndActivationStatuses(t *testing.T)
 		t.Fatalf("expected StatusDeadCheckpoint, got %+v", cls2)
 	}
 }
+
+func TestIOSNodeOptionsAndRegistrationSwitches(t *testing.T) {
+	opts := DefaultIOSNodeSessionOptions(2*time.Second, "iPhone15,2", true, nil)
+	if opts.Platform != ClientModeIOS || opts.AppID != IOSAppID || opts.PingPath != "/connection/ping" || opts.RuntimeStatePath != "/api/client/runtime-state" || !opts.IncludeNoiseConnID {
+		t.Fatalf("unexpected iOS node opts: %+v", opts)
+	}
+	hdrs := nodeRPCHeaders("tok", opts.AppID, "node-123")
+	hdrMap := map[string]string{}
+	for _, h := range hdrs {
+		hdrMap[h.Name] = h.Value
+	}
+	if hdrMap["x-app-id"] != IOSAppID || hdrMap["x-noise-connection-id"] != "node-123" {
+		t.Fatalf("unexpected iOS RPC headers: %+v", hdrMap)
+	}
+	var reg map[string]any
+	if err := json.Unmarshal(buildRegisterCapabilitiesPayload("node-123", opts.Platform, opts.DisplayName, opts.AppVersion), &reg); err != nil {
+		t.Fatalf("unmarshal reg: %v", err)
+	}
+	meta, _ := reg["device_metadata"].(map[string]any)
+	if reg["platform"] != "ios" || meta["device_family"] != "phone" {
+		t.Fatalf("unexpected iOS register payload: %+v", reg)
+	}
+
+	mc := &StefiMobileClient{
+		Platform:              ClientModeIOS,
+		Region:                "KR",
+		Lang:                  "ko-KR",
+		ClientTimezone:        "Asia/Seoul",
+		OmitIOSTimezoneHeader: true,
+	}
+	h := mc.buildHeadersWithOpts(false, false, true, nil)
+	if _, exists := h["X-Hatch-Client-Timezone"]; exists {
+		t.Fatalf("expected X-Hatch-Client-Timezone omitted when OmitIOSTimezoneHeader=true, got %q", h["X-Hatch-Client-Timezone"])
+	}
+	if mc.effectiveTimezone() != "Asia/Seoul" {
+		t.Fatalf("expected internal effectiveTimezone preserved, got %q", mc.effectiveTimezone())
+	}
+	var gotPath string
+	mc.doHTTPFn = func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) {
+		gotPath = targetURL
+		return &rawResp{StatusCode: 200, Body: []byte(`{"ok":true}`)}, nil
+	}
+	if _, err := mc.NativeAuthAppStartData(); err != nil || gotPath != "/hatch/native-auth/app-start-data" {
+		t.Fatalf("unexpected NativeAuthAppStartData result: err=%v path=%q", err, gotPath)
+	}
+
+	// Verify iOS node_id uses distinct namespace and stays preserved across syncMobileClientToAccount
+	winID := DeriveWindowsNodeID("seed-1")
+	iosID := DeriveIOSNodeID("seed-1")
+	if winID == iosID {
+		t.Fatalf("expected iOS and Windows node_id prefixes to differ, both got %q", iosID)
+	}
+	acc := &store.AccountRecord{
+		ID:             42,
+		DeviceInfoJSON: `{"platform":"ios","device_id":"seed-1","node_id":"` + iosID + `"}`,
+	}
+	mc.AbraAccessToken = "tok-test"
+	mc.NodeID = "" // simulate client created before NodeID was loaded
+	eng := &Engine{}
+	eng.syncMobileClientToAccount(acc, mc)
+	dpAfter, err := ParseDeviceProfile(acc.DeviceInfoJSON)
+	if err != nil || dpAfter == nil || dpAfter.NodeID != iosID || mc.NodeID != iosID {
+		t.Fatalf("expected syncMobileClientToAccount to preserve node_id=%q, got dp=%+v mc.NodeID=%q err=%v", iosID, dpAfter, mc.NodeID, err)
+	}
+	msAfter, err := ParseMobileSession(acc.MobileSession)
+	if err != nil || msAfter == nil || msAfter.NodeID != iosID || msAfter.Device == nil || msAfter.Device.NodeID != iosID {
+		t.Fatalf("expected MobileSession top-level & device node_id=%q, got %+v err=%v", iosID, msAfter, err)
+	}
+}

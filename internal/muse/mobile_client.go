@@ -309,6 +309,7 @@ type MobileSession struct {
 	DBLAccountCUID   string         `json:"dbl_account_cuid,omitempty"`
 	DBLNonce         string         `json:"dbl_nonce,omitempty"`
 	TokenRefreshedAt int64          `json:"token_refreshed_at,omitempty"`
+	NodeID           string         `json:"node_id,omitempty"`
 	Device           *DeviceProfile `json:"device,omitempty"`
 }
 
@@ -357,10 +358,12 @@ type StefiMobileClient struct {
 	RefreshToken      string
 	AccountID         string
 	IDForAYMH         string
+	NodeID            string
 	DBLAccountCUID    string
 	DBLNonce          string
 	TokenRefreshedAt  int64
-	DeviceLocked      bool
+	DeviceLocked          bool
+	OmitIOSTimezoneHeader bool
 	AuthState         string
 	CompletionHandle  string
 	SelectionState    string
@@ -603,7 +606,7 @@ func (c *StefiMobileClient) buildHeadersWithOpts(auth, jsonBody, includeAcceptLa
 	if c.Platform == ClientModeIOS && c.Region != "" {
 		h["X-Hatch-Region-Hint"] = c.Region
 	}
-	if tz := c.effectiveTimezone(); tz != "" {
+	if tz := c.effectiveTimezone(); tz != "" && !(c.Platform == ClientModeIOS && c.OmitIOSTimezoneHeader) {
 		h["X-Hatch-Client-Timezone"] = tz
 	}
 	if c.Platform == ClientModeAndroid && c.AndroidID != "" {
@@ -976,6 +979,20 @@ func (c *StefiMobileClient) OnboardingAssets() (map[string]any, error) {
 	r, err := c.doReqWithOpts("GET", "/onboarding/assets/cdn-urls?asset_names=video_1", "onboarding/assets/cdn-urls", false, false, nil, nil, &f)
 	if err != nil {
 		return nil, err
+	}
+	return parseJSONMap(r.Body), nil
+}
+
+// NativeAuthAppStartData performs the cold-start GET /hatch/native-auth/app-start-data
+// observed in the official iOS HatchApp binary before onboarding/auth interactions.
+func (c *StefiMobileClient) NativeAuthAppStartData() (map[string]any, error) {
+	f := false
+	r, err := c.doReqWithOpts("GET", "/native-auth/app-start-data", "native-auth/app-start-data", false, false, nil, nil, &f)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode < 200 || r.StatusCode >= 300 {
+		return nil, c.makeErr("native-auth/app-start-data", r)
 	}
 	return parseJSONMap(r.Body), nil
 }
@@ -2176,6 +2193,7 @@ func (c *StefiMobileClient) ExportDeviceProfile() DeviceProfile {
 		FamilyDeviceID: c.FamilyDeviceID,
 		ADID:           c.ADID,
 		IDForAYMH:      c.IDForAYMH,
+		NodeID:         c.NodeID,
 		Lang:           c.Lang,
 		AcceptLanguage: c.AcceptLanguage,
 		Region:         c.Region,
@@ -2238,6 +2256,7 @@ func (c *StefiMobileClient) ExportSession() MobileSession {
 		DBLAccountCUID:   c.DBLAccountCUID,
 		DBLNonce:         c.DBLNonce,
 		TokenRefreshedAt: c.TokenRefreshedAt,
+		NodeID:           c.NodeID,
 		Device:           &dp,
 	}
 	if c.Platform == ClientModeAndroid {
@@ -2655,6 +2674,11 @@ func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, pr
 		c.IDForAYMH = strings.TrimSpace(sess.IDForAYMH)
 	} else if dp.IDForAYMH != "" {
 		c.IDForAYMH = strings.TrimSpace(dp.IDForAYMH)
+	}
+	if strings.TrimSpace(sess.NodeID) != "" {
+		c.NodeID = strings.TrimSpace(sess.NodeID)
+	} else if strings.TrimSpace(dp.NodeID) != "" {
+		c.NodeID = strings.TrimSpace(dp.NodeID)
 	}
 
 	c.AbraAccessToken = strings.TrimSpace(sess.AbraAccessToken)

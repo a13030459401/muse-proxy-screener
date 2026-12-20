@@ -534,7 +534,8 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 					}
 				}
 			}
-			runWinNode := effProto == ClientModeWindows && wsSessionMode != "off"
+			runWinNode := (effProto == ClientModeWindows && wsSessionMode != "off") ||
+				(effProto == ClientModeIOS && (wsSessionMode == "both" || wsSessionMode == "all"))
 			cstLoc := time.FixedZone("CST", 8*3600)
 			lastVMWakeStr := strings.TrimSpace(acc.LastVMWakeAt)
 			if lastVMWakeStr == "" {
@@ -573,14 +574,23 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			// (MetaConfig + Noise Gateway /chat/subscribe + /client/register-capabilities + /api/ping + dwell)
 			var nodeRes *NodeSessionResult
 			if runWinNode {
-				nodeOpts := NodeSessionOptions{
-					DwellDuration:    time.Duration(wsDwellSec) * time.Second,
-					Platform:         "windows",
-					AppVersion:       WindowsBuildVersion,
-					DisplayName:      "Windows PC",
-					SendRuntimeState: true,
-					SkipMetaConfig:   !metaCfgEnabled,
-					LogFn:            logFn,
+				var nodeOpts NodeSessionOptions
+				if effProto == ClientModeIOS {
+					model := "iPhone"
+					if dp := mc.ExportDeviceProfile(); strings.TrimSpace(dp.Model) != "" {
+						model = dp.Model
+					}
+					nodeOpts = DefaultIOSNodeSessionOptions(time.Duration(wsDwellSec)*time.Second, model, !metaCfgEnabled, logFn)
+				} else {
+					nodeOpts = NodeSessionOptions{
+						DwellDuration:    time.Duration(wsDwellSec) * time.Second,
+						Platform:         "windows",
+						AppVersion:       WindowsBuildVersion,
+						DisplayName:      "Windows PC",
+						SendRuntimeState: true,
+						SkipMetaConfig:   !metaCfgEnabled,
+						LogFn:            logFn,
+					}
 				}
 				nodeRes = ConnectAndRunWindowsNodeSession(ctx, mc, acc, uri, nodeOpts)
 				if nodeRes != nil && nodeRes.VMID != "" && acc.VMID == "" {
@@ -683,7 +693,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			acc.Status = StatusLive
 			acc.StatusDetail = fmt.Sprintf("[%s] 已激活活号", modeTag)
 			newCount := acc.KeepaliveCount + 1
-			note := fmt.Sprintf("%s+VM保活成功 #%d (IP=%s, refresh=%v, web=%v, vm=%s)", modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, acc.VMID)
+			note := fmt.Sprintf("%s+VM保活成功 #%d (IP=%s, refresh=%v, web=%v, node=skip(%s), vm=%s)", modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, strings.ToLower(effProto), acc.VMID)
 			kaRes := &KeepaliveResult{
 				AccountID:      acc.ID,
 				Email:          acc.Email,
