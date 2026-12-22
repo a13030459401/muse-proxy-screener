@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -759,7 +760,8 @@ func TestV163MobileHeaderOrderMultiLocaleNamesAndDomains(t *testing.T) {
 		}
 	}
 
-	// 2. Multi-locale names produce distinct native names + pure lowercase ASCII pinyin/romanization
+	// 2. All locales return pure ASCII names (English/pinyin/words) with high diversity
+	nameASCIIRe := regexp.MustCompile(`^[A-Za-z]+$`)
 	seenLocales := map[string]int{}
 	for _, lang := range []string{"ko-KR", "vi-VN", "th-TH", "es-MX", "ja-JP", "de-DE", "zh-TW", "en-US"} {
 		uniq := map[string]bool{}
@@ -767,6 +769,12 @@ func TestV163MobileHeaderOrderMultiLocaleNamesAndDomains(t *testing.T) {
 			fn, ln, fp, lp := RandomNameWithPinyin(lang)
 			if fn == "" || ln == "" || fp == "" || lp == "" {
 				t.Fatalf("empty name component for lang=%s: %q %q %q %q", lang, fn, ln, fp, lp)
+			}
+			if !nameASCIIRe.MatchString(fn) || !nameASCIIRe.MatchString(ln) {
+				t.Fatalf("non-ASCII display name for lang=%s: %q %q", lang, fn, ln)
+			}
+			if fp != strings.ToLower(fn) || lp != strings.ToLower(ln) {
+				t.Fatalf("pinyin mismatch for lang=%s: %q/%q vs %q/%q", lang, fn, ln, fp, lp)
 			}
 			if normFP := NormalizePinyinASCII(fp); normFP != fp || normFP == "" {
 				t.Fatalf("non-ASCII pinyin for lang=%s: %q (norm=%q)", lang, fp, normFP)

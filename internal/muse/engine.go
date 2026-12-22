@@ -279,6 +279,16 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 	return out
 }
 
+var appStartDataGETUnsupported atomic.Bool
+
+func (e *Engine) allowDirtyProxy() bool {
+	if e == nil || e.Store == nil {
+		return false
+	}
+	v := strings.ToLower(strings.TrimSpace(e.Store.GetSettingDefault("allow_dirty_proxy", "false")))
+	return v == "true" || v == "1" || v == "yes"
+}
+
 func (e *Engine) activationPolicySettings() (sameCountryOnly bool, maxDailyAct int) {
 	sameCountryOnly = true
 	maxDailyAct = 3
@@ -409,6 +419,59 @@ func (e *Engine) FilterActivationProxies(list []store.ProxyRecord, targetCountry
 	out = append(out, orderedSame...)
 	out = append(out, orderedOther...)
 	return out, 0, skippedQuota
+}
+
+func (e *Engine) activationCountryFallbackEnabled() bool {
+	if e == nil || e.Store == nil {
+		return true
+	}
+	v := strings.ToLower(strings.TrimSpace(e.Store.GetSettingDefault("activation_country_fallback", "true")))
+	return v != "false" && v != "0" && v != "no"
+}
+
+// FilterActivationProxiesWithFallback tries same-country activation_only proxies first,
+// then falls back to Japan (JP), then to other countries when allowFallback is true.
+// All tiers respect cycle cooldown, daily cap, blacklist, and unusable filters.
+func (e *Engine) FilterActivationProxiesWithFallback(list []store.ProxyRecord, targetCountry string, sameCountryOnly bool, allowFallback bool, maxDailyAct int, today string) (ordered []store.ProxyRecord, tierLabel string, skippedCrossCountry int, skippedQuota int) {
+	ordered, skipCC, skipQ := e.FilterActivationProxies(list, targetCountry, sameCountryOnly, maxDailyAct, today)
+	if len(ordered) > 0 || !sameCountryOnly || !allowFallback {
+		return ordered, "same", skipCC, skipQ
+	}
+	if today == "" {
+		today = time.Now().Format("2006-01-02")
+	}
+	cycleMin, _, _ := e.ipCyclePolicySettings()
+	now := time.Now()
+	target := strings.ToUpper(strings.TrimSpace(targetCountry))
+	var jpList, otherList []store.ProxyRecord
+	for _, p := range list {
+		if store.IsBlockedTier(p.Tier) || p.Tier == store.TierUnusable {
+			continue
+		}
+		if cycleMin > 0 {
+			if ready, _ := store.ProxyCycleReady(p, cycleMin, now); !ready {
+				continue
+			}
+		} else if maxDailyAct > 0 && e.effectiveProxyDailyActRem(p, maxDailyAct, today) <= 0 {
+			continue
+		}
+		cc := strings.ToUpper(strings.TrimSpace(p.CountryCode))
+		if target != "" && cc == target {
+			continue
+		}
+		if cc == "JP" && target != "JP" {
+			jpList = append(jpList, p)
+		} else {
+			otherList = append(otherList, p)
+		}
+	}
+	if len(jpList) > 0 {
+		return e.OrderActivationProxies(jpList), "fallback_jp", 0, skipQ
+	}
+	if len(otherList) > 0 {
+		return e.OrderActivationProxies(otherList), "fallback_other", 0, skipQ
+	}
+	return nil, "none", skipCC, skipQ
 }
 
 // AccountTargetCountry resolves the effective country code of an account, preferring its real locked device_region
@@ -862,7 +925,7 @@ func (e *Engine) ProbeProxy(ctx context.Context, p store.ProxyRecord, maxFraudSc
 		c.SetLangWithRegion(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
 	}
 
-	if ipInfo.Proxy || (!allowHosting && ipInfo.Hosting) {
+	if (!e.allowDirtyProxy() && ipInfo.Proxy) || (!allowHosting && ipInfo.Hosting) {
 		res.Error = fmt.Sprintf("脏IP标记 (proxy=%v, hosting=%v)", ipInfo.Proxy, ipInfo.Hosting)
 		res.LatencyMS = int(time.Since(t0).Milliseconds())
 		saveProbe(store.TierUnusable, res.Error, false)
@@ -1149,7 +1212,10 @@ func (e *Engine) RegisterOnce(ctx context.Context, opt RegisterOptions) (*store.
 		return nil, fmt.Errorf("黑名单/触发年龄验证 IP 运行时拦截：当前出口 IP %s 曾触发死号或年龄验证，已中止注册", exitIP)
 	}
 	if ipInfo.Proxy {
-		return nil, fmt.Errorf("脏代理预检拦截：当前出口 IP %s (%s, %s) 被标记为 proxy=true，已中止注册", exitIP, ipInfo.CountryCode, ipInfo.ISP)
+		if !e.allowDirtyProxy() {
+			return nil, fmt.Errorf("脏代理预检拦截：当前出口 IP %s (%s, %s) 被标记为 proxy=true，已中止注册", exitIP, ipInfo.CountryCode, ipInfo.ISP)
+		}
+		e.log(opt.LogFn, "[注意] allow_dirty_proxy=true，已放行 proxy=true 出口 IP %s (%s, %s)", exitIP, ipInfo.CountryCode, ipInfo.ISP)
 	}
 	if ipInfo.CountryCode != "" {
 		c.SetLangWithRegion(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
@@ -1632,7 +1698,10 @@ func (e *Engine) registerMobileOnce(
 		return nil, fmt.Errorf("黑名单/触发年龄验证 IP 运行时拦截：当前出口 IP %s 曾触发死号或年龄验证，已中止注册", exitIP)
 	}
 	if ipInfo.Proxy {
-		return nil, fmt.Errorf("脏代理预检拦截：当前出口 IP %s (%s, %s) 被标记为 proxy=true，已中止注册", exitIP, ipInfo.CountryCode, ipInfo.ISP)
+		if !e.allowDirtyProxy() {
+			return nil, fmt.Errorf("脏代理预检拦截：当前出口 IP %s (%s, %s) 被标记为 proxy=true，已中止注册", exitIP, ipInfo.CountryCode, ipInfo.ISP)
+		}
+		e.log(opt.LogFn, "[注意] allow_dirty_proxy=true，已放行 proxy=true 出口 IP %s (%s, %s)", exitIP, ipInfo.CountryCode, ipInfo.ISP)
 	}
 	if ipInfo.CountryCode != "" {
 		c.SetLang(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
@@ -1660,19 +1729,25 @@ func (e *Engine) registerMobileOnce(
 	dob := RandomDOB()
 	e.log(opt.LogFn, "[%s] 目标邮箱=%s 姓名=%s %s (%s %s) 生日=%s", modeTag, email, lastName, firstName, lastPinyin, firstPinyin, dob)
 
-	// Step 1: Start Stefi session (+ Windows consent / iOS onboarding prefetch & warmup)
+	// Step 1: Start Stefi session (+ Windows consent / saved_accounts / iOS onboarding prefetch & warmup)
 	if mode == ClientModeWindows {
-		if _, cErr := c.CookieConsentStatus(); cErr == nil {
-			_, _ = c.RecordCookieConsent(false, true)
-		}
+		_, _ = c.CookieConsentStatus()
 	}
 	if _, err := c.Start(""); err != nil {
 		return nil, err
 	}
+	if mode == ClientModeWindows {
+		_, _ = c.SavedAccounts()
+	}
 	if mode == ClientModeIOS {
-		if e.Store == nil || e.Store.GetSettingDefault("ios_app_start_prefetch", "true") != "false" {
+		if (e.Store == nil || e.Store.GetSettingDefault("ios_app_start_prefetch", "true") != "false") && !appStartDataGETUnsupported.Load() {
 			if _, aErr := c.NativeAuthAppStartData(); aErr != nil {
-				e.log(opt.LogFn, "[%s] [app-start-data] 预热跳过: %v", modeTag, aErr)
+				if strings.Contains(aErr.Error(), "405") && strings.Contains(strings.ToLower(aErr.Error()), "no path defined") {
+					appStartDataGETUnsupported.Store(true)
+					e.log(opt.LogFn, "[%s] [app-start-data] 服务端不支持 GET (405)，已在本进程自动跳过后续预热", modeTag)
+				} else {
+					e.log(opt.LogFn, "[%s] [app-start-data] 预热跳过: %v", modeTag, aErr)
+				}
 			} else {
 				e.log(opt.LogFn, "[%s] [app-start-data] 原生启动预热完成", modeTag)
 			}
@@ -1750,7 +1825,7 @@ func (e *Engine) registerMobileOnce(
 				return nil, sErr
 			}
 		} else {
-			if sErr := sleepWithContext(ctx, time.Duration(2500+rand.Intn(2000))*time.Millisecond); sErr != nil {
+			if sErr := sleepWithContext(ctx, time.Duration(5000+rand.Intn(4000))*time.Millisecond); sErr != nil {
 				return nil, sErr
 			}
 		}
@@ -1861,20 +1936,33 @@ func (e *Engine) registerMobileOnce(
 		}
 	}
 
-	// Step 5: Native post-registration sequence (viewer/profile -> save_account -> dbl_provision -> sso_account_info -> sharing/recipients -> checkpoint/status -> attribution)
-	_, _ = c.ViewerProfile()
-	_, _ = c.SaveAccount()
-	_, _ = c.DBLProvision()
-	_, _ = c.SSOAccountInfo()
-	_, _ = c.SharingRecipients()
-	if cp, cpErr := c.CheckpointStatus(); cpErr == nil && len(cp) > 0 {
-		if cpRaw, _ := json.Marshal(cp); len(cpRaw) > 2 && len(cpRaw) < 200 {
-			e.log(opt.LogFn, "[%s] [checkpoint/status] %s", modeTag, string(cpRaw))
+	// Step 5: Native post-registration sequence
+	if mode == ClientModeWindows {
+		_, _ = c.OnboardingStatuses(localeUnderscore(c.Lang))
+		_, _ = c.SaveAccount()
+		if strings.TrimSpace(c.DBLAccountCUID) == "" || strings.TrimSpace(c.DBLNonce) == "" {
+			_, _ = c.DBLProvision()
 		}
-	}
-	if comp, err := c.AttributionComplianceAction(); err == nil {
-		if act, _ := comp["action"].(string); strings.EqualFold(act, "report") {
-			_, _ = c.ReportAttributionEvents("REGISTRATION", "FIRST_APP_LAUNCH")
+		if cp, cpErr := c.CheckpointStatus(); cpErr == nil && len(cp) > 0 {
+			if cpRaw, _ := json.Marshal(cp); len(cpRaw) > 2 && len(cpRaw) < 200 {
+				e.log(opt.LogFn, "[%s] [checkpoint/status] %s", modeTag, string(cpRaw))
+			}
+		}
+	} else {
+		_, _ = c.ViewerProfile()
+		_, _ = c.SaveAccount()
+		_, _ = c.DBLProvision()
+		_, _ = c.SSOAccountInfo()
+		_, _ = c.SharingRecipients()
+		if cp, cpErr := c.CheckpointStatus(); cpErr == nil && len(cp) > 0 {
+			if cpRaw, _ := json.Marshal(cp); len(cpRaw) > 2 && len(cpRaw) < 200 {
+				e.log(opt.LogFn, "[%s] [checkpoint/status] %s", modeTag, string(cpRaw))
+			}
+		}
+		if comp, err := c.AttributionComplianceAction(); err == nil {
+			if act, _ := comp["action"].(string); strings.EqualFold(act, "report") {
+				_, _ = c.ReportAttributionEvents("REGISTRATION", "FIRST_APP_LAUNCH")
+			}
 		}
 	}
 
@@ -2062,6 +2150,8 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 ) mobileActivationEval {
 	ev := mobileActivationEval{ExitIP: exitIP, ProxyURI: proxyURI}
 	sameCountryOnly, maxDailyAct := e.activationPolicySettings()
+	allowFallback := e.activationCountryFallbackEnabled()
+	strictSameCountry := sameCountryOnly && !allowFallback
 	targetCountry := ""
 	if c != nil {
 		targetCountry = strings.ToUpper(strings.TrimSpace(c.Region))
@@ -2161,7 +2251,7 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 						if retries <= 0 {
 							retries = 5
 						}
-						sw := e.retryMobileWaitlistWithProxySwitch(ctx, c, proxyURI, fallbacks, retries, allowActivationIP, targetCountry, sameCountryOnly, logFn, modeTag)
+						sw := e.retryMobileWaitlistWithProxySwitch(ctx, c, proxyURI, fallbacks, retries, allowActivationIP, targetCountry, strictSameCountry, logFn, modeTag)
 						if sw.ok {
 							ev.SwitchedClient = sw.client
 							if sw.exitIP != "" {
@@ -2195,11 +2285,16 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 	}
 	if !ev.Live && !ev.AgeRequired && ev.ChkType == "" && e.Store.GetSettingDefault("auto_refresh_waitlist_activation_ip", "true") == "true" {
 		if rawActProxies, err := e.Store.ListProxies(store.TierActivationOnly); err == nil && len(rawActProxies) > 0 {
-			actProxies, skipCC, skipQ := e.FilterActivationProxies(rawActProxies, targetCountry, sameCountryOnly, maxDailyAct, time.Now().Format("2006-01-02"))
+			actProxies, fbTier, skipCC, skipQ := e.FilterActivationProxiesWithFallback(rawActProxies, targetCountry, sameCountryOnly, allowFallback, maxDailyAct, time.Now().Format("2006-01-02"))
 			if len(actProxies) == 0 {
-				e.log(logFn, "[%s] [激活IP刷新] 无符合条件的激活节点 (目标国家=%s, 仅同国=%v, 日上限=%d, 跳过跨国=%d, 跳过满额=%d)，保持等待名单防止跨国/超载封号",
-					modeTag, targetCountry, sameCountryOnly, maxDailyAct, skipCC, skipQ)
+				e.log(logFn, "[%s] [激活IP刷新] 无符合条件的激活节点 (目标国家=%s, 仅同国=%v, 回退=%v, 日上限=%d, 跳过跨国=%d, 跳过满额=%d)，保持等待名单防止超载封号",
+					modeTag, targetCountry, sameCountryOnly, allowFallback, maxDailyAct, skipCC, skipQ)
 				return ev
+			}
+			if fbTier == "fallback_jp" {
+				e.log(logFn, "[%s] [激活IP刷新][跨国回退] 目标国家=%s 无可用节点，优先回退日本(JP)节点 (%d 个)", modeTag, targetCountry, len(actProxies))
+			} else if fbTier == "fallback_other" {
+				e.log(logFn, "[%s] [激活IP刷新][跨国回退] 目标国家=%s 与日本(JP)均无可用节点，回退其他国家节点 (%d 个)", modeTag, targetCountry, len(actProxies))
 			}
 			rotateAll := e.Store.GetSettingDefault("rotate_activation_proxies", "true") == "true"
 			blGuard := e.Store.GetBlacklistedIPSet()
@@ -2249,14 +2344,17 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 					continue
 				}
 				e.recordExitIPGeo(ipInfo)
-				if blGuard[ipInfo.IP] || ipInfo.Proxy {
+				if blGuard[ipInfo.IP] || (ipInfo.Proxy && !e.allowDirtyProxy()) {
 					alt.Close()
 					continue
 				}
-				if sameCountryOnly && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+				if strictSameCountry && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
 					e.log(logFn, "[%s] [激活IP刷新] 代理 #%d 实际出口国家=%s 与账号注册国家=%s 不一致，跳过防止跨国封号", modeTag, ap.ID, ipInfo.CountryCode, targetCountry)
 					alt.Close()
 					continue
+				}
+				if targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+					e.log(logFn, "[%s] [激活IP刷新][跨国回退] 代理 #%d 实际出口国家=%s (原注册国家=%s)", modeTag, ap.ID, ipInfo.CountryCode, targetCountry)
 				}
 				e.clearActivationDialFailure(ap.ID)
 				if !e.tryReserveActivationSlot(ap, maxDailyAct) {
@@ -2372,7 +2470,7 @@ func (e *Engine) retryMobileWaitlistWithProxySwitch(
 			alt.Close()
 			continue
 		}
-		if blGuard[ipInfo.IP] || ipInfo.Proxy {
+		if blGuard[ipInfo.IP] || (ipInfo.Proxy && !e.allowDirtyProxy()) {
 			alt.Close()
 			continue
 		}
@@ -3000,16 +3098,24 @@ func (e *Engine) ResolveRecheckProxies(acc *store.AccountRecord, opts RecheckOpt
 		return nil, fmt.Errorf("激活专用代理池 (activation_only) 为空，请先将确认可激活的 IP 归类到激活专用池")
 	}
 	sameCountryOnly, maxDailyAct := e.activationPolicySettings()
+	allowFallback := e.activationCountryFallbackEnabled()
 	targetCountry := AccountTargetCountry(acc, e.Store)
-	ordered, skipCC, skipQ := e.FilterActivationProxies(list, targetCountry, sameCountryOnly, maxDailyAct, time.Now().Format("2006-01-02"))
+	ordered, fbTier, skipCC, skipQ := e.FilterActivationProxiesWithFallback(list, targetCountry, sameCountryOnly, allowFallback, maxDailyAct, time.Now().Format("2006-01-02"))
 	if len(ordered) == 0 {
 		cycleMin, _, _ := e.ipCyclePolicySettings()
 		skipLabel := fmt.Sprintf("跳过今日满额=%d", skipQ)
 		if cycleMin > 0 {
 			skipLabel = fmt.Sprintf("跳过冷却中(<%dm)=%d", cycleMin, skipQ)
 		}
-		return nil, fmt.Errorf("无符合条件的同国激活专用代理 (目标国家=%s, 仅同国=%v, 日上限=%d, 跳过跨国=%d, %s)",
-			targetCountry, sameCountryOnly, maxDailyAct, skipCC, skipLabel)
+		return nil, fmt.Errorf("无符合条件的激活专用代理 (目标国家=%s, 仅同国=%v, 回退JP/其他=%v, 日上限=%d, 跳过跨国=%d, %s)",
+			targetCountry, sameCountryOnly, allowFallback, maxDailyAct, skipCC, skipLabel)
+	}
+	if opts.LogFn != nil {
+		if fbTier == "fallback_jp" {
+			e.log(opts.LogFn, "[跨国回退] 目标国家=%s 无可用同国激活节点，优先回退日本(JP)激活专用节点 (%d 个)", targetCountry, len(ordered))
+		} else if fbTier == "fallback_other" {
+			e.log(opts.LogFn, "[跨国回退] 目标国家=%s 与日本(JP)均无可用激活节点，回退其他国家激活专用节点 (%d 个)", targetCountry, len(ordered))
+		}
 	}
 	return ordered, nil
 }
@@ -3068,6 +3174,7 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 	}
 	targetCountry := AccountTargetCountry(acc, e.Store)
 	sameCountryOnly, _ := e.activationPolicySettings()
+	strictSameCountry := sameCountryOnly && !e.activationCountryFallbackEnabled()
 
 	enable2FA := e.Store.GetSettingDefault("enable_2fa", "false") == "true"
 	setPwd := e.Store.GetSettingDefault("set_password_after_activation", "false") == "true"
@@ -3076,12 +3183,13 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 	if effMode == ClientModeAndroid || effMode == ClientModeIOS || effMode == ClientModeWindows {
 		modeTag := strings.ToUpper(effMode)
 		attempted := false
+		skippedDead := 0
 		var lastUpgradeErr error
 		for _, p := range proxies {
 			pURI := strings.TrimSpace(p.URI)
 			if opts.SkipProxyURIs != nil && pURI != "" {
 				if _, dead := opts.SkipProxyURIs.Load(pURI); dead {
-					e.log(logFn, "[%s] 跳过本批已知失效/漂移代理: %s", modeTag, mproxy.MaskProxyDisplay(p.URI))
+					skippedDead++
 					continue
 				}
 			}
@@ -3153,10 +3261,13 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 				e.log(logFn, "[%s] [原IP漂移拦截] 原代理 %s 当前出口IP=%s 与原IP (%s) 不一致，拒绝切IP复核", modeTag, mproxy.MaskProxyDisplay(p.URI), ipInfo.IP, expectedAccountOriginalIP(acc))
 				continue
 			}
-			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && sameCountryOnly && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && strictSameCountry && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
 				mc.Close()
 				e.log(logFn, "[%s] [同国激活拦截] 代理 #%d 出口国家=%s 与账号目标国家=%s 不一致，跳过防止跨国封号", modeTag, p.ID, ipInfo.CountryCode, targetCountry)
 				continue
+			}
+			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+				e.log(logFn, "[%s] [跨国回退激活] 代理 #%d 出口国家=%s (原国家=%s)", modeTag, p.ID, ipInfo.CountryCode, targetCountry)
 			}
 			attempted = true
 			if !mc.DeviceLocked && ipInfo.CountryCode != "" {
@@ -3206,6 +3317,20 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 					}
 					if actErr != nil {
 						if me2, ok2 := actErr.(*MuseError); ok2 && (me2.StatusCode == 401 || strings.EqualFold(me2.ErrorType, "session_invalid")) {
+							if refErr != nil {
+								lowRef := strings.ToLower(refErr.Error())
+								if strings.Contains(lowRef, "invalid or expired frl access token") ||
+									strings.Contains(lowRef, "dbl_login 401") ||
+									strings.Contains(lowRef, "authentication error") {
+									msg := refErr.Error()
+									if len([]rune(msg)) > 180 {
+										msg = string([]rune(msg)[:180])
+									}
+									acc.StatusTag = "DEAD:session_revoked:" + time.Now().Format("2006-01-02")
+									acc.StatusDetail = fmt.Sprintf("[%s] Token 已永久失效，后续自动复核将跳过: %s", modeTag, msg)
+									e.log(logFn, "[%s] [永久401打标] 账号 %s 已标记 %s，后续全量复核自动跳过以免白耗激活节点", modeTag, acc.Email, acc.StatusTag)
+								}
+							}
 							_, _ = e.Store.UpsertAccount(acc)
 							mc.Close()
 							return nil, fmt.Errorf("账号 %s 原生 Token 会话已失效且无感续签失败: %v", acc.Email, refErr)
@@ -3320,6 +3445,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 				return acc, nil
 			}
 		}
+		if skippedDead > 0 {
+			e.log(logFn, "[%s] 已跳过本批已知失效/漂移代理 %d 个", modeTag, skippedDead)
+		}
 		if !attempted {
 			if opts.UseOriginalIP {
 				return acc, fmt.Errorf("原IP代理均连接/探活失败（原IP=%s），未切换其他IP", acc.RegisterIP)
@@ -3335,11 +3463,12 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 	profile := e.defaultWebTLSProfile(effMode)
 
 	attempted := false
+	skippedDeadWeb := 0
 	for _, p := range proxies {
 		pURI := strings.TrimSpace(p.URI)
 		if opts.SkipProxyURIs != nil && pURI != "" {
 			if _, dead := opts.SkipProxyURIs.Load(pURI); dead {
-				e.log(logFn, "跳过本批已知失效/漂移代理: %s", mproxy.MaskProxyDisplay(p.URI))
+				skippedDeadWeb++
 				continue
 			}
 		}
@@ -3380,10 +3509,13 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			e.log(logFn, "[原IP漂移拦截] 原代理 %s 当前出口IP=%s 与原IP (%s) 不一致，拒绝切IP复核", mproxy.MaskProxyDisplay(p.URI), ipInfo.IP, expectedAccountOriginalIP(acc))
 			continue
 		}
-		if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && sameCountryOnly && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+		if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && strictSameCountry && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
 			c.Close()
 			e.log(logFn, "[同国激活拦截] 代理 #%d 出口国家=%s 与账号目标国家=%s 不一致，跳过防止跨国封号", p.ID, ipInfo.CountryCode, targetCountry)
 			continue
+		}
+		if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
+			e.log(logFn, "[跨国回退激活] 代理 #%d 出口国家=%s (原国家=%s)", p.ID, ipInfo.CountryCode, targetCountry)
 		}
 		attempted = true
 		if ipInfo.CountryCode != "" {
@@ -3521,6 +3653,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 		if cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification || cls.Status == StatusWaitlist || cls.Status == StatusPendingActivation {
 			return acc, nil
 		}
+	}
+	if skippedDeadWeb > 0 {
+		e.log(logFn, "已跳过本批已知失效/漂移代理 %d 个", skippedDeadWeb)
 	}
 	if !attempted {
 		if opts.UseOriginalIP {
@@ -4699,7 +4834,7 @@ func (e *Engine) retryWaitlistWithProxySwitch(
 			alt.Close()
 			continue
 		}
-		if blGuard[ipInfo.IP] || ipInfo.Proxy {
+		if blGuard[ipInfo.IP] || (ipInfo.Proxy && !e.allowDirtyProxy()) {
 			e.log(logFn, "[等待名单-切IP重试] 出口 %s 为黑名单/年龄验证隔离或脏代理，跳过", ipInfo.IP)
 			alt.Close()
 			continue

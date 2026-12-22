@@ -71,13 +71,20 @@ func TestRandomNameWithPinyinAndEmailGeneration(t *testing.T) {
 		t.Fatalf("unexpected en email from name: %s", enEmail)
 	}
 
-	// End-to-end check with RandomNameWithPinyin
-	for _, lang := range []string{"ja", "zh-TW", "de-DE", "en-US"} {
-		_, _, fp, lp := RandomNameWithPinyin(lang)
+	// End-to-end check with RandomNameWithPinyin (must ALWAYS return pure ASCII letters regardless of lang)
+	nameASCIIRe := regexp.MustCompile(`^[A-Za-z]+$`)
+	for _, lang := range []string{"ja", "ko-KR", "vi-VN", "th-TH", "es-MX", "zh-TW", "de-DE", "en-US"} {
+		fn, ln, fp, lp := RandomNameWithPinyin(lang)
+		if !nameASCIIRe.MatchString(fn) || !nameASCIIRe.MatchString(ln) {
+			t.Fatalf("lang=%s returned non-ASCII display name: %q %q", lang, fn, ln)
+		}
+		if fp != strings.ToLower(fn) || lp != strings.ToLower(ln) {
+			t.Fatalf("lang=%s pinyin mismatch: (%q,%q) vs (%q,%q)", lang, fn, ln, fp, lp)
+		}
 		em := eng.GenerateEmailFromName("example.com", lang, fp, lp)
 		local := strings.Split(em, "@")[0]
 		wantPrefix := fp + lp
-		if strings.HasPrefix(strings.ToLower(lang), "ja") || strings.HasPrefix(strings.ToLower(lang), "zh") {
+		if strings.HasPrefix(strings.ToLower(lang), "ja") || strings.HasPrefix(strings.ToLower(lang), "zh") || strings.HasPrefix(strings.ToLower(lang), "ko") || strings.HasPrefix(strings.ToLower(lang), "vi") {
 			wantPrefix = lp + fp
 		}
 		if !strings.HasPrefix(local, wantPrefix) {

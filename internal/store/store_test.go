@@ -110,7 +110,7 @@ func TestV160KeepaliveAndSettingsMigration(t *testing.T) {
 		"webhook_auto_register":          "true",
 		"webhook_auto_register_workers":  "2",
 		"webhook_daily_ip_limit":         "5",
-		"keepalive_interval_min":         "15",
+		"keepalive_interval_min":         "60",
 		"keepalive_proxy_fail_threshold": "3",
 		"github_filter_max_nodes":        "1000",
 		"github_auto_interval_min":       "60",
@@ -632,5 +632,53 @@ func TestReconcileSplitTierExitIPs(t *testing.T) {
 	}
 	if tiers2["ovpn://b2:995"] != TierActivationOnly || tiers2["ovpn://b3:995"] != TierUnusable {
 		t.Fatalf("unexpected 2.2.2.2 tiers after reconcile: %+v", tiers2)
+	}
+}
+
+func TestV1640UpsertReconcileAndPausedFilterAndCandidateUnlock(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "v1640.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	now := st.nowStr()
+
+	// 1. UpsertProxies auto-reconciles split exit_ip tiers immediately
+	_, _ = st.DB.Exec(`INSERT INTO muse_proxies (dedup_key, uri, exit_ip, tier, locked_activation, last_error, created_at, updated_at) VALUES
+		('b1','sstp://blk:995','9.9.9.9','blacklisted',0,'dead',?,?)`, now, now)
+	if _, err := st.UpsertProxies([]ProxyRecord{{URI: "ovpn://blk2:995", ExitIP: "9.9.9.9", Tier: TierWaitlistOnly}}, true); err != nil {
+		t.Fatalf("UpsertProxies: %v", err)
+	}
+	for _, p := range func() []ProxyRecord { l, _ := st.FindProxiesByExitIP("9.9.9.9"); return l }() {
+		if p.Tier != TierBlacklisted || p.LockedActivation {
+			t.Fatalf("expected 9.9.9.9 auto-reconciled to blacklisted, got %+v", p)
+		}
+	}
+
+	// 2. RecordActivationOutcome 2-strike also unlocks & moves split candidate siblings
+	_, _ = st.DB.Exec(`INSERT INTO muse_proxies (dedup_key, uri, exit_ip, tier, locked_activation, created_at, updated_at) VALUES
+		('a1','sstp://act:995','8.8.8.8','activation_only',1,?,?),
+		('a2','ovpn://cand:995','8.8.8.8','candidate',0,?,?)`, now, now, now, now)
+	if blk, streak := st.RecordActivationOutcome(0, "8.8.8.8", "dead_checkpoint"); blk || streak != 1 {
+		t.Fatalf("strike 1 expected blk=false streak=1, got %v %d", blk, streak)
+	}
+	if blk, streak := st.RecordActivationOutcome(0, "8.8.8.8", "dead_checkpoint"); !blk || streak != 2 {
+		t.Fatalf("strike 2 expected blk=true streak=2, got %v %d", blk, streak)
+	}
+	for _, p := range func() []ProxyRecord { l, _ := st.FindProxiesByExitIP("8.8.8.8"); return l }() {
+		if p.Tier != TierBlacklisted || p.LockedActivation {
+			t.Fatalf("expected 8.8.8.8 activation+candidate moved to blacklisted, got %+v", p)
+		}
+	}
+
+	// 3. ListAccountsPaged ka_status=paused excludes unactivated waitlist accounts with empty keepalive_status
+	_, _ = st.UpsertAccount(&AccountRecord{Email: "wl@example.com", Status: "waitlist", KeepaliveEnabled: false, KeepaliveStatus: ""})
+	_, _ = st.UpsertAccount(&AccountRecord{Email: "lp@example.com", Status: "live", KeepaliveEnabled: false, KeepaliveStatus: "paused"})
+	items, total, _, err := st.ListAccountsPagedFilteredEx(AccountFilterOptions{KAStatus: "paused", Page: 1, PageSize: 50})
+	if err != nil {
+		t.Fatalf("ListAccountsPagedFilteredEx: %v", err)
+	}
+	if total != 1 || len(items) != 1 || items[0].Email != "lp@example.com" {
+		t.Fatalf("expected only lp@example.com in paused filter, got total=%d items=%+v", total, items)
 	}
 }

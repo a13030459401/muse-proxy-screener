@@ -25,8 +25,10 @@ import (
 const (
 	BaseURL           = "https://muse.ai"
 	DefaultTOSVersion = "ntm_create_account:default_v1_meta_account_v3+docs_v2"
-	Chrome131UA       = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	Chrome131SecCHUA  = `"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"`
+	Chrome131UA           = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	Chrome131SecCHUA      = `"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"`
+	WindowsWebViewUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0 HatchWindows/6.36.100.0"
+	WindowsWebViewSecCHUA = `"Microsoft Edge WebView2";v="159", "Chromium";v="159", "Not/A)Brand";v="8", "Microsoft Edge";v="159"`
 )
 
 const (
@@ -123,6 +125,7 @@ type Client struct {
 	HomeURL            string
 	TimeoutSec         int
 	CookieExps         map[string]int64
+	WindowsWebView     bool
 }
 
 func FormatAcceptLanguage(lang string) string {
@@ -297,6 +300,44 @@ func (c *Client) applyChromeHeaders(req *http.Request, extra map[string]string) 
 			"x-hatch-csrf-token",
 			"x-hatch-waterfall-id",
 			"x-hatch-caa-reg-entry-point",
+			"cookie",
+		}
+		return
+	}
+	if c.WindowsWebView {
+		req.Header.Set("user-agent", WindowsWebViewUA)
+		req.Header.Set("sec-ch-ua", WindowsWebViewSecCHUA)
+		req.Header.Set("sec-ch-ua-mobile", "?0")
+		req.Header.Set("sec-ch-ua-platform", `"Windows"`)
+		req.Header.Set("accept-language", c.AcceptLanguage)
+		for k, v := range extra {
+			req.Header.Set(k, v)
+		}
+		req.Header[http.PHeaderOrderKey] = []string{":method", ":authority", ":scheme", ":path"}
+		req.Header[http.HeaderOrderKey] = []string{
+			"content-length",
+			"pragma",
+			"cache-control",
+			"sec-ch-ua-platform",
+			"x-hatch-csrf-token",
+			"x-hatch-waterfall-id",
+			"x-hatch-caa-reg-entry-point",
+			"user-agent",
+			"sec-ch-ua",
+			"content-type",
+			"sec-ch-ua-mobile",
+			"upgrade-insecure-requests",
+			"accept",
+			"origin",
+			"sec-fetch-site",
+			"sec-fetch-mode",
+			"sec-fetch-user",
+			"sec-fetch-dest",
+			"referer",
+			"accept-encoding",
+			"accept-language",
+			"x-hatch-client-timezone",
+			"priority",
 			"cookie",
 		}
 		return
@@ -2022,7 +2063,65 @@ var (
 		{"Abigail", "abigail"}, {"Emily", "emily"}, {"Chloe", "chloe"}, {"Ella", "ella"},
 		{"Lily", "lily"}, {"Aria", "aria"}, {"Mia", "mia"},
 	}
+	wordFirst = []string{
+		"River", "Sky", "Luna", "Nova", "Sage", "Reed", "Stone", "Brook",
+		"Ash", "Wren", "Vale", "Rowan", "Briar", "Lake", "Storm", "Atlas",
+		"Echo", "Orion", "Hazel", "Amber", "Ivy", "Dawn", "Jade", "Cole",
+		"Ray", "Finn", "Leo", "Kai", "Zoe", "Milo", "Nora", "Iris",
+		"Cora", "Eden", "Jude", "Theo", "Arlo", "Nico", "Kira", "Maya",
+		"Skye", "Blair", "Quinn", "Vance", "Chase", "Rain", "Star", "Cloud",
+	}
+	wordLast = []string{
+		"Reed", "Stone", "Brook", "Vale", "Frost", "Lake", "Storm", "Grant",
+		"Hayes", "Cross", "Lane", "Ford", "West", "North", "Wood", "Moon",
+		"Star", "Cloud", "Snow", "Pine", "Oak", "Leaf", "Wave", "Field",
+		"Dale", "Glen", "Cliff", "Shaw", "Ward", "Bell", "Bird", "Fox",
+		"Wolf", "Hawk", "Dove", "Rose", "Fern", "Moss", "Clay", "Flint",
+		"Swift", "Bright", "Wild", "Calm", "Noble", "Clear", "Silver", "Gold",
+	}
+	asciiFirstPool []nameEntry
+	asciiLastPool  []nameEntry
 )
+
+func titleASCII(s string) string {
+	low := NormalizePinyinASCII(s)
+	if low == "" {
+		return ""
+	}
+	return strings.ToUpper(low[:1]) + low[1:]
+}
+
+func buildASCIIPool(groups [][]nameEntry, words []string) []nameEntry {
+	seen := map[string]bool{}
+	out := make([]nameEntry, 0, 256)
+	add := func(raw string) {
+		low := NormalizePinyinASCII(raw)
+		if len(low) < 2 || seen[low] {
+			return
+		}
+		seen[low] = true
+		disp := strings.ToUpper(low[:1]) + low[1:]
+		out = append(out, nameEntry{display: disp, pinyin: low})
+	}
+	for _, grp := range groups {
+		for _, it := range grp {
+			add(it.pinyin)
+		}
+	}
+	for _, w := range words {
+		add(w)
+	}
+	return out
+}
+
+func init() {
+	asciiFirstPool = buildASCIIPool([][]nameEntry{
+		enFirst, jaFirst, koFirst, viFirst, thFirst, esFirst, twFirst, deFirst,
+	}, wordFirst)
+	asciiLastPool = buildASCIIPool([][]nameEntry{
+		enLast, jaLast, koLast, viLast, thLast, esLast, twLast, deLast,
+	}, wordLast)
+}
 
 // NormalizePinyinASCII converts European accents/umlauts/eszett and filters down to lowercase ASCII letters [a-z].
 func NormalizePinyinASCII(s string) string {
@@ -2047,29 +2146,11 @@ func NormalizePinyinASCII(s string) string {
 	return b.String()
 }
 
-func RandomNameWithPinyin(lang string) (first, last, firstPinyin, lastPinyin string) {
-	p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(strings.Split(strings.Split(lang, ",")[0], ";")[0]), "_", "-"))
-	var fList, lList []nameEntry
-	switch {
-	case strings.HasPrefix(p, "ja"):
-		fList, lList = jaFirst, jaLast
-	case strings.HasPrefix(p, "ko"):
-		fList, lList = koFirst, koLast
-	case strings.HasPrefix(p, "vi"):
-		fList, lList = viFirst, viLast
-	case strings.HasPrefix(p, "th"):
-		fList, lList = thFirst, thLast
-	case strings.HasPrefix(p, "es"):
-		fList, lList = esFirst, esLast
-	case strings.HasPrefix(p, "de"):
-		fList, lList = deFirst, deLast
-	case p == "zh-tw" || p == "zh-hk" || strings.HasPrefix(p, "zh-hant"):
-		fList, lList = twFirst, twLast
-	default:
-		fList, lList = enFirst, enLast
-	}
-	fe := fList[rand.Intn(len(fList))]
-	le := lList[rand.Intn(len(lList))]
+// RandomNameWithPinyin always returns pure ASCII letters (English names, romanized pinyin, or natural words)
+// regardless of proxy country/language so registered names stay uniform ASCII while Accept-Language/device remain geo-aligned.
+func RandomNameWithPinyin(_ string) (first, last, firstPinyin, lastPinyin string) {
+	fe := asciiFirstPool[rand.Intn(len(asciiFirstPool))]
+	le := asciiLastPool[rand.Intn(len(asciiLastPool))]
 	return fe.display, le.display, fe.pinyin, le.pinyin
 }
 

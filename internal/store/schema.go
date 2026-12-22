@@ -96,9 +96,37 @@ func initSchema(db *sql.DB, driver string) error {
 			keepalive_status VARCHAR(32) NOT NULL DEFAULT '',
 			keepalive_note VARCHAR(512) NOT NULL DEFAULT '',
 			keepalive_fail_streak INT NOT NULL DEFAULT 0,
+			is_sold %s NOT NULL DEFAULT 0,
+			sold_at VARCHAR(32) NOT NULL DEFAULT '',
+			remark VARCHAR(512) NOT NULL DEFAULT '',
+			peer_connected %s NOT NULL DEFAULT 0,
+			peer_role VARCHAR(24) NOT NULL DEFAULT '',
+			peer_target_account_id BIGINT NOT NULL DEFAULT 0,
+			peer_target_email VARCHAR(191) NOT NULL DEFAULT '',
+			peer_target_name VARCHAR(191) NOT NULL DEFAULT '',
+			peer_target_muse_id VARCHAR(64) NOT NULL DEFAULT '',
+			peer_connected_at VARCHAR(32) NOT NULL DEFAULT '',
+			peer_count INT NOT NULL DEFAULT 0,
+			peer_max_limit INT NOT NULL DEFAULT 100,
+			peer_note VARCHAR(255) NOT NULL DEFAULT '',
 			created_at %s,
 			updated_at %s
-		)`, autoInc, longText, longText, longText, longText, longText, longText, boolType, tsDefault, tsDefault),
+		)`, autoInc, longText, longText, longText, longText, longText, longText, boolType, boolType, boolType, tsDefault, tsDefault),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS muse_peer_links (
+			id %s,
+			controller_account_id BIGINT NOT NULL DEFAULT 0,
+			controlled_account_id BIGINT NOT NULL DEFAULT 0,
+			controller_email VARCHAR(191) NOT NULL DEFAULT '',
+			controller_name VARCHAR(191) NOT NULL DEFAULT '',
+			controlled_email VARCHAR(191) NOT NULL DEFAULT '',
+			controlled_name VARCHAR(191) NOT NULL DEFAULT '',
+			peer_muse_id VARCHAR(64) NOT NULL DEFAULT '',
+			invite_fragment VARCHAR(255) NOT NULL DEFAULT '',
+			mode VARCHAR(32) NOT NULL DEFAULT 'controlled',
+			status VARCHAR(32) NOT NULL DEFAULT 'verified',
+			created_at %s
+		)`, autoInc, tsDefault),
 
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS muse_invite_codes (
 			id %s,
@@ -254,6 +282,19 @@ func initSchema(db *sql.DB, driver string) error {
 	ensureCol("muse_accounts", "keepalive_fail_streak", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
 	ensureCol("muse_accounts", "register_country", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
 	ensureCol("muse_accounts", "activation_country", "VARCHAR(16) NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "is_sold", "INTEGER NOT NULL DEFAULT 0", "TINYINT(1) NOT NULL DEFAULT 0")
+	ensureCol("muse_accounts", "sold_at", "VARCHAR(32) NOT NULL DEFAULT ''", "VARCHAR(32) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "remark", "VARCHAR(512) NOT NULL DEFAULT ''", "VARCHAR(512) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "peer_connected", "INTEGER NOT NULL DEFAULT 0", "TINYINT(1) NOT NULL DEFAULT 0")
+	ensureCol("muse_accounts", "peer_role", "VARCHAR(24) NOT NULL DEFAULT ''", "VARCHAR(24) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "peer_target_account_id", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0")
+	ensureCol("muse_accounts", "peer_target_email", "VARCHAR(191) NOT NULL DEFAULT ''", "VARCHAR(191) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "peer_target_name", "VARCHAR(191) NOT NULL DEFAULT ''", "VARCHAR(191) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "peer_target_muse_id", "VARCHAR(64) NOT NULL DEFAULT ''", "VARCHAR(64) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "peer_connected_at", "VARCHAR(32) NOT NULL DEFAULT ''", "VARCHAR(32) NOT NULL DEFAULT ''")
+	ensureCol("muse_accounts", "peer_count", "INT NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0")
+	ensureCol("muse_accounts", "peer_max_limit", "INT NOT NULL DEFAULT 100", "INT NOT NULL DEFAULT 100")
+	ensureCol("muse_accounts", "peer_note", "VARCHAR(255) NOT NULL DEFAULT ''", "VARCHAR(255) NOT NULL DEFAULT ''")
 
 	// Widen narrow VARCHAR columns on existing MySQL tables (device_info_json, cookies_exp_json, register_proxy, activation_proxy)
 	if isMySQL {
@@ -278,6 +319,10 @@ func initSchema(db *sql.DB, driver string) error {
 		"CREATE INDEX idx_accounts_status_id ON muse_accounts(status, id)",
 		"CREATE INDEX idx_accounts_keepalive ON muse_accounts(status, keepalive_enabled)",
 		"CREATE INDEX idx_accounts_ka_status ON muse_accounts(keepalive_status)",
+		"CREATE INDEX idx_accounts_peer_connected ON muse_accounts(peer_connected)",
+		"CREATE INDEX idx_accounts_peer_role ON muse_accounts(peer_role)",
+		"CREATE INDEX idx_peer_links_controller ON muse_peer_links(controller_account_id)",
+		"CREATE INDEX idx_peer_links_controlled ON muse_peer_links(controlled_account_id)",
 		"CREATE INDEX idx_accounts_redeemed ON muse_accounts(redeemed_invite_code)",
 		"CREATE INDEX idx_accounts_own_invite ON muse_accounts(own_invite_code)",
 		"CREATE INDEX idx_invites_status ON muse_invite_codes(status)",

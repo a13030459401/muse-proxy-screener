@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,7 +264,7 @@ func TestBuildNoiseWSSURLRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "wss://hatch.metaaivm.com/v1/noise?auth_token=tok123&vm_id=dad8ef07-9250-49f8-a3ff-4aeea838d8c7"
+	want := "wss://hatch.metaaivm.com/v1/noise?vm_id=dad8ef07-9250-49f8-a3ff-4aeea838d8c7&auth_token=tok123"
 	if got != want || host != "hatch.metaaivm.com" {
 		t.Fatalf("got (%q, %q), want (%q, hatch.metaaivm.com)", got, host, want)
 	}
@@ -273,6 +274,25 @@ func TestBuildNoiseWSSURLRouting(t *testing.T) {
 	gotLocal, hostLocal, err := buildNoiseWSSURLWithAuth("http://127.0.0.1:8080/ws", "", "")
 	if err != nil || hostLocal != "127.0.0.1" || gotLocal != "ws://127.0.0.1:8080/v1/noise" {
 		t.Fatalf("local rewrite unexpected: %q %q %v", gotLocal, hostLocal, err)
+	}
+	gotFull, hostFull, err := buildNoiseWSSURLWithOptions(NoiseDialOptions{
+		VMWSURL:     "wss://dad8ef07-9250-49f8-a3ff-4aeea838d8c7.metaaivm.com/",
+		VMAuthToken: "tok123",
+		NotaryToken: "nt456",
+		AppID:       GatewayNodeAppID,
+		AppVersion:  WindowsBuildVersion,
+		RequestID:   "req-uuid-1",
+	})
+	if err != nil || hostFull != "hatch.metaaivm.com" {
+		t.Fatalf("full noise URL error: %q %q %v", gotFull, hostFull, err)
+	}
+	for _, wantPart := range []string{"vm_id=dad8ef07-9250-49f8-a3ff-4aeea838d8c7", "auth_token=tok123", "notary_token=nt456", "app_id=1831149514895559", "app_version=6.36.100.0", "request_id=req-uuid-1"} {
+		if !strings.Contains(gotFull, wantPart) {
+			t.Fatalf("expected %q in %q", wantPart, gotFull)
+		}
+	}
+	if redFull := redactNoiseURL(gotFull); strings.Contains(redFull, "tok123") || strings.Contains(redFull, "nt456") {
+		t.Fatalf("redactNoiseURL leaked token: %q", redFull)
 	}
 }
 

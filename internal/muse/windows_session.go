@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -18,16 +19,17 @@ import (
 )
 
 const (
-	// Reversed verbatim from official Windows Muse 6.36.100.0 (Muse.Auth.dll / Muse.Core.dll).
-	MetaConfigEndpointURL = "https://api.meta.ai/metaconfig/metaconfig"
-	GatewayNodeAppID      = "1831149514895559"
-	IOSAppID              = "1408214714122653"
-	nodeServiceDaemon     = uint32(0) // Meta.TigonNoise.TnService.Daemon = 0
-	defaultNodeDwellSec   = 12
+	// Reversed verbatim from official Windows Muse 6.36.100.0 (Muse.Auth.dll / Muse.Core.dll) & live Fiddler capture.
+	MetaConfigEndpointURL            = "https://api.meta.ai/metaconfig/metaconfig"
+	MetaConfigSessionlessEndpointURL = "https://meta.graph.meta.com/mobileconfigsessionless"
+	GatewayNodeAppID                 = "1831149514895559"
+	IOSAppID                         = "1408214714122653"
+	nodeServiceDaemon                = uint32(0) // Meta.TigonNoise.TnService.Daemon = 0
+	defaultNodeDwellSec              = 12
 )
 
-// nativeMetaConfigParams merges the 28 native Muse.Auth params, 80 unitType=2 Embed/hatch/metaconfig.json params,
-// and 24 observed hatch_windows switches (129 unique params across 12 namespaces).
+// nativeMetaConfigParams matches the exact 127 params across 11 namespaces observed in live
+// Windows Muse 6.36.100.0 POST https://api.meta.ai/metaconfig/metaconfig captures.
 var nativeMetaConfigParams = []string{
 	"endo_rollout:alpha_takeover_download_url",
 	"endo_rollout:alpha_takeover_enabled",
@@ -111,7 +113,6 @@ var nativeMetaConfigParams = []string{
 	"hatch_web:home_device_help_url",
 	"hatch_web:home_link_claim_enabled",
 	"hatch_web:ios_app_store_uri",
-	"hatch_web:is_debug_build",
 	"hatch_web:is_tool_mocking_enabled_for_hatch",
 	"hatch_web:map_political_view",
 	"hatch_web:map_vector_style_dark",
@@ -157,7 +158,14 @@ var nativeMetaConfigParams = []string{
 	"hatch_windows:voyager_dictation_model",
 	"hatch_windows:voyager_dictation_ogg_opus",
 	"mwa_help_and_support:hatch_support_web_april_launch",
-	"silverstone_ios_lobster:experimental_vllm_proxy_api_key",
+}
+
+// sessionlessMetaConfigQueries matches live Windows 6.36.100.0 POST /mobileconfigsessionless verbatim.
+var sessionlessMetaConfigQueries = []string{
+	"automated_gating_killswitches_fb_16caf18eef21:better_gating_mc_verification_reload_busy_d137977039",
+	"endo_auth_rollout_device:auth_v2_web_session_renewal_disabled:home_link_support_url:legal_ai_partners_url:legal_birthday_info_url:legal_cookies_policy_url:legal_gen_ai_privacy_url:legal_gen_ai_rights_url:legal_help_center_url:legal_meta_ai_terms_url:legal_meta_privacy_url:legal_meta_terms_url:legal_muse_privacy_url:legal_sms_notifications_url:legal_supplemental_terms_url:screen_awake_linger_seconds:security_key_2fa_killswitch:security_key_help_url:time_spent_idle_timeout_ms",
+	"hatch_login:enable_passkey_login",
+	"hatch_windows_device:cu_blocked_domains:enable_web_setup_handoff:enable_web_signup:hide_landing_sign_up_button:muse_picker_redesign_killswitch",
 }
 
 // DeriveWindowsNodeID mirrors Muse.Core.Node.NodeIdentity.Derive:
@@ -184,21 +192,34 @@ func DeriveIOSNodeID(seed string) string {
 }
 
 // ResolveOrCreateNodeID returns a stable, unique per-account node_id persisted in acc.DeviceInfoJSON.
-// Existing persisted node_ids are always preserved unchanged across both Windows and iOS keepalive runs.
+// Existing persisted node_ids are always preserved unchanged on their matching platform.
+// When an iOS account runs an ephemeral Windows session, a Windows-namespaced node_id is derived
+// without overwriting the account's persisted iOS node_id.
 func ResolveOrCreateNodeID(acc *store.AccountRecord, mc *StefiMobileClient) string {
 	var dp *DeviceProfile
 	if acc != nil && strings.TrimSpace(acc.DeviceInfoJSON) != "" {
 		if parsed, err := ParseDeviceProfile(acc.DeviceInfoJSON); err == nil && parsed != nil {
 			dp = parsed
-			if id := strings.TrimSpace(dp.NodeID); id != "" {
-				if mc != nil {
-					mc.NodeID = id
-				}
-				return id
-			}
 		}
 	}
-	if mc != nil && strings.TrimSpace(mc.NodeID) != "" {
+	mcPlat := ""
+	if mc != nil {
+		mcPlat = strings.ToLower(strings.TrimSpace(mc.Platform))
+	}
+	dpPlat := ""
+	if dp != nil {
+		dpPlat = strings.ToLower(strings.TrimSpace(dp.Platform))
+	}
+	ephemeralCrossWin := mcPlat == ClientModeWindows && dpPlat != "" && dpPlat != ClientModeWindows
+	if !ephemeralCrossWin && dp != nil {
+		if id := strings.TrimSpace(dp.NodeID); id != "" {
+			if mc != nil {
+				mc.NodeID = id
+			}
+			return id
+		}
+	}
+	if !ephemeralCrossWin && mc != nil && strings.TrimSpace(mc.NodeID) != "" {
 		id := strings.TrimSpace(mc.NodeID)
 		if acc != nil && dp != nil {
 			dp.NodeID = id
@@ -218,11 +239,9 @@ func ResolveOrCreateNodeID(acc *store.AccountRecord, mc *StefiMobileClient) stri
 	if seed == "" && acc != nil {
 		seed = firstNonEmptyStr(acc.AccountIDMeta, acc.Email, fmt.Sprintf("acct-%d", acc.ID))
 	}
-	plat := ""
-	if mc != nil && strings.TrimSpace(mc.Platform) != "" {
-		plat = strings.ToLower(strings.TrimSpace(mc.Platform))
-	} else if dp != nil {
-		plat = strings.ToLower(strings.TrimSpace(dp.Platform))
+	plat := mcPlat
+	if plat == "" {
+		plat = dpPlat
 	}
 	nodeID := DeriveWindowsNodeID(seed)
 	if plat == ClientModeIOS {
@@ -231,7 +250,7 @@ func ResolveOrCreateNodeID(acc *store.AccountRecord, mc *StefiMobileClient) stri
 	if mc != nil {
 		mc.NodeID = nodeID
 	}
-	if acc != nil && dp != nil {
+	if !ephemeralCrossWin && acc != nil && dp != nil {
 		dp.NodeID = nodeID
 		if raw, err := json.Marshal(dp); err == nil {
 			acc.DeviceInfoJSON = string(raw)
@@ -293,6 +312,22 @@ type MetaConfigResult struct {
 	DurationMs  int64  `json:"duration_ms"`
 }
 
+func applyWindowsMetaConfigHeaderOrder(req *http.Request) {
+	if req == nil {
+		return
+	}
+	req.Header[http.PHeaderOrderKey] = []string{":method", ":authority", ":scheme", ":path"}
+	req.Header[http.HeaderOrderKey] = []string{
+		"authorization",
+		"x-api-version",
+		"accept",
+		"user-agent",
+		"accept-encoding",
+		"content-length",
+		"content-type",
+	}
+}
+
 // FetchMetaConfig sends POST https://api.meta.ai/metaconfig/metaconfig over the client's exact proxy & TLS profile.
 func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverride string) *MetaConfigResult {
 	t0 := time.Now()
@@ -333,11 +368,17 @@ func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverrid
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	ua := strings.TrimSpace(mc.UserAgent)
-	if ua == "" {
-		ua = BuildWindowsUserAgent(mc.Lang, mc.windowsOS)
+	var ua string
+	if mc.Platform == ClientModeWindows || strings.TrimSpace(mc.Platform) == "" {
+		ua = NormalizeWindowsNativeUserAgent(mc.UserAgent, mc.Lang, mc.windowsOS)
+	} else {
+		ua = strings.TrimSpace(mc.UserAgent)
+		if ua == "" {
+			ua = BuildWindowsUserAgent(mc.Lang, mc.windowsOS)
+		}
 	}
 	req.Header.Set("User-Agent", ua)
+	applyWindowsMetaConfigHeaderOrder(req)
 
 	resp, err := mc.Bundle.Client.Do(req)
 	res.DurationMs = time.Since(t0).Milliseconds()
@@ -374,6 +415,170 @@ func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverrid
 	return res
 }
 
+// FetchMetaConfigLite sends the secondary lightweight MetaConfig call observed on Windows 6.36.100.0
+// using X-API-Version: 1.0.0 and the short HatchWindows/6.36.100.0 User-Agent.
+func FetchMetaConfigLite(ctx context.Context, mc *StefiMobileClient, endpointOverride string) *MetaConfigResult {
+	t0 := time.Now()
+	res := &MetaConfigResult{QueryCount: 1}
+	if mc == nil || mc.Bundle == nil || mc.Bundle.Client == nil {
+		res.ErrorDetail = "client_unavailable"
+		return res
+	}
+	token := strings.TrimSpace(mc.AccessToken)
+	if token == "" {
+		res.ErrorDetail = "abra_token_missing"
+		return res
+	}
+	bodyBytes, err := json.Marshal(map[string]any{
+		"queries":    []string{"hatch_web:hatch_activation:hatch_agreement_url:hatch_use_ccv_redirect"},
+		"fetch_type": "ASYNC_FULL",
+		"unit_type":  2,
+	})
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	target := strings.TrimSpace(endpointOverride)
+	if target == "" {
+		target = MetaConfigEndpointURL
+	}
+	reqCtx := ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, bytes.NewReader(bodyBytes))
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-API-Version", "1.0.0")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", BuildWindowsShortUserAgent())
+	applyWindowsMetaConfigHeaderOrder(req)
+	resp, err := mc.Bundle.Client.Do(req)
+	res.DurationMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	res.StatusCode = resp.StatusCode
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(raw))
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		res.ErrorDetail = fmt.Sprintf("HTTP %d %s", resp.StatusCode, msg)
+		return res
+	}
+	var parsed struct {
+		Configs map[string]struct {
+			Fields []json.RawMessage `json:"fields"`
+		} `json:"configs"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		res.ErrorDetail = "invalid_json"
+		return res
+	}
+	for _, cfg := range parsed.Configs {
+		res.ValueCount += len(cfg.Fields)
+	}
+	res.OK = true
+	return res
+}
+
+// FetchMetaConfigSessionless sends POST https://meta.graph.meta.com/mobileconfigsessionless
+// matching live Windows 6.36.100.0 cold-start form encoding. Caller supplies clientToken (no hardcoded secret).
+func FetchMetaConfigSessionless(ctx context.Context, mc *StefiMobileClient, clientToken, endpointOverride string) *MetaConfigResult {
+	t0 := time.Now()
+	res := &MetaConfigResult{QueryCount: len(sessionlessMetaConfigQueries)}
+	if mc == nil || mc.Bundle == nil || mc.Bundle.Client == nil {
+		res.ErrorDetail = "client_unavailable"
+		return res
+	}
+	ct := strings.TrimSpace(clientToken)
+	if ct == "" {
+		res.ErrorDetail = "client_token_missing"
+		return res
+	}
+	qBytes, err := json.Marshal(sessionlessMetaConfigQueries)
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	devID := strings.ToUpper(strings.TrimSpace(mc.DeviceID))
+	if devID == "" {
+		devID = strings.ToUpper(uuid.NewString())
+	}
+	form := url.Values{}
+	form.Set("queries", string(qBytes))
+	form.Set("device_id", devID)
+	form.Set("unit_type", "1")
+	form.Set("api_version", "9")
+	form.Set("fetch_type", "ASYNC_FULL")
+
+	target := strings.TrimSpace(endpointOverride)
+	if target == "" {
+		target = MetaConfigSessionlessEndpointURL
+	}
+	reqCtx := ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, strings.NewReader(form.Encode()))
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	req.Header.Set("Authorization", fmt.Sprintf("OAuth FRL|%s|%s", WindowsNativeAppID, ct))
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	var ua string
+	if mc.Platform == ClientModeWindows || strings.TrimSpace(mc.Platform) == "" {
+		ua = NormalizeWindowsNativeUserAgent(mc.UserAgent, mc.Lang, mc.windowsOS)
+	} else {
+		ua = strings.TrimSpace(mc.UserAgent)
+		if ua == "" {
+			ua = BuildWindowsUserAgent(mc.Lang, mc.windowsOS)
+		}
+	}
+	req.Header.Set("User-Agent", ua)
+	applyWindowsMetaConfigHeaderOrder(req)
+	resp, err := mc.Bundle.Client.Do(req)
+	res.DurationMs = time.Since(t0).Milliseconds()
+	if err != nil {
+		res.ErrorDetail = err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	res.StatusCode = resp.StatusCode
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(raw))
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		res.ErrorDetail = fmt.Sprintf("HTTP %d %s", resp.StatusCode, msg)
+		return res
+	}
+	var parsed struct {
+		Configs map[string]struct {
+			Fields []json.RawMessage `json:"fields"`
+		} `json:"configs"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		res.ErrorDetail = "invalid_json"
+		return res
+	}
+	for _, cfg := range parsed.Configs {
+		res.ValueCount += len(cfg.Fields)
+	}
+	res.OK = true
+	return res
+}
+
 // NodeSessionOptions configures a simulated Windows Muse desktop open-and-close Node session.
 type NodeSessionOptions struct {
 	DwellDuration      time.Duration
@@ -386,8 +591,9 @@ type NodeSessionOptions struct {
 	IncludeNoiseConnID bool   // optional x-noise-connection-id header for iOS gray testing
 	SendRuntimeState   bool   // default true
 	SkipMetaConfig     bool
-	MetaConfigURL      string // test override
-	GatewayAuthToken   string // optional bearer token for Node RPC headers
+	MetaConfigURL      string         // test override
+	GatewayAuthToken   string         // optional bearer token for Node RPC headers
+	PreFetchedVMs      map[string]any // optional cached /fetch_vms payload to avoid duplicate fetch
 	LogFn              func(string)
 }
 
@@ -430,6 +636,7 @@ type NodeSessionResult struct {
 	RuntimeStateOK     bool              `json:"runtime_state_ok,omitempty"`
 	RuntimeStateResp   string            `json:"runtime_state_response,omitempty"`
 	MetaConfig         *MetaConfigResult `json:"metaconfig,omitempty"`
+	MetaConfigLite     *MetaConfigResult `json:"metaconfig_lite,omitempty"`
 	DwellMs            int64             `json:"dwell_ms"`
 	TotalMs            int64             `json:"total_ms"`
 	Error              string            `json:"error,omitempty"`
@@ -544,7 +751,7 @@ func extractStringSlice(v any) []string {
 //  1. POST /chat/subscribe (keeps stream open in background until dwell ends)
 //  2. POST /client/register-capabilities (node_id + platform="windows" + device_metadata)
 //  3. POST /api/ping (reads presence: active/away)
-//  4. Optional POST /client/runtime-state (app_visibility="shown")
+//  4. Optional POST /client/runtime-state (app_visibility="foreground")
 //  5. Dwell for opts.DwellDuration, then gracefully close stream and gateway.
 func RunWindowsNodeSession(ctx context.Context, gw *NoiseGatewayClient, nodeID string, opts NodeSessionOptions) *NodeSessionResult {
 	t0 := time.Now()
@@ -738,9 +945,16 @@ func ConnectAndRunWindowsNodeSession(ctx context.Context, mc *StefiMobileClient,
 				opts.LogFn(fmt.Sprintf("[MetaConfig] 跳过/失败 (%s, %dms)", mcRes.ErrorDetail, mcRes.DurationMs))
 			}
 		}
+		if strings.EqualFold(opts.Platform, ClientModeWindows) || strings.TrimSpace(opts.Platform) == "" {
+			liteRes := FetchMetaConfigLite(ctx, mc, opts.MetaConfigURL)
+			res.MetaConfigLite = liteRes
+			if opts.LogFn != nil && !liteRes.OK {
+				opts.LogFn(fmt.Sprintf("[MetaConfig-Lite] 跳过/失败 (%s, %dms)", liteRes.ErrorDetail, liteRes.DurationMs))
+			}
+		}
 	}
 
-	vmInfo, vmErr := ResolveAndWakeVM(ctx, mc)
+	vmInfo, vmErr := ResolveAndWakeVMWithCached(ctx, mc, opts.PreFetchedVMs)
 	if vmErr != nil {
 		res.Error = fmt.Sprintf("wake_vm: %v", vmErr)
 		res.TotalMs = time.Since(t0).Milliseconds()
@@ -751,7 +965,27 @@ func ConnectAndRunWindowsNodeSession(ctx context.Context, mc *StefiMobileClient,
 		acc.VMID = vmInfo.VMID
 	}
 
-	gw, gwErr := DialNoiseGateway(ctx, vmInfo.WSURL, vmInfo.AuthToken, mc.UserAgent, proxyURI)
+	dialOpts := BuildNoiseDialOptions(mc, vmInfo, proxyURI)
+	if aid := strings.TrimSpace(opts.AppID); aid != "" {
+		dialOpts.AppID = aid
+	}
+	if ver := strings.TrimSpace(opts.AppVersion); ver != "" {
+		dialOpts.AppVersion = ver
+	}
+	if strings.TrimSpace(dialOpts.RequestID) == "" {
+		dialOpts.RequestID = uuid.NewString()
+	}
+	if strings.EqualFold(opts.Platform, ClientModeWindows) || strings.TrimSpace(opts.Platform) == "" {
+		if dialOpts.AppID == "" {
+			dialOpts.AppID = GatewayNodeAppID
+		}
+		if dialOpts.AppVersion == "" {
+			dialOpts.AppVersion = WindowsBuildVersion
+		}
+		dialOpts.OmitSubprotocol = true
+		dialOpts.OmitUserAgent = true
+	}
+	gw, gwErr := DialNoiseGatewayWithOptions(ctx, dialOpts)
 	if gwErr != nil {
 		res.Error = fmt.Sprintf("dial_gateway: %v", gwErr)
 		res.TotalMs = time.Since(t0).Milliseconds()
@@ -764,6 +998,7 @@ func ConnectAndRunWindowsNodeSession(ctx context.Context, mc *StefiMobileClient,
 	nodeRes := RunWindowsNodeSession(ctx, gw, nodeID, opts)
 	nodeRes.VMID = vmInfo.VMID
 	nodeRes.MetaConfig = res.MetaConfig
+	nodeRes.MetaConfigLite = res.MetaConfigLite
 	nodeRes.TotalMs = time.Since(t0).Milliseconds()
 	return nodeRes
 }

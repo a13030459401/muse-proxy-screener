@@ -18,7 +18,7 @@ const (
 	hatchOIDCGraphMintURL   = "https://meta.graph.meta.com/oidc_callback_uri/"
 	hatchOIDCRedirectURI    = "https://auth.muse.ai/oidc/muse/"
 	hatchOIDCDesktopNextURL = `{"next_url":"https:\/\/muse.ai\/"}`
-	hatchOIDCDesktopUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	hatchOIDCDesktopUA      = WindowsWebViewUA
 	hatchOIDCIOSSafari260UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
 	hatchOIDCIOSSafari180UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 )
@@ -35,6 +35,16 @@ func oidcUserAgentForClient(c *Client) string {
 		return hatchOIDCIOSSafari260UA
 	}
 	return hatchOIDCDesktopUA
+}
+
+func isOIDCWindowsWebView(c *Client) bool {
+	if c == nil {
+		return true
+	}
+	if c.WindowsWebView {
+		return true
+	}
+	return !strings.Contains(strings.ToLower(strings.TrimSpace(c.Profile)), "ios")
 }
 
 func oidcAcceptLanguage(c *Client) string {
@@ -91,6 +101,11 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 		"accept":     {"text/html,application/xhtml+xml,application/json"},
 		"referer":    {"https://muse.ai/"},
 		"user-agent": {ua},
+	}
+	if isOIDCWindowsWebView(c) {
+		req1.Header.Set("sec-ch-ua-platform", `"Windows"`)
+		req1.Header.Set("sec-ch-ua", WindowsWebViewSecCHUA)
+		req1.Header.Set("sec-ch-ua-mobile", "?0")
 	}
 	if acceptLang != "" {
 		req1.Header.Set("accept-language", acceptLang)
@@ -214,6 +229,11 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 		"accept":     {"text/html,application/xhtml+xml,application/json"},
 		"referer":    {"https://muse.ai/"},
 		"user-agent": {ua},
+	}
+	if isOIDCWindowsWebView(c) {
+		req3.Header.Set("sec-ch-ua-platform", `"Windows"`)
+		req3.Header.Set("sec-ch-ua", WindowsWebViewSecCHUA)
+		req3.Header.Set("sec-ch-ua-mobile", "?0")
 	}
 	if acceptLang != "" {
 		req3.Header.Set("accept-language", acceptLang)

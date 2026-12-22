@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -48,8 +49,9 @@ const (
 	// Aligned with Windows desktop Muse (Muse.Auth.dll v6.36.100.0, EndoForWindows / HatchWindows)
 	WindowsAppName      = "EndoForWindows"
 	WindowsProductName  = "HatchWindows"
-	WindowsAppVersion   = "6.36.100"
+	WindowsAppVersion   = "6.36.100.0"
 	WindowsBuildVersion = "6.36.100.0"
+	WindowsBuildNumber  = "100"
 	WindowsNativeAppID  = "1741031240327962"
 
 	DefaultMobileTOSVersion = "ntm_create_account:default_v1_meta_account_v3+docs_v2"
@@ -68,6 +70,7 @@ type windowsOSSpec struct {
 }
 
 var windowsOSProfiles = []windowsOSSpec{
+	{"10.0", "10.0.26300", "Win64; x64", "2"},
 	{"10.0", "10.0.26100", "Win64; x64", "1"},
 	{"10.0", "10.0.22631", "Win64; x64", "1.25"},
 	{"10.0", "10.0.22621", "Win64; x64", "1.5"},
@@ -240,24 +243,35 @@ func BuildWindowsUserAgent(lang string, spec *windowsOSSpec) string {
 	if spec != nil {
 		w = *spec
 	}
-	if w.NTVer == "" {
-		w.NTVer = "10.0"
-	}
 	if w.OSBuild == "" {
-		w.OSBuild = "10.0.26100"
-	}
-	if w.Arch == "" {
-		w.Arch = "Win64; x64"
+		w.OSBuild = "10.0.26300"
 	}
 	if w.Scale == "" {
-		w.Scale = "1"
+		w.Scale = "2"
 	}
+	// Verified verbatim against live Windows Muse 6.36.100.0 capture (mobileconfigsessionless & metaconfig).
 	return fmt.Sprintf(
-		"%s/%s (Windows NT %s; %s) [FBAN/%s;FBAV/%s;FBBV/%s;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/%s;FBSS/%s;FBCR/;FBID/desktop;FBLC/%s;FBOP/0]",
-		WindowsProductName, WindowsAppVersion, w.NTVer, w.Arch,
-		WindowsAppName, WindowsAppVersion, WindowsBuildVersion,
+		"[FBAN/%s;FBAV/%s;FBBV/%s;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/%s;FBSS/%s;FBCR/;FBID/desktop;FBLC/%s;FBOP/0]",
+		WindowsAppName, WindowsBuildVersion, WindowsBuildNumber,
 		w.OSBuild, w.Scale, localeUnderscore(lang),
 	)
+}
+
+// BuildWindowsShortUserAgent matches the secondary HatchWindows UA observed on
+// lightweight metaconfig, onboarding_statuses, and chandra requests.
+func BuildWindowsShortUserAgent() string {
+	return fmt.Sprintf("%s/%s (Windows NT 10.0; Win64; x64)", WindowsProductName, WindowsBuildVersion)
+}
+
+// NormalizeWindowsNativeUserAgent upgrades any empty or legacy/mismatched Windows UA
+// to the live-verified Windows 6.36.100.0 EndoForWindows format.
+func NormalizeWindowsNativeUserAgent(ua, lang string, spec *windowsOSSpec) string {
+	trimmed := strings.TrimSpace(ua)
+	wantPrefix := fmt.Sprintf("[FBAN/%s;FBAV/%s;FBBV/%s;", WindowsAppName, WindowsBuildVersion, WindowsBuildNumber)
+	if trimmed == "" || !strings.HasPrefix(trimmed, wantPrefix) {
+		return BuildWindowsUserAgent(lang, spec)
+	}
+	return trimmed
 }
 
 // DeviceProfile locks an account's complete virtual hardware, OS, User-Agent, locale, and TLS fingerprint
@@ -578,7 +592,11 @@ func (c *StefiMobileClient) buildHeadersWithOpts(auth, jsonBody, includeAcceptLa
 			h["Cookie"] = "datr=" + c.Datr
 		}
 		for k, v := range extra {
-			h[k] = v
+			if v == "" {
+				delete(h, k)
+			} else {
+				h[k] = v
+			}
 		}
 		return h
 	}
@@ -628,7 +646,23 @@ func (c *StefiMobileClient) buildHeadersWithOpts(auth, jsonBody, includeAcceptLa
 }
 
 func (c *StefiMobileClient) applyMobileHeaderOrder(req *http.Request) {
-	if req == nil || c.Platform == ClientModeWindows {
+	if req == nil {
+		return
+	}
+	if c.Platform == ClientModeWindows {
+		req.Header[http.PHeaderOrderKey] = []string{":method", ":authority", ":scheme", ":path"}
+		req.Header[http.HeaderOrderKey] = []string{
+			"authorization",
+			"x-api-version",
+			"accept",
+			"user-agent",
+			"x-hatch-client-timezone",
+			"accept-language",
+			"accept-encoding",
+			"content-length",
+			"content-type",
+			"cookie",
+		}
 		return
 	}
 	if c.Platform == ClientModeIOS {
@@ -1325,12 +1359,105 @@ func (c *StefiMobileClient) ViewerProfile() (map[string]any, error) {
 }
 
 func (c *StefiMobileClient) CheckpointStatus() (map[string]any, error) {
-	r, err := c.doReq("GET", "/checkpoint/status", "checkpoint/status", true, false, nil)
+	var extra map[string]string
+	if c.Platform == ClientModeWindows {
+		// Verified on Windows 6.36.100.0: minimal headers without UA/Accept-Language/Timezone/Cookie.
+		extra = map[string]string{"User-Agent": "", "Accept-Language": "", "X-Hatch-Client-Timezone": "", "Cookie": ""}
+	}
+	r, err := c.doReqWithOpts("GET", "/checkpoint/status", "checkpoint/status", true, false, nil, extra, nil)
 	if err != nil {
 		return nil, err
 	}
 	if r.StatusCode != 200 {
 		return parseJSONMap(r.Body), c.makeErr("checkpoint/status", r)
+	}
+	return parseJSONMap(r.Body), nil
+}
+
+// VerifyOAuthToken calls GET /hatch/verify_oauth_token (Windows 6.36.100.0 post-auth check).
+// If oauthToken is empty, falls back to c.AccessToken.
+func (c *StefiMobileClient) VerifyOAuthToken(oauthToken string) (map[string]any, error) {
+	tok := strings.TrimSpace(oauthToken)
+	if tok == "" {
+		tok = strings.TrimSpace(c.AccessToken)
+	}
+	var extra map[string]string
+	if c.Platform == ClientModeWindows {
+		extra = map[string]string{"User-Agent": "", "Accept-Language": "", "X-Hatch-Client-Timezone": "", "Cookie": ""}
+	} else {
+		extra = map[string]string{}
+	}
+	if tok != "" {
+		extra["Authorization"] = "Bearer " + tok
+	}
+	r, err := c.doReqWithOpts("GET", "/verify_oauth_token", "verify_oauth_token", true, false, nil, extra, nil)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != 200 {
+		return nil, c.makeErr("verify_oauth_token", r)
+	}
+	return parseJSONMap(r.Body), nil
+}
+
+// SendChandraEvent posts a Windows desktop interaction telemetry event to POST /hatch/chandra.
+func (c *StefiMobileClient) SendChandraEvent(eventName, actionTarget, actionType, surface, webUA, sessionID string, userID int64) (map[string]any, error) {
+	if strings.TrimSpace(eventName) == "" {
+		eventName = "hatch_page_load"
+	}
+	if strings.TrimSpace(actionTarget) == "" {
+		actionTarget = "app_root"
+	}
+	if strings.TrimSpace(actionType) == "" {
+		actionType = "page_load"
+	}
+	if strings.TrimSpace(surface) == "" {
+		surface = "app_load"
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = uuid.NewString()
+	}
+	if strings.TrimSpace(webUA) == "" {
+		webUA = fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0 %s/%s", WindowsProductName, WindowsBuildVersion)
+	}
+	nowMs := time.Now().UnixMilli()
+	body := map[string]any{
+		"appID":     WindowsNativeAppID,
+		"timestamp": nowMs,
+		"entries":   []any{},
+		"typed_events": map[string]any{
+			"interaction_logger": []map[string]any{
+				{
+					"eventName":      eventName,
+					"actionTarget":   actionTarget,
+					"actionType":     actionType,
+					"metadata":       map[string]any{"surface": surface},
+					"timestamp":      nowMs,
+					"client_surface": "windows_embed",
+					"userAgent":      webUA,
+					"uri":            "https://muse.ai/",
+					"session_id":     sessionID,
+					"userID":         userID,
+					"ipAddress":      "null",
+				},
+			},
+			"impressions": []any{},
+			"time_spent":  []any{},
+			"qpl":         []any{},
+			"other":       []any{},
+			"upl":         []any{},
+		},
+	}
+	var extra map[string]string
+	if c.Platform == ClientModeWindows {
+		extra = map[string]string{"User-Agent": BuildWindowsShortUserAgent(), "Accept-Language": "", "X-Hatch-Client-Timezone": "", "Cookie": ""}
+	}
+	r, err := c.doReqWithOpts("POST", "/chandra", "chandra", true, true, body, extra, nil)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != 200 {
+		return nil, c.makeErr("chandra", r)
 	}
 	return parseJSONMap(r.Body), nil
 }
@@ -1740,7 +1867,15 @@ func (c *StefiMobileClient) FetchSubscription() (map[string]any, error) {
 }
 
 func (c *StefiMobileClient) FetchVMs() (map[string]any, error) {
-	r, err := c.doReq("GET", "/fetch_vms", "fetch_vms", true, false, nil)
+	path := "/fetch_vms"
+	var extra map[string]string
+	if c.Platform == ClientModeWindows {
+		// Verified verbatim on Windows 6.36.100.0: ?notary_token=true returns vm_notary_tokens["/v1/noise"]
+		// required by wss://hatch.metaaivm.com/v1/noise; minimal headers keep only X-Hatch-Client-Timezone.
+		path = "/fetch_vms?notary_token=true"
+		extra = map[string]string{"User-Agent": "", "Accept-Language": "", "Cookie": ""}
+	}
+	r, err := c.doReqWithOpts("GET", path, "fetch_vms", true, false, nil, extra, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1821,10 +1956,23 @@ func (c *StefiMobileClient) WakeVM(vmID string) (string, error) {
 	if target == "" {
 		return "", nil
 	}
-	r, err := c.doReq("POST", "/vm/wake", "vm/wake", true, true, map[string]any{
+	body := map[string]any{
 		"vm_id":       target,
 		"retry_count": 0,
-	})
+	}
+	var extra map[string]string
+	if c.Platform == ClientModeWindows {
+		sessID := strings.ToUpper(strings.TrimSpace(c.QPLJoinID))
+		if sessID == "" {
+			sessID = strings.ToUpper(uuid.NewString())
+		}
+		body["wake_trigger"] = "native_list_load"
+		body["start_source"] = "request_dispatch"
+		body["client_app_session_id"] = sessID
+		body["app_state"] = "active"
+		extra = map[string]string{"User-Agent": "", "Accept-Language": "", "X-Hatch-Client-Timezone": "", "Cookie": ""}
+	}
+	r, err := c.doReqWithOpts("POST", "/vm/wake", "vm/wake", true, true, body, extra, nil)
 	if err != nil {
 		return "", err
 	}
@@ -2060,7 +2208,7 @@ func DeterministicDeviceProfile(seed, platform, tlsProfile, lang string) DeviceP
 			ViewportWD:     "1440x900",
 			ViewportDPR:    w.Scale,
 			AppVersion:     WindowsAppVersion,
-			BuildNumber:    WindowsBuildVersion,
+			BuildNumber:    WindowsBuildNumber,
 			TLSProfile:     fp,
 			DeviceID:       deterministicUUID("dev|"+seed, true),
 			FamilyDeviceID: deterministicUUID("fdev|"+seed, true),
@@ -2219,8 +2367,9 @@ func (c *StefiMobileClient) ExportDeviceProfile() DeviceProfile {
 		}
 	case ClientModeWindows:
 		dp.AppVersion = WindowsAppVersion
-		dp.BuildNumber = WindowsBuildVersion
+		dp.BuildNumber = WindowsBuildNumber
 		dp.Model = "PC"
+		dp.UserAgent = NormalizeWindowsNativeUserAgent(c.UserAgent, c.Lang, c.windowsOS)
 		if c.windowsOS != nil {
 			dp.OSVersion = c.windowsOS.OSBuild
 			dp.OSBuild = c.windowsOS.OSBuild
@@ -2589,11 +2738,7 @@ func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, pr
 			spec.OSBuild = dp.OSVersion
 		}
 		c.windowsOS = &spec
-		if strings.TrimSpace(dp.UserAgent) != "" {
-			c.UserAgent = dp.UserAgent
-		} else {
-			c.UserAgent = BuildWindowsUserAgent(effLang, c.windowsOS)
-		}
+		c.UserAgent = NormalizeWindowsNativeUserAgent(dp.UserAgent, effLang, c.windowsOS)
 		if dp.AcceptLanguage != "" {
 			c.AcceptLanguage = dp.AcceptLanguage
 		} else {
@@ -2785,6 +2930,7 @@ func (c *StefiMobileClient) CompanionWebClient(ctx context.Context) (*Client, er
 		TimeoutSec:     c.TimeoutSec,
 		AccountID:      c.AccountID,
 		FRLAccessToken: c.FRLAccessToken,
+		WindowsWebView: c.Platform == ClientModeWindows,
 	}, nil
 }
 
@@ -2822,6 +2968,7 @@ func (c *StefiMobileClient) newAccountCenterWebClient(ctx context.Context, sessi
 		TimeoutSec:     c.TimeoutSec,
 		AccountID:      aid,
 		FRLAccessToken: c.FRLAccessToken,
+		WindowsWebView: c.Platform == ClientModeWindows,
 	}
 	ApplyAccountsCenterCookie(wc, sessionCookie)
 	return wc, nil
@@ -2913,13 +3060,22 @@ func (c *StefiMobileClient) RecordCookieConsent(acceptOnlyEssential, consentToEv
 	return parseJSONMap(r.Body), nil
 }
 
-// OnboardingStatuses calls GET /hatch/onboarding_statuses?locale=xx_XX (Windows desktop protocol).
+// OnboardingStatuses calls GET /hatch/onboarding_statuses (Windows desktop protocol).
 func (c *StefiMobileClient) OnboardingStatuses(locale string) (map[string]any, error) {
 	loc := strings.TrimSpace(locale)
 	if loc == "" {
 		loc = localeUnderscore(c.Lang)
 	}
-	r, err := c.doReq("GET", "/onboarding_statuses?locale="+loc, "onboarding_statuses", true, false, nil)
+	var rawQuery string
+	var extra map[string]string
+	if c.Platform == ClientModeWindows {
+		// Exact query param order verified on live Windows 6.36.100.0 capture (#26).
+		rawQuery = "supported_retos_presentations%5B0%5D=dedicated_prose_screen&supported_retos_presentations%5B1%5D=itemized_consent_screen&locale=" + url.QueryEscape(loc)
+		extra = map[string]string{"User-Agent": BuildWindowsShortUserAgent(), "Accept": "", "Accept-Language": "", "X-Hatch-Client-Timezone": "", "Cookie": ""}
+	} else {
+		rawQuery = "locale=" + url.QueryEscape(loc)
+	}
+	r, err := c.doReqWithOpts("GET", "/onboarding_statuses?"+rawQuery, "onboarding_statuses", true, false, nil, extra, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2927,4 +3083,38 @@ func (c *StefiMobileClient) OnboardingStatuses(locale string) (map[string]any, e
 		return nil, c.makeErr("onboarding_statuses", r)
 	}
 	return parseJSONMap(r.Body), nil
+}
+
+// ExchangeProtonToken calls POST https://api.meta.ai/proton/login using frl_access_token
+// matching Windows Muse.Auth.dll AbraTokenExchanger.
+func (c *StefiMobileClient) ExchangeProtonToken() (map[string]any, error) {
+	frl := strings.TrimSpace(c.FRLAccessToken)
+	if frl == "" {
+		return nil, &MuseError{Step: "proton/login", Message: "缺少 frl_access_token"}
+	}
+	payload, _ := json.Marshal(map[string]string{"frl_access_token": frl})
+	req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, "https://api.meta.ai/proton/login", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	if tok := strings.TrimSpace(c.AccessToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if ua := strings.TrimSpace(c.UserAgent); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+	resp, err := c.Bundle.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if resp.StatusCode != 200 && resp.StatusCode != 201 {
+		return nil, &MuseError{Step: "proton/login", StatusCode: resp.StatusCode, Message: fmt.Sprintf("proton/login HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))}
+	}
+	m := parseJSONMap(raw)
+	c.updateTokens(m)
+	return m, nil
 }

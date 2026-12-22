@@ -55,8 +55,8 @@ func TestResolveOrCreateNodeIDPersistsInDeviceInfoJSON(t *testing.T) {
 
 func TestBuildMetaConfigQueriesGroupsAllNativeParams(t *testing.T) {
 	q := BuildMetaConfigQueries()
-	if len(q) != 12 {
-		t.Fatalf("expected 12 grouped config query strings, got %d (%v)", len(q), q)
+	if len(q) != 11 {
+		t.Fatalf("expected 11 grouped config query strings, got %d (%v)", len(q), q)
 	}
 	total := 0
 	hasEndo := false
@@ -74,8 +74,8 @@ func TestBuildMetaConfigQueriesGroupsAllNativeParams(t *testing.T) {
 			hasDesktop = true
 		}
 	}
-	if total != len(nativeMetaConfigParams) {
-		t.Fatalf("expected %d total params, got %d", len(nativeMetaConfigParams), total)
+	if total != len(nativeMetaConfigParams) || total != 127 {
+		t.Fatalf("expected 127 total params (len=%d), got %d", len(nativeMetaConfigParams), total)
 	}
 	if !hasEndo || !hasDesktop {
 		t.Fatalf("expected endo_rollout and hatch_desktop groups, got %v", q)
@@ -103,13 +103,13 @@ func TestFetchMetaConfigSendsExactWireRequest(t *testing.T) {
 	}
 	defer mc.Close()
 	mc.AccessToken = "abra-test-token"
-	mc.UserAgent = "HatchWindows/6.36.100 (Windows NT 10.0; Win64; x64) [FBAN/EndoForWindows;FBAV/6.36.100]"
+	mc.UserAgent = BuildWindowsUserAgent("zh-CN", &windowsOSSpec{OSBuild: "10.0.26300", Scale: "2"})
 
 	res := FetchMetaConfig(context.Background(), mc, srv.URL)
 	if !res.OK || res.StatusCode != 200 || res.ValueCount != 2 {
 		t.Fatalf("unexpected MetaConfig result: %+v", res)
 	}
-	if gotAuth != "Bearer abra-test-token" || gotCT != "application/json" || !strings.Contains(gotUA, "EndoForWindows") {
+	if gotAuth != "Bearer abra-test-token" || gotCT != "application/json" || !strings.HasPrefix(gotUA, "[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;") {
 		t.Fatalf("unexpected headers auth=%q ct=%q ua=%q", gotAuth, gotCT, gotUA)
 	}
 	if gotBody["fetch_type"] != "ASYNC_FULL" {
@@ -119,8 +119,8 @@ func TestFetchMetaConfigSendsExactWireRequest(t *testing.T) {
 		t.Fatalf("expected unit_type=2, got %#v", gotBody["unit_type"])
 	}
 	qs, ok := gotBody["queries"].([]any)
-	if !ok || len(qs) != 12 {
-		t.Fatalf("expected queries string array of len 12, got %#v", gotBody["queries"])
+	if !ok || len(qs) != 11 {
+		t.Fatalf("expected queries string array of len 11, got %#v", gotBody["queries"])
 	}
 	if s0, ok := qs[0].(string); !ok || !strings.Contains(s0, ":") {
 		t.Fatalf("expected colon-delimited query string, got %#v", qs[0])
@@ -420,5 +420,264 @@ func TestIOSNodeOptionsAndRegistrationSwitches(t *testing.T) {
 	msAfter, err := ParseMobileSession(acc.MobileSession)
 	if err != nil || msAfter == nil || msAfter.NodeID != iosID || msAfter.Device == nil || msAfter.Device.NodeID != iosID {
 		t.Fatalf("expected MobileSession top-level & device node_id=%q, got %+v err=%v", iosID, msAfter, err)
+	}
+}
+
+func TestV1637WindowsFetchVMsNotaryParamAndEphemeralNodeID(t *testing.T) {
+	// 1. Windows FetchVMs uses ?notary_token=true per live Windows 6.36.100.0 Fiddler capture
+	var gotURL string
+	winMC := &StefiMobileClient{
+		Platform:    ClientModeWindows,
+		DeviceID:    "seed-cross",
+		AccessToken: "tok",
+		doHTTPFn: func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) {
+			gotURL = targetURL
+			return &rawResp{StatusCode: 200, Body: []byte(`{"vms":[]}`)}, nil
+		},
+	}
+	if _, err := winMC.FetchVMs(); err != nil {
+		t.Fatalf("FetchVMs error: %v", err)
+	}
+	if gotURL != "/hatch/fetch_vms?notary_token=true" {
+		t.Fatalf("expected Windows FetchVMs URL /hatch/fetch_vms?notary_token=true, got %q", gotURL)
+	}
+
+	// 2. Ephemeral Windows run on an iOS account must not overwrite persisted iOS node_id
+	iosID := DeriveIOSNodeID("seed-cross")
+	winID := DeriveWindowsNodeID("seed-cross")
+	acc := &store.AccountRecord{
+		ID:             99,
+		DeviceInfoJSON: `{"platform":"ios","device_id":"seed-cross","node_id":"` + iosID + `"}`,
+	}
+	gotWinNode := ResolveOrCreateNodeID(acc, winMC)
+	if gotWinNode != winID {
+		t.Fatalf("expected ephemeral Windows node_id=%q, got %q", winID, gotWinNode)
+	}
+	dpAfter, err := ParseDeviceProfile(acc.DeviceInfoJSON)
+	if err != nil || dpAfter == nil || dpAfter.NodeID != iosID {
+		t.Fatalf("expected persisted iOS node_id=%q untouched, got %+v err=%v", iosID, dpAfter, err)
+	}
+
+	// 3. ResolveAndWakeVMWithCached extracts notary_token & skips FetchVMs HTTP call when preVMs has RUNNING VM info
+	fetchCalls := 0
+	winMC.doHTTPFn = func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) {
+		fetchCalls++
+		return &rawResp{StatusCode: 500, Body: []byte(`{}`)}, nil
+	}
+	preVMs := map[string]any{
+		"vm_list": []any{
+			map[string]any{
+				"vm_id":                      "vm-cached-123",
+				"vm_state":                   "RUNNING",
+				"vm_ws_url":                  "wss://vm-cached-123.metaaivm.com/",
+				"vm_auth_token":              "tok-abc",
+				"vm_ingress_kind":            float64(0),
+				"notary_token_expiration_ts": float64(1797908125),
+				"vm_notary_tokens":           map[string]any{"/v1/noise": "endorsement.v1.dummy"},
+			},
+		},
+	}
+	info, err := ResolveAndWakeVMWithCached(context.Background(), winMC, preVMs)
+	if err != nil || info == nil || info.VMID != "vm-cached-123" || info.NotaryToken != "endorsement.v1.dummy" || info.NotaryTokenExpTS != 1797908125 || fetchCalls != 0 {
+		t.Fatalf("expected cached VM resolution with notary token and 0 fetch calls, got info=%+v err=%v calls=%d", info, err, fetchCalls)
+	}
+}
+
+func TestWindowsLiveFiddlerCapturedEndpoints(t *testing.T) {
+	// 1. Verify MetaConfigLite & MetaConfigSessionless exact wire format
+	var liteUA, liteVer, liteBody string
+	var slAuth, slCT, slUA, slForm string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(r.URL.Path, "sessionless") {
+			slAuth = r.Header.Get("Authorization")
+			slCT = r.Header.Get("Content-Type")
+			slUA = r.Header.Get("User-Agent")
+			slForm = string(raw)
+		} else {
+			liteUA = r.Header.Get("User-Agent")
+			liteVer = r.Header.Get("X-API-Version")
+			liteBody = string(raw)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"configs":{"hatch_web":{"fields":[{"pname":"hatch_activation","bln":1}]}}}`))
+	}))
+	defer srv.Close()
+
+	mc, err := NewStefiMobileClient(context.Background(), ClientModeWindows, "", "", "zh-CN", 10, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mc.Close()
+	mc.AccessToken = "abra-tok"
+
+	lr := FetchMetaConfigLite(context.Background(), mc, srv.URL+"/metaconfig")
+	if !lr.OK || liteVer != "1.0.0" || liteUA != BuildWindowsShortUserAgent() || !strings.Contains(liteBody, "hatch_use_ccv_redirect") {
+		t.Fatalf("unexpected MetaConfigLite: res=%+v ver=%q ua=%q body=%s", lr, liteVer, liteUA, liteBody)
+	}
+	sr := FetchMetaConfigSessionless(context.Background(), mc, "dummy-client-tok", srv.URL+"/sessionless")
+	if !sr.OK || !strings.HasPrefix(slAuth, "OAuth FRL|1741031240327962|") || slCT != "application/x-www-form-urlencoded" || !strings.HasPrefix(slUA, "[FBAN/EndoForWindows;") || !strings.Contains(slForm, "api_version=9") || !strings.Contains(slForm, "unit_type=1") {
+		t.Fatalf("unexpected MetaConfigSessionless: res=%+v auth=%q ct=%q ua=%q form=%s", sr, slAuth, slCT, slUA, slForm)
+	}
+
+	// 2. Verify WakeVM 6-field payload, OnboardingStatuses query, VerifyOAuthToken, and SendChandraEvent
+	calls := map[string]string{}
+	bodies := map[string]map[string]any{}
+	mc.doHTTPFn = func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) {
+		calls[step] = method + " " + targetURL
+		if len(body) > 0 {
+			m := map[string]any{}
+			_ = json.Unmarshal(body, &m)
+			bodies[step] = m
+		}
+		return &rawResp{StatusCode: 200, Body: []byte(`{"success":true}`)}, nil
+	}
+	if _, err := mc.WakeVM("vm-123"); err != nil {
+		t.Fatal(err)
+	}
+	wb := bodies["vm/wake"]
+	if wb["wake_trigger"] != "native_list_load" || wb["start_source"] != "request_dispatch" || wb["app_state"] != "active" || wb["client_app_session_id"] == "" {
+		t.Fatalf("unexpected Windows WakeVM body: %+v", wb)
+	}
+	if _, err := mc.OnboardingStatuses("zh_CN"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(calls["onboarding_statuses"], "supported_retos_presentations") || !strings.Contains(calls["onboarding_statuses"], "locale=zh_CN") {
+		t.Fatalf("unexpected OnboardingStatuses URL: %s", calls["onboarding_statuses"])
+	}
+	if _, err := mc.VerifyOAuthToken("oauth-185"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(calls["verify_oauth_token"], "/hatch/verify_oauth_token") || !strings.HasPrefix(calls["verify_oauth_token"], "GET ") {
+		t.Fatalf("unexpected VerifyOAuthToken URL: %s", calls["verify_oauth_token"])
+	}
+	if _, err := mc.SendChandraEvent("", "", "", "", "", "", 12345); err != nil {
+		t.Fatal(err)
+	}
+	cb := bodies["chandra"]
+	if cb["appID"] != WindowsNativeAppID || !strings.HasSuffix(calls["chandra"], "/hatch/chandra") || !strings.HasPrefix(calls["chandra"], "POST ") {
+		t.Fatalf("unexpected Chandra call: %s body=%+v", calls["chandra"], cb)
+	}
+}
+
+func TestWindowsOptimizationsUANormalizationHeaderOrderFastWakeAndOIDCUA(t *testing.T) {
+	// 1. NormalizeWindowsNativeUserAgent upgrades legacy UAs and preserves valid EndoForWindows UA
+	spec := &windowsOSSpec{OSBuild: "10.0.26300", Scale: "2"}
+	for _, legacy := range []string{
+		"",
+		"HatchWindows/6.36.100 (Windows NT 10.0; Win64; x64) [FBAN/EndoForWindows;FBAV/6.36.100;FBBV/6.36.100.0;]",
+		"[FBAN/EndoForWindows;FBAV/6.36.100;FBBV/100;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]",
+		"[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/6.36.100.0;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]",
+		"[FBAN/EndoForWindows;FBAV/6.31.0.0;FBBV/100;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]",
+	} {
+		got := NormalizeWindowsNativeUserAgent(legacy, "zh-CN", spec)
+		if !strings.HasPrefix(got, "[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;") {
+			t.Fatalf("expected legacy UA %q upgraded, got %q", legacy, got)
+		}
+	}
+	validUA := "[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]"
+	if got := NormalizeWindowsNativeUserAgent(validUA, "zh-CN", spec); got != validUA {
+		t.Fatalf("expected valid UA preserved verbatim, got %q", got)
+	}
+	// ExportDeviceProfile normalizes Windows UA only, leaving iOS/Android verbatim
+	winExport := (&StefiMobileClient{Platform: ClientModeWindows, Lang: "zh-CN", windowsOS: spec, UserAgent: "[FBAN/EndoForWindows;FBAV/6.31.0.0;FBBV/100;FBDV/PC;]"}).ExportDeviceProfile()
+	if !strings.HasPrefix(winExport.UserAgent, "[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;") {
+		t.Fatalf("expected Windows ExportDeviceProfile UA normalized, got %q", winExport.UserAgent)
+	}
+	iosUA := "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) HatchForiOS/19.2.0.33.145"
+	if got := (&StefiMobileClient{Platform: ClientModeIOS, UserAgent: iosUA}).ExportDeviceProfile().UserAgent; got != iosUA {
+		t.Fatalf("expected iOS UA untouched, got %q", got)
+	}
+
+	// 2. applyMobileHeaderOrder sets fixed Windows .NET HttpClient HeaderOrderKey
+	mc := &StefiMobileClient{Platform: ClientModeWindows}
+	req, err := fhttp.NewRequest("GET", "https://hatch-api.meta.ai/hatch/checkpoint/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc.applyMobileHeaderOrder(req)
+	order := req.Header[fhttp.HeaderOrderKey]
+	if len(order) == 0 || order[0] != "authorization" || order[1] != "x-api-version" || order[2] != "accept" {
+		t.Fatalf("unexpected Windows HeaderOrderKey: %v", order)
+	}
+	pOrder := req.Header[fhttp.PHeaderOrderKey]
+	if strings.Join(pOrder, ",") != ":method,:authority,:scheme,:path" {
+		t.Fatalf("unexpected Windows PHeaderOrderKey: %v", pOrder)
+	}
+
+	// 3. ResolveAndWakeVMWithCached Windows SUSPENDED fast-path calls WakeVM once and FetchVMs at most once
+	origWait := windowsWakeSettleWait
+	windowsWakeSettleWait = 10 * time.Millisecond
+	defer func() { windowsWakeSettleWait = origWait }()
+
+	wakeCalls := 0
+	fetchCalls := 0
+	winMC := &StefiMobileClient{
+		Platform:    ClientModeWindows,
+		AccessToken: "tok",
+		doHTTPFn: func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) {
+			switch step {
+			case "vm/wake":
+				wakeCalls++
+				return &rawResp{StatusCode: 200, Body: []byte(`{}`)}, nil
+			case "fetch_vms":
+				fetchCalls++
+				return &rawResp{
+					StatusCode: 200,
+					Body:       []byte(`{"vm_list":[{"vm_id":"vm-susp-1","vm_state":"SUSPENDED","vm_ws_url":"wss://vm-susp-1.metaaivm.com/","vm_auth_token":"tok-1"}]}`),
+				}, nil
+			default:
+				return &rawResp{StatusCode: 200, Body: []byte(`{}`)}, nil
+			}
+		},
+	}
+	preVMs := map[string]any{
+		"vm_list": []any{
+			map[string]any{
+				"vm_id":            "vm-susp-1",
+				"vm_state":         "SUSPENDED",
+				"vm_ws_url":        "wss://vm-susp-1.metaaivm.com/",
+				"vm_auth_token":    "tok-1",
+				"vm_notary_tokens": map[string]any{"/v1/noise": "endorsement.v1.nt"},
+			},
+		},
+	}
+	t0 := time.Now()
+	info, err := ResolveAndWakeVMWithCached(context.Background(), winMC, preVMs)
+	elapsed := time.Since(t0)
+	if err != nil || info == nil || info.VMID != "vm-susp-1" || info.NotaryToken != "endorsement.v1.nt" {
+		t.Fatalf("unexpected fast-wake result (expected NotaryToken preserved): info=%+v err=%v", info, err)
+	}
+	if wakeCalls != 1 || fetchCalls != 1 {
+		t.Fatalf("expected wakeCalls=1 fetchCalls=1, got wake=%d fetch=%d", wakeCalls, fetchCalls)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected fast-wake path to return promptly, took %v", elapsed)
+	}
+
+	// 4. oidcUserAgentForClient & Client.applyChromeHeaders emit Windows WebView2 Edg/159 HatchWindows/6.36.100.0
+	// strictly for WindowsWebView without altering default Chrome/131 macOS or iOS profiles.
+	desktopClient := &Client{Profile: "chrome_131"}
+	gotOIDCUA := oidcUserAgentForClient(desktopClient)
+	if gotOIDCUA != WindowsWebViewUA {
+		t.Fatalf("oidcUserAgentForClient(desktop) = %q, want %q", gotOIDCUA, WindowsWebViewUA)
+	}
+	winWeb := &Client{Profile: "chrome131", WindowsWebView: true, AcceptLanguage: "zh-CN,zh;q=0.9"}
+	wReq, _ := fhttp.NewRequest("POST", "https://muse.ai/api/auth/check", nil)
+	winWeb.applyChromeHeaders(wReq, nil)
+	if wReq.Header.Get("user-agent") != WindowsWebViewUA {
+		t.Fatalf("WindowsWebView user-agent = %q, want %q", wReq.Header.Get("user-agent"), WindowsWebViewUA)
+	}
+	if wReq.Header.Get("sec-ch-ua") != WindowsWebViewSecCHUA {
+		t.Fatalf("WindowsWebView sec-ch-ua = %q, want %q", wReq.Header.Get("sec-ch-ua"), WindowsWebViewSecCHUA)
+	}
+	if wReq.Header.Get("sec-ch-ua-platform") != `"Windows"` {
+		t.Fatalf("WindowsWebView sec-ch-ua-platform = %q, want Windows", wReq.Header.Get("sec-ch-ua-platform"))
+	}
+	defWeb := &Client{Profile: "chrome131", AcceptLanguage: "en-US"}
+	dReq, _ := fhttp.NewRequest("POST", "https://muse.ai/api/auth/check", nil)
+	defWeb.applyChromeHeaders(dReq, nil)
+	if dReq.Header.Get("user-agent") != Chrome131UA || dReq.Header.Get("sec-ch-ua-platform") != `"macOS"` {
+		t.Fatalf("default Chrome131 headers altered: ua=%q plat=%q", dReq.Header.Get("user-agent"), dReq.Header.Get("sec-ch-ua-platform"))
 	}
 }

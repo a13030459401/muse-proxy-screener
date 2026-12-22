@@ -211,7 +211,11 @@ func (e *Engine) ChatProbeAccount(ctx context.Context, accID int64, opts ChatPro
 
 		// 2) Verify mobile checkpoint status (confirmed dead vs live)
 		if mc != nil {
-			cls, netRetry, _ := e.checkMobileSessionStatus(mc, logFn, strings.ToUpper(mc.Platform), true)
+			origSess := *mobSess
+			cls, netRetry, selfHealed := e.checkMobileSessionStatus(mc, logFn, strings.ToUpper(mc.Platform), true)
+			if selfHealed {
+				e.mergeRefreshedTokensToAccount(acc, origSess, mc, acc.VMID)
+			}
 			if !netRetry && (cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification) {
 				acc.Status = cls.Status
 				acc.StatusDetail = fmt.Sprintf("[测活死号] %s", cls.Label)
@@ -277,7 +281,7 @@ func (e *Engine) ChatProbeAccount(ctx context.Context, accID int64, opts ChatPro
 			_, _ = e.Store.UpsertAccount(acc)
 		}
 
-		gw, gwErr := DialNoiseGateway(ctx, vmInfo.WSURL, vmInfo.AuthToken, mc.UserAgent, uri)
+		gw, gwErr := DialNoiseGatewayWithOptions(ctx, BuildNoiseDialOptions(mc, vmInfo, uri))
 		if gwErr != nil {
 			cleanup()
 			return finish("warn", fmt.Sprintf("Noise VM 网关建连失败（未标死号）: %v", gwErr))

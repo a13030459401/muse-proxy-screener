@@ -103,6 +103,8 @@ type Store struct {
 
 const (
 	DefaultOwnInviteMaxUses = 3
+	DefaultPeerMaxLimit     = 100
+	autoEligibleAccountSQL  = "COALESCE(is_sold,0) = 0 AND COALESCE(peer_connected,0) = 0 AND COALESCE(peer_role,'') <> 'controller'"
 	unredeemedLiveSQL       = "status = 'live' AND TRIM(COALESCE(redeemed_invite_code, '')) = '' AND (TRIM(COALESCE(cookies, '')) <> '' OR TRIM(COALESCE(mobile_session, '')) <> '')"
 	winAccountSQL           = "(LOWER(COALESCE(device_info_json, '')) LIKE '%\"platform\":\"windows\"%' OR LOWER(COALESCE(device_info_json, '')) LIKE '%\"platform\": \"windows\"%')"
 	androidAccountSQL       = "(LOWER(COALESCE(device_info_json, '')) LIKE '%\"platform\":\"android\"%' OR LOWER(COALESCE(device_info_json, '')) LIKE '%\"platform\": \"android\"%')"
@@ -122,6 +124,8 @@ type AccountFilterOptions struct {
 	WinOnly        bool
 	Platform       string // "", "all", "ios", "windows", "android"
 	OwnInviteState string // "", "all", "incomplete", "done", "none"
+	Sold           string // "", "all", "sold", "unsold"
+	PeerState      string // "", "all", "unconnected", "connected", "controller"
 	Page           int
 	PageSize       int
 }
@@ -142,6 +146,26 @@ type AccountFilterCounts struct {
 	AndroidTotal         int `json:"android_total"`
 	OwnInviteIncomplete  int `json:"own_invite_incomplete"`
 	OwnInviteDone        int `json:"own_invite_done"`
+	Sold                 int `json:"sold"`
+	Unsold               int `json:"unsold"`
+	PeerConnected        int `json:"peer_connected"`
+	PeerController       int `json:"peer_controller"`
+	PeerUnconnected      int `json:"peer_unconnected"`
+}
+
+type PeerLinkRecord struct {
+	ID                  int64  `json:"id"`
+	ControllerAccountID int64  `json:"controller_account_id"`
+	ControlledAccountID int64  `json:"controlled_account_id"`
+	ControllerEmail     string `json:"controller_email"`
+	ControllerName      string `json:"controller_name"`
+	ControlledEmail     string `json:"controlled_email"`
+	ControlledName      string `json:"controlled_name"`
+	PeerMuseID          string `json:"peer_muse_id"`
+	InviteFragment      string `json:"invite_fragment"`
+	Mode                string `json:"mode"`
+	Status              string `json:"status"`
+	CreatedAt           string `json:"created_at"`
 }
 
 type ProxyRecord struct {
@@ -217,8 +241,37 @@ type AccountRecord struct {
 	KeepaliveStatus     string `json:"keepalive_status"`
 	KeepaliveNote       string `json:"keepalive_note"`
 	KeepaliveFailStreak int    `json:"keepalive_fail_streak"`
+	IsSold              bool   `json:"is_sold"`
+	SoldAt              string `json:"sold_at"`
+	Remark              string `json:"remark"`
+	PeerConnected       bool   `json:"peer_connected"`
+	PeerRole            string `json:"peer_role"`
+	PeerTargetAccountID int64  `json:"peer_target_account_id"`
+	PeerTargetEmail     string `json:"peer_target_email"`
+	PeerTargetName      string `json:"peer_target_name"`
+	PeerTargetMuseID    string `json:"peer_target_muse_id"`
+	PeerConnectedAt     string `json:"peer_connected_at"`
+	PeerCount           int    `json:"peer_count"`
+	PeerMaxLimit        int    `json:"peer_max_limit"`
+	PeerNote            string `json:"peer_note"`
 	CreatedAt           string `json:"created_at"`
 	UpdatedAt           string `json:"updated_at"`
+}
+
+// IsAutoProtected reports whether automated workflows (keepalive, warmup, batch redeem, batch check/recheck, batch peer pairing) must skip this account.
+func (a *AccountRecord) IsAutoProtected() bool {
+	if a == nil {
+		return false
+	}
+	return a.IsSold || a.PeerConnected || strings.EqualFold(strings.TrimSpace(a.PeerRole), "controller")
+}
+
+// DisplayFullName returns the account's registered name formatted cleanly ("First Last").
+func (a *AccountRecord) DisplayFullName() string {
+	if a == nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimSpace(a.FirstName) + " " + strings.TrimSpace(a.LastName))
 }
 
 // AccountListItem is the lightweight account row returned by paginated list queries without multi-KB session/cookie blobs.
@@ -265,6 +318,19 @@ type AccountListItem struct {
 	KeepaliveStatus     string `json:"keepalive_status"`
 	KeepaliveNote       string `json:"keepalive_note"`
 	KeepaliveFailStreak int    `json:"keepalive_fail_streak"`
+	IsSold              bool   `json:"is_sold"`
+	SoldAt              string `json:"sold_at"`
+	Remark              string `json:"remark"`
+	PeerConnected       bool   `json:"peer_connected"`
+	PeerRole            string `json:"peer_role"`
+	PeerTargetAccountID int64  `json:"peer_target_account_id"`
+	PeerTargetEmail     string `json:"peer_target_email"`
+	PeerTargetName      string `json:"peer_target_name"`
+	PeerTargetMuseID    string `json:"peer_target_muse_id"`
+	PeerConnectedAt     string `json:"peer_connected_at"`
+	PeerCount           int    `json:"peer_count"`
+	PeerMaxLimit        int    `json:"peer_max_limit"`
+	PeerNote            string `json:"peer_note"`
 	CreatedAt           string `json:"created_at"`
 	UpdatedAt           string `json:"updated_at"`
 }
@@ -552,8 +618,8 @@ func (s *Store) ensureDefaultSettings() error {
 		"github_filter_max_nodes":         "1000",
 		"github_filter_max_fraud":         "50",
 		"keepalive_enabled":               "true",
-		"keepalive_interval_min":          "15",
-		"keepalive_cooldown_min":          "30",
+		"keepalive_interval_min":          "60",
+		"keepalive_cooldown_min":          "360",
 		"keepalive_proxy_fail_threshold":  "3",
 		"imap_host":                       "imap.163.com",
 		"imap_port":                       "993",
@@ -604,8 +670,8 @@ func (s *Store) migrateV160DefaultsAndKeepalive() error {
 		"github_filter_max_nodes":        "1000",
 		"github_filter_max_fraud":        "50",
 		"keepalive_enabled":              "true",
-		"keepalive_interval_min":         "15",
-		"keepalive_cooldown_min":         "30",
+		"keepalive_interval_min":         "60",
+		"keepalive_cooldown_min":         "360",
 		"keepalive_proxy_fail_threshold": "3",
 	}
 	for k, val := range updates {
@@ -1194,6 +1260,9 @@ func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*Upser
 			stats.Skipped++
 		}
 	}
+	if stats.Inserted > 0 || stats.Updated > 0 {
+		_, _ = s.reconcileSplitTierExitIPsLocked()
+	}
 	return stats, nil
 }
 
@@ -1646,6 +1715,10 @@ func (s *Store) recordBlockedIP(exitIP, uri, targetTier, source, reason string) 
 func (s *Store) ReconcileSplitTierExitIPs() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.reconcileSplitTierExitIPsLocked()
+}
+
+func (s *Store) reconcileSplitTierExitIPsLocked() (int64, error) {
 	rows, err := s.DB.Query(`SELECT id, exit_ip, tier, locked_activation, last_error FROM muse_proxies WHERE exit_ip <> ''`)
 	if err != nil {
 		return 0, err
@@ -1793,8 +1866,8 @@ func (s *Store) RecordActivationOutcome(proxyID int64, exitIP string, accountSta
 			_ = s.DB.QueryRow(`SELECT COALESCE(MAX(activation_dead_streak),0) FROM muse_proxies WHERE exit_ip = ? AND (tier = ? OR locked_activation = 1)`, ip, TierActivationOnly).Scan(&streak)
 			if streak >= 2 {
 				reason := truncateRunes(fmt.Sprintf("激活专用IP连续%d次死号(%s)，自动解锁并移出", streak, st), 250)
-				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE exit_ip = ? AND (tier = ? OR locked_activation = 1 OR tier = ?)`,
-					targetTier, reason, now, ip, TierActivationOnly, TierWaitlistOnly)
+				_, _ = s.DB.Exec(`UPDATE muse_proxies SET tier = ?, locked_activation = 0, last_error = ?, updated_at = ? WHERE exit_ip = ? AND (tier IN (?, ?, ?) OR locked_activation = 1)`,
+					targetTier, reason, now, ip, TierActivationOnly, TierWaitlistOnly, TierCandidate)
 				blacklisted = true
 			}
 		} else if proxyID > 0 {
@@ -2320,6 +2393,10 @@ const accountSelectCols = `id, email, password, totp_secret, totp_url, cookies, 
 	COALESCE(device_info_json,''), COALESCE(cookies_exp_json,''),
 	COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0), COALESCE(last_keepalive_at,''), COALESCE(last_vm_wake_at,''),
 	COALESCE(keepalive_status,''), COALESCE(keepalive_note,''), COALESCE(keepalive_fail_streak,0),
+	COALESCE(is_sold,0), COALESCE(sold_at,''), COALESCE(remark,''),
+	COALESCE(peer_connected,0), COALESCE(peer_role,''), COALESCE(peer_target_account_id,0),
+	COALESCE(peer_target_email,''), COALESCE(peer_target_name,''), COALESCE(peer_target_muse_id,''),
+	COALESCE(peer_connected_at,''), COALESCE(peer_count,0), COALESCE(peer_max_limit,100), COALESCE(peer_note,''),
 	COALESCE(created_at,''), COALESCE(updated_at,'')`
 
 func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
@@ -2345,10 +2422,10 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 
 	var existID int64
 	var prevStatus string
-	var prevKAEnabled int
-	var prevKAStatus string
-	err := s.DB.QueryRow("SELECT id, status, COALESCE(keepalive_enabled,0), COALESCE(keepalive_status,'') FROM muse_accounts WHERE email = ?", a.Email).
-		Scan(&existID, &prevStatus, &prevKAEnabled, &prevKAStatus)
+	var prevKAEnabled, prevIsSold, prevPeerConnected int
+	var prevKAStatus, prevPeerRole string
+	err := s.DB.QueryRow("SELECT id, status, COALESCE(keepalive_enabled,0), COALESCE(keepalive_status,''), COALESCE(is_sold,0), COALESCE(peer_connected,0), COALESCE(peer_role,'') FROM muse_accounts WHERE email = ?", a.Email).
+		Scan(&existID, &prevStatus, &prevKAEnabled, &prevKAStatus, &prevIsSold, &prevPeerConnected, &prevPeerRole)
 	if err == sql.ErrNoRows {
 		createdAt := strings.TrimSpace(a.CreatedAt)
 		if createdAt == "" {
@@ -2366,20 +2443,32 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 			kaEnabled = 0
 			kaStatus = "stopped_dead"
 		}
+		if a.IsAutoProtected() && kaStatus != "stopped_dead" {
+			kaEnabled = 0
+			kaStatus = "paused"
+		}
+		peerMax := a.PeerMaxLimit
+		if peerMax <= 0 {
+			peerMax = DefaultPeerMaxLimit
+		}
 		res, err := s.DB.Exec(`INSERT INTO muse_accounts
 			(email, password, totp_secret, totp_url, cookies, first_name, last_name, date_of_birth,
 			 status, status_detail, status_tag, register_ip, register_proxy, activation_ip, activation_proxy,
 			 register_country, activation_country,
 			 vm_id, redeemed_invite_code, own_invite_code, account_id_meta, mobile_session,
 			 device_info_json, cookies_exp_json, keepalive_enabled, keepalive_count, last_keepalive_at, last_vm_wake_at,
-			 keepalive_status, keepalive_note, keepalive_fail_streak, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 keepalive_status, keepalive_note, keepalive_fail_streak, is_sold, sold_at, remark,
+			 peer_connected, peer_role, peer_target_account_id, peer_target_email, peer_target_name, peer_target_muse_id,
+			 peer_connected_at, peer_count, peer_max_limit, peer_note, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			a.Email, a.Password, a.TOTPSecret, a.TOTPURL, a.Cookies, a.FirstName, a.LastName, a.DateOfBirth,
 			a.Status, truncateRunes(a.StatusDetail, 500), a.StatusTag, a.RegisterIP, a.RegisterProxy, a.ActivationIP, a.ActivationProxy,
 			a.RegisterCountry, a.ActivationCountry,
 			a.VMID, a.RedeemedInviteCode, a.OwnInviteCode, a.AccountIDMeta, a.MobileSession,
 			a.DeviceInfoJSON, a.CookiesExpJSON, kaEnabled, a.KeepaliveCount, a.LastKeepaliveAt, a.LastVMWakeAt,
-			kaStatus, truncateRunes(a.KeepaliveNote, 480), a.KeepaliveFailStreak, createdAt, now,
+			kaStatus, truncateRunes(a.KeepaliveNote, 480), a.KeepaliveFailStreak, boolToInt(a.IsSold), strings.TrimSpace(a.SoldAt), truncateRunes(strings.TrimSpace(a.Remark), 500),
+			boolToInt(a.PeerConnected), strings.TrimSpace(a.PeerRole), a.PeerTargetAccountID, strings.TrimSpace(a.PeerTargetEmail), truncateRunes(strings.TrimSpace(a.PeerTargetName), 180), strings.TrimSpace(a.PeerTargetMuseID),
+			strings.TrimSpace(a.PeerConnectedAt), a.PeerCount, peerMax, truncateRunes(strings.TrimSpace(a.PeerNote), 240), createdAt, now,
 		)
 		if err != nil {
 			return 0, err
@@ -2418,6 +2507,12 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 	if a.Status == "dead_checkpoint" || a.Status == "dead_age_verification" {
 		nextKAEnabled = 0
 		nextKAStatus = "stopped_dead"
+	} else if prevIsSold == 1 || prevPeerConnected == 1 || strings.EqualFold(strings.TrimSpace(prevPeerRole), "controller") {
+		// Sold, connected-peer, and controller accounts never automatically re-enable keepalive on UpsertAccount.
+		nextKAEnabled = 0
+		if nextKAStatus != "stopped_dead" {
+			nextKAStatus = "paused"
+		}
 	}
 
 	_, err = s.DB.Exec(fmt.Sprintf(`UPDATE muse_accounts SET
@@ -2488,7 +2583,7 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 
 func scanAccountRow(scan func(dest ...any) error) (AccountRecord, error) {
 	var a AccountRecord
-	var kaEnabled int
+	var kaEnabled, isSoldInt, peerConnInt int
 	err := scan(
 		&a.ID, &a.Email, &a.Password, &a.TOTPSecret, &a.TOTPURL, &a.Cookies,
 		&a.FirstName, &a.LastName, &a.DateOfBirth, &a.Status, &a.StatusDetail, &a.StatusTag,
@@ -2498,10 +2593,19 @@ func scanAccountRow(scan func(dest ...any) error) (AccountRecord, error) {
 		&a.DeviceInfoJSON, &a.CookiesExpJSON,
 		&kaEnabled, &a.KeepaliveCount, &a.LastKeepaliveAt, &a.LastVMWakeAt,
 		&a.KeepaliveStatus, &a.KeepaliveNote, &a.KeepaliveFailStreak,
+		&isSoldInt, &a.SoldAt, &a.Remark,
+		&peerConnInt, &a.PeerRole, &a.PeerTargetAccountID,
+		&a.PeerTargetEmail, &a.PeerTargetName, &a.PeerTargetMuseID,
+		&a.PeerConnectedAt, &a.PeerCount, &a.PeerMaxLimit, &a.PeerNote,
 		&a.CreatedAt, &a.UpdatedAt,
 	)
 	if err == nil {
 		a.KeepaliveEnabled = kaEnabled == 1
+		a.IsSold = isSoldInt == 1
+		a.PeerConnected = peerConnInt == 1
+		if a.PeerMaxLimit <= 0 {
+			a.PeerMaxLimit = DefaultPeerMaxLimit
+		}
 	}
 	return a, err
 }
@@ -2563,7 +2667,7 @@ func (s *Store) ListAccountsByIDs(ids []int64) ([]AccountRecord, error) {
 func (s *Store) ListUnredeemedLiveAccounts(excludeAccountID int64, excludeCode, excludeOwnerEmail string) ([]AccountRecord, error) {
 	rows, err := s.DB.Query("SELECT " + accountSelectCols + `
 		FROM muse_accounts
-		WHERE ` + unredeemedLiveSQL + `
+		WHERE ` + unredeemedLiveSQL + ` AND ` + autoEligibleAccountSQL + `
 		ORDER BY CASE COALESCE(keepalive_status, '')
 			WHEN 'ok' THEN 0
 			WHEN 'active' THEN 0
@@ -2619,7 +2723,7 @@ func (s *Store) ListAccountsDueForKeepalive(cooldownMin int, limit int) ([]Accou
 	cutoff := time.Now().Add(-time.Duration(cooldownMin) * time.Minute).Format("2006-01-02 15:04:05")
 	rows, err := s.DB.Query("SELECT "+accountSelectCols+`
 		FROM muse_accounts
-		WHERE status = 'live' AND keepalive_enabled = 1
+		WHERE status = 'live' AND keepalive_enabled = 1 AND ` + autoEligibleAccountSQL + `
 		  AND (COALESCE(last_keepalive_at,'') = '' OR last_keepalive_at <= ?)
 		ORDER BY CASE WHEN COALESCE(last_keepalive_at,'') = '' THEN 0 ELSE 1 END, last_keepalive_at ASC, id ASC
 		LIMIT ?`, cutoff, limit)
@@ -2638,6 +2742,7 @@ func (s *Store) ListSessionInvalidDeadAccounts(limit int) ([]AccountRecord, erro
 	rows, err := s.DB.Query("SELECT "+accountSelectCols+`
 		FROM muse_accounts
 		WHERE status = 'dead_checkpoint'
+		  AND ` + autoEligibleAccountSQL + `
 		  AND LENGTH(TRIM(COALESCE(mobile_session,''))) > 0
 		  AND COALESCE(status_tag,'') NOT LIKE 'DEAD:session_revoked%'
 		  AND (status_tag LIKE 'DEAD:session_invalid%' OR LOWER(status_detail) LIKE '%session_invalid%')
@@ -2713,6 +2818,74 @@ func (s *Store) UpdateAccountKeepalive(id int64, enabled bool, incCount bool, st
 		WHERE id = ?`, cntExpr, lastExpr), args...)
 	s.InvalidateSummaryCache()
 	return err
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// UpdateAccountSaleInfo updates sold status, sold timestamp, and remark without touching session/keepalive fields.
+// When isSold transitions to true and soldAt is empty/nil (and current DB sold_at is empty), sold_at is auto-filled with nowStr().
+// When isSold transitions to false and soldAt is nil, sold_at is cleared.
+func (s *Store) UpdateAccountSaleInfo(id int64, isSold *bool, soldAt *string, remark *string) (*AccountRecord, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("invalid account id")
+	}
+	var curSoldInt int
+	var curSoldAt, curRemark string
+	if err := s.DB.QueryRow("SELECT COALESCE(is_sold,0), COALESCE(sold_at,''), COALESCE(remark,'') FROM muse_accounts WHERE id = ?", id).
+		Scan(&curSoldInt, &curSoldAt, &curRemark); err != nil {
+		return nil, err
+	}
+	now := s.nowStr()
+	nextSold := curSoldInt == 1
+	nextSoldAt := curSoldAt
+	nextRemark := curRemark
+	if isSold != nil {
+		nextSold = *isSold
+		if *isSold {
+			if soldAt != nil {
+				nextSoldAt = strings.TrimSpace(*soldAt)
+				if nextSoldAt == "" {
+					nextSoldAt = now
+				}
+			} else if strings.TrimSpace(nextSoldAt) == "" {
+				nextSoldAt = now
+			}
+		} else {
+			if soldAt != nil {
+				nextSoldAt = strings.TrimSpace(*soldAt)
+			} else {
+				nextSoldAt = ""
+			}
+		}
+	} else if soldAt != nil {
+		nextSoldAt = strings.TrimSpace(*soldAt)
+	}
+	if remark != nil {
+		nextRemark = truncateRunes(strings.TrimSpace(*remark), 500)
+	}
+	if isSold != nil && *isSold && curSoldInt == 0 {
+		// Switching an account to sold immediately stops auto-keepalive (manual operations still allowed).
+		if _, err := s.DB.Exec(`UPDATE muse_accounts
+			SET is_sold = 1, sold_at = ?, remark = ?, keepalive_enabled = 0,
+			    keepalive_status = CASE WHEN COALESCE(keepalive_status,'') = 'stopped_dead' THEN 'stopped_dead' ELSE 'paused' END,
+			    keepalive_note = CASE WHEN COALESCE(keepalive_status,'') = 'stopped_dead' THEN keepalive_note ELSE '账号已售出，已自动停止保活' END,
+			    updated_at = ?
+			WHERE id = ?`, nextSoldAt, nextRemark, now, id); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := s.DB.Exec("UPDATE muse_accounts SET is_sold = ?, sold_at = ?, remark = ?, updated_at = ? WHERE id = ?",
+			boolToInt(nextSold), nextSoldAt, nextRemark, now, id); err != nil {
+			return nil, err
+		}
+	}
+	s.InvalidateSummaryCache()
+	return s.GetAccountByID(id)
 }
 
 // CountLiveAccountsByIP returns the number of live accounts currently pinned to each exit IP (effective original IP).
@@ -2804,6 +2977,11 @@ func (s *Store) UpdateAccountDeviceInfo(id int64, deviceInfoJSON string) error {
 }
 
 func (s *Store) DeleteAccount(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id > 0 {
+		s.cleanupPeerLinksForDeletedLocked([]int64{id})
+	}
 	_, err := s.DB.Exec("DELETE FROM muse_accounts WHERE id = ?", id)
 	s.InvalidateSummaryCache()
 	return err
@@ -2815,8 +2993,10 @@ func (s *Store) BatchDeleteAccounts(ids []int64) (int64, error) {
 	}
 	placeholders := make([]string, 0, len(ids))
 	args := make([]any, 0, len(ids))
+	cleanIDs := make([]int64, 0, len(ids))
 	for _, id := range ids {
 		if id > 0 {
+			cleanIDs = append(cleanIDs, id)
 			placeholders = append(placeholders, "?")
 			args = append(args, id)
 		}
@@ -2824,6 +3004,9 @@ func (s *Store) BatchDeleteAccounts(ids []int64) (int64, error) {
 	if len(placeholders) == 0 {
 		return 0, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupPeerLinksForDeletedLocked(cleanIDs)
 	res, err := s.DB.Exec("DELETE FROM muse_accounts WHERE id IN ("+strings.Join(placeholders, ",")+")", args...)
 	if err != nil {
 		return 0, err
@@ -2869,7 +3052,12 @@ func (s *Store) CountAccountsSummary() AccountFilterCounts {
 		SUM(CASE WHEN %s THEN 1 ELSE 0 END),
 		SUM(CASE WHEN %s THEN 1 ELSE 0 END),
 		SUM(CASE WHEN %s AND %s < %s THEN 1 ELSE 0 END),
-		SUM(CASE WHEN %s AND %s >= %s THEN 1 ELSE 0 END)
+		SUM(CASE WHEN %s AND %s >= %s THEN 1 ELSE 0 END),
+		SUM(CASE WHEN COALESCE(is_sold,0) = 1 THEN 1 ELSE 0 END),
+		SUM(CASE WHEN COALESCE(is_sold,0) = 0 THEN 1 ELSE 0 END),
+		SUM(CASE WHEN COALESCE(peer_connected,0) = 1 AND COALESCE(peer_role,'') <> 'controller' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN COALESCE(peer_role,'') = 'controller' THEN 1 ELSE 0 END),
+		SUM(CASE WHEN COALESCE(peer_connected,0) = 0 AND COALESCE(peer_role,'') <> 'controller' THEN 1 ELSE 0 END)
 		FROM muse_accounts`,
 		unredeemedLiveSQL,
 		iosOnlyAccountSQL,
@@ -2880,8 +3068,8 @@ func (s *Store) CountAccountsSummary() AccountFilterCounts {
 		hasOwnInviteSQL, ownInviteUsedExpr, ownInviteMaxExpr,
 		hasOwnInviteSQL, ownInviteUsedExpr, ownInviteMaxExpr,
 	)
-	var live, unred, wl, pa, dc, da, sp, ios, winOnly, iosTot, winTot, andTot, invInc, invDone sql.NullInt64
-	if err := s.DB.QueryRow(q).Scan(&c.All, &live, &unred, &wl, &pa, &dc, &da, &sp, &ios, &winOnly, &iosTot, &winTot, &andTot, &invInc, &invDone); err == nil {
+	var live, unred, wl, pa, dc, da, sp, ios, winOnly, iosTot, winTot, andTot, invInc, invDone, sold, unsold, peerConn, peerCtrl, peerUnconn sql.NullInt64
+	if err := s.DB.QueryRow(q).Scan(&c.All, &live, &unred, &wl, &pa, &dc, &da, &sp, &ios, &winOnly, &iosTot, &winTot, &andTot, &invInc, &invDone, &sold, &unsold, &peerConn, &peerCtrl, &peerUnconn); err == nil {
 		c.Live = int(live.Int64)
 		c.Unredeemed = int(unred.Int64)
 		c.Waitlist = int(wl.Int64)
@@ -2896,6 +3084,11 @@ func (s *Store) CountAccountsSummary() AccountFilterCounts {
 		c.AndroidTotal = int(andTot.Int64)
 		c.OwnInviteIncomplete = int(invInc.Int64)
 		c.OwnInviteDone = int(invDone.Int64)
+		c.Sold = int(sold.Int64)
+		c.Unsold = int(unsold.Int64)
+		c.PeerConnected = int(peerConn.Int64)
+		c.PeerController = int(peerCtrl.Int64)
+		c.PeerUnconnected = int(peerUnconn.Int64)
 	}
 	return c
 }
@@ -2944,7 +3137,7 @@ func (s *Store) ListAccountsPagedFilteredEx(opts AccountFilterOptions) ([]Accoun
 	case "error":
 		whereParts = append(whereParts, "COALESCE(keepalive_status,'') = 'error'")
 	case "paused":
-		whereParts = append(whereParts, "COALESCE(keepalive_enabled,0) = 0 AND COALESCE(keepalive_status,'') NOT IN ('stopped_proxy','stopped_dead')")
+		whereParts = append(whereParts, "(COALESCE(keepalive_status,'') = 'paused' OR (status = 'live' AND COALESCE(keepalive_enabled,0) = 0 AND COALESCE(keepalive_status,'') NOT IN ('stopped_proxy','stopped_dead')))")
 	}
 	if opts.IOSOnly {
 		whereParts = append(whereParts, iosOnlyAccountSQL)
@@ -2970,11 +3163,27 @@ func (s *Store) ListAccountsPagedFilteredEx(opts AccountFilterOptions) ([]Accoun
 	case "done":
 		whereParts = append(whereParts, fmt.Sprintf("(%s AND %s >= %s)", hasOwnInviteSQL, ownInviteUsedExpr, ownInviteMaxExpr))
 	}
+	switch strings.ToLower(strings.TrimSpace(opts.Sold)) {
+	case "", "all":
+	case "sold", "1", "true":
+		whereParts = append(whereParts, "COALESCE(is_sold,0) = 1")
+	case "unsold", "0", "false":
+		whereParts = append(whereParts, "COALESCE(is_sold,0) = 0")
+	}
+	switch strings.ToLower(strings.TrimSpace(opts.PeerState)) {
+	case "", "all":
+	case "unconnected":
+		whereParts = append(whereParts, "COALESCE(peer_connected,0) = 0 AND COALESCE(peer_role,'') <> 'controller'")
+	case "connected":
+		whereParts = append(whereParts, "COALESCE(peer_connected,0) = 1 AND COALESCE(peer_role,'') <> 'controller'")
+	case "controller":
+		whereParts = append(whereParts, "COALESCE(peer_role,'') = 'controller'")
+	}
 	qStr := strings.TrimSpace(strings.ToLower(opts.Query))
 	if qStr != "" {
 		like := "%" + escapeLikePattern(qStr) + "%"
-		whereParts = append(whereParts, "(LOWER(email) LIKE ? ESCAPE '!' OR LOWER(register_ip) LIKE ? ESCAPE '!' OR LOWER(activation_ip) LIKE ? ESCAPE '!' OR LOWER(COALESCE(register_country,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(activation_country,'')) LIKE ? ESCAPE '!' OR LOWER(own_invite_code) LIKE ? ESCAPE '!' OR LOWER(redeemed_invite_code) LIKE ? ESCAPE '!')")
-		args = append(args, like, like, like, like, like, like, like)
+		whereParts = append(whereParts, `(LOWER(email) LIKE ? ESCAPE '!' OR LOWER(COALESCE(first_name,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(last_name,'')) LIKE ? ESCAPE '!' OR LOWER(CONCAT_WS(' ', first_name, last_name)) LIKE ? ESCAPE '!' OR LOWER(register_ip) LIKE ? ESCAPE '!' OR LOWER(activation_ip) LIKE ? ESCAPE '!' OR LOWER(COALESCE(register_country,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(activation_country,'')) LIKE ? ESCAPE '!' OR LOWER(own_invite_code) LIKE ? ESCAPE '!' OR LOWER(redeemed_invite_code) LIKE ? ESCAPE '!' OR LOWER(COALESCE(remark,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(peer_target_email,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(peer_target_name,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(peer_target_muse_id,'')) LIKE ? ESCAPE '!')`)
+		args = append(args, like, like, like, like, like, like, like, like, like, like, like, like, like, like)
 	}
 	whereSQL := strings.Join(whereParts, " AND ")
 
@@ -3000,6 +3209,10 @@ func (s *Store) ListAccountsPagedFilteredEx(opts AccountFilterOptions) ([]Accoun
 		vm_id, redeemed_invite_code, own_invite_code, account_id_meta,
 		COALESCE(device_info_json,''), COALESCE(keepalive_enabled,0), COALESCE(keepalive_count,0),
 		COALESCE(last_keepalive_at,''), COALESCE(keepalive_status,''), COALESCE(keepalive_note,''), COALESCE(keepalive_fail_streak,0),
+		COALESCE(is_sold,0), COALESCE(sold_at,''), COALESCE(remark,''),
+		COALESCE(peer_connected,0), COALESCE(peer_role,''), COALESCE(peer_target_account_id,0),
+		COALESCE(peer_target_email,''), COALESCE(peer_target_name,''), COALESCE(peer_target_muse_id,''),
+		COALESCE(peer_connected_at,''), COALESCE(peer_count,0), COALESCE(peer_max_limit,100), COALESCE(peer_note,''),
 		COALESCE(created_at,''), COALESCE(updated_at,'')
 		FROM muse_accounts WHERE %s ORDER BY id DESC LIMIT ? OFFSET ?`, hatchExpr, oneTapExpr, whereSQL)
 	qArgs := append(append([]any{}, args...), pageSize, offset)
@@ -3013,7 +3226,7 @@ func (s *Store) ListAccountsPagedFilteredEx(opts AccountFilterOptions) ([]Accoun
 	ipSet := map[string]bool{}
 	for rows.Next() {
 		var a AccountListItem
-		var ckLen, hasHatchInt, hasOneTapInt, msLen, kaEnInt int
+		var ckLen, hasHatchInt, hasOneTapInt, msLen, kaEnInt, isSoldInt, peerConnInt int
 		if err := rows.Scan(
 			&a.ID, &a.Email, &a.Password, &a.TOTPSecret, &a.TOTPURL,
 			&ckLen, &hasHatchInt, &hasOneTapInt, &msLen,
@@ -3022,6 +3235,10 @@ func (s *Store) ListAccountsPagedFilteredEx(opts AccountFilterOptions) ([]Accoun
 			&a.VMID, &a.RedeemedInviteCode, &a.OwnInviteCode, &a.AccountIDMeta,
 			&a.DeviceInfoJSON, &kaEnInt, &a.KeepaliveCount,
 			&a.LastKeepaliveAt, &a.KeepaliveStatus, &a.KeepaliveNote, &a.KeepaliveFailStreak,
+			&isSoldInt, &a.SoldAt, &a.Remark,
+			&peerConnInt, &a.PeerRole, &a.PeerTargetAccountID,
+			&a.PeerTargetEmail, &a.PeerTargetName, &a.PeerTargetMuseID,
+			&a.PeerConnectedAt, &a.PeerCount, &a.PeerMaxLimit, &a.PeerNote,
 			&a.CreatedAt, &a.UpdatedAt,
 		); err == nil {
 			a.WebCookiesLen = ckLen
@@ -3031,6 +3248,11 @@ func (s *Store) ListAccountsPagedFilteredEx(opts AccountFilterOptions) ([]Accoun
 			a.IOSKeyLen = msLen
 			a.HasIOSKey = msLen > 0
 			a.KeepaliveEnabled = kaEnInt == 1
+			a.IsSold = isSoldInt == 1
+			a.PeerConnected = peerConnInt == 1
+			if a.PeerMaxLimit <= 0 {
+				a.PeerMaxLimit = DefaultPeerMaxLimit
+			}
 			a.DeviceSummary = SummarizeDeviceInfoJSON(a.DeviceInfoJSON)
 			a.DeviceRegion, a.DeviceLang = ParseDeviceRegionAndLangJSON(a.DeviceInfoJSON)
 			a.Platform = ParseDevicePlatformJSON(a.DeviceInfoJSON)
@@ -3175,17 +3397,19 @@ func (s *Store) KeepaliveSummary() map[string]int {
 	}
 	var liveTotal, enabledTotal, totalRuns, withDevice, rescuePending, stoppedDead, missingHatchSess int
 	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE status = 'live'").Scan(&liveTotal)
-	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE status = 'live' AND keepalive_enabled = 1").Scan(&enabledTotal)
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE status = 'live' AND keepalive_enabled = 1 AND " + autoEligibleAccountSQL).Scan(&enabledTotal)
 	_ = s.DB.QueryRow("SELECT COALESCE(SUM(keepalive_count), 0) FROM muse_accounts").Scan(&totalRuns)
 	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE LENGTH(TRIM(COALESCE(device_info_json,''))) > 0").Scan(&withDevice)
 	_ = s.DB.QueryRow(`SELECT COUNT(1) FROM muse_accounts
 		WHERE status = 'dead_checkpoint'
+		  AND ` + autoEligibleAccountSQL + `
 		  AND LENGTH(TRIM(COALESCE(mobile_session,''))) > 0
 		  AND COALESCE(status_tag,'') NOT LIKE 'DEAD:session_revoked%'
 		  AND (status_tag LIKE 'DEAD:session_invalid%' OR LOWER(status_detail) LIKE '%session_invalid%')`).Scan(&rescuePending)
 	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE keepalive_status = 'stopped_dead'").Scan(&stoppedDead)
 	_ = s.DB.QueryRow(`SELECT COUNT(1) FROM muse_accounts
 		WHERE status = 'live'
+		  AND ` + autoEligibleAccountSQL + `
 		  AND LENGTH(TRIM(COALESCE(mobile_session,''))) > 0
 		  AND COALESCE(cookies,'') NOT LIKE '%hatch_sess=%'`).Scan(&missingHatchSess)
 	res["live_total"] = liveTotal
@@ -3195,7 +3419,7 @@ func (s *Store) KeepaliveSummary() map[string]int {
 	res["with_device"] = withDevice
 	res["rescue_pending"] = rescuePending
 	res["missing_hatch_sess"] = missingHatchSess
-	if rows, err := s.DB.Query("SELECT COALESCE(keepalive_status,''), COUNT(1) FROM muse_accounts WHERE status = 'live' GROUP BY COALESCE(keepalive_status,'')"); err == nil {
+	if rows, err := s.DB.Query("SELECT COALESCE(keepalive_status,''), COUNT(1) FROM muse_accounts WHERE status = 'live' AND " + autoEligibleAccountSQL + " GROUP BY COALESCE(keepalive_status,'')"); err == nil {
 		for rows.Next() {
 			var k string
 			var c int
@@ -4304,7 +4528,7 @@ func (s *Store) RedeemLiveMetrics() (pendingQueue, unredeemedLive, redeemedSucce
 
 	_ = s.DB.QueryRow(`SELECT COALESCE(SUM(CASE WHEN total > done THEN total - done ELSE 0 END), 0)
 		FROM muse_tasks WHERE status = 'running' AND task_type IN ('batch_redeem_invite', 'key_auto_redeem')`).Scan(&pendingQueue)
-	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE " + unredeemedLiveSQL).Scan(&unredeemedLive)
+	_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_accounts WHERE " + unredeemedLiveSQL + " AND " + autoEligibleAccountSQL).Scan(&unredeemedLive)
 	_ = s.DB.QueryRow(`SELECT COUNT(1) FROM muse_accounts WHERE COALESCE(TRIM(redeemed_invite_code),'') <> ''`).Scan(&redeemedSuccess)
 
 	s.metricsMu.Lock()

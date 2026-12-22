@@ -14,17 +14,20 @@ import (
 )
 
 const (
-	defaultKeepaliveFailThreshold = 3
-	KeepaliveProtocolAuto         = "auto"
-	defaultKeepaliveProtocol      = KeepaliveProtocolAuto
-	proactiveTokenRefreshAge      = 6 * time.Hour
-	webSessRenewWindowSec         = 15 * 86400
-	webOneTapRenewWindowSec       = 30 * 86400
+	defaultKeepaliveFailThreshold   = 3
+	KeepaliveProtocolAuto           = "auto"
+	KeepaliveProtocolWinFallbackIOS = "win_fallback_ios"
+	defaultKeepaliveProtocol        = KeepaliveProtocolAuto
+	proactiveTokenRefreshAge        = 6 * time.Hour
+	webSessRenewWindowSec           = 15 * 86400
+	webOneTapRenewWindowSec         = 30 * 86400
 )
 
-// NormalizeKeepaliveProtocol normalizes keepalive protocol selection to "auto" (default, match account original platform), "windows", or "ios".
+// NormalizeKeepaliveProtocol normalizes keepalive protocol selection to "auto" (default, match account original platform), "win_fallback_ios", "windows", or "ios".
 func NormalizeKeepaliveProtocol(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
+	case KeepaliveProtocolWinFallbackIOS, "win_then_ios", "windows_fallback_ios", "win+ios":
+		return KeepaliveProtocolWinFallbackIOS
 	case ClientModeIOS, "iphone", "mobile_ios":
 		return ClientModeIOS
 	case ClientModeWindows, "win", "desktop", "windows_desktop":
@@ -34,10 +37,14 @@ func NormalizeKeepaliveProtocol(v string) string {
 	}
 }
 
-// resolveAccountKeepaliveProtocol resolves the effective keepalive protocol for an account.
+// resolveAccountKeepaliveProtocol resolves the effective primary keepalive protocol for an account.
 // In "auto" mode, it strictly matches the account's registered platform so device fingerprints are never stripped or swapped.
+// In "win_fallback_ios" mode, Windows runs first and KeepaliveAccount automatically retries with iOS on non-dead failures.
 func resolveAccountKeepaliveProtocol(configured string, sessPlatform string) string {
 	norm := NormalizeKeepaliveProtocol(configured)
+	if norm == KeepaliveProtocolWinFallbackIOS {
+		return ClientModeWindows
+	}
 	if norm != KeepaliveProtocolAuto {
 		return norm
 	}
@@ -58,6 +65,7 @@ type KeepaliveResult struct {
 	Outcome        string `json:"outcome"` // "ok" | "dead" | "stopped_proxy" | "error" | "skipped"
 	Detail         string `json:"detail"`
 	Protocol       string `json:"protocol,omitempty"`
+	FallbackFrom   string `json:"fallback_from,omitempty"`
 	ExitIP         string `json:"exit_ip,omitempty"`
 	ProxyURI       string `json:"proxy_uri,omitempty"`
 	VMID           string `json:"vm_id,omitempty"`
@@ -76,7 +84,8 @@ type KeepaliveResult struct {
 // KeepaliveOptions configures strict-original-IP keepalive retries, protocol, and logging.
 type KeepaliveOptions struct {
 	Force         bool
-	Protocol      string // "" = use keepalive_protocol setting (default "windows") | "windows" | "ios"
+	AllowSold     bool
+	Protocol      string // "" = use keepalive_protocol setting | "auto" | "windows" | "ios"
 	FailThreshold int
 	SkipProxyURIs *sync.Map
 	LogFn         func(string)
@@ -123,6 +132,11 @@ func (e *Engine) ResolveStrictOriginalProxy(acc *store.AccountRecord) ([]string,
 		return nil, fmt.Errorf("账号 %s 未绑定原IP/代理，严格禁止切换其他IP", acc.Email)
 	}
 	return candidates, nil
+}
+
+// MatchesAccountOriginalIP enforces strict original-IP pinning against DDNS host drift (e.g. opengw.net).
+func MatchesAccountOriginalIP(acc *store.AccountRecord, actualIP string) bool {
+	return matchesAccountOriginalIP(acc, actualIP)
 }
 
 // matchesAccountOriginalIP enforces strict original-IP pinning against DDNS host drift (e.g. opengw.net).
@@ -258,6 +272,21 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 	if err != nil {
 		return nil, err
 	}
+	if acc.IsAutoProtected() && !opts.AllowSold {
+		note := "账号已售出/已互联/为主控端，已自动停止保活（可手动单号操作）"
+		if acc.KeepaliveEnabled {
+			_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "paused", note, acc.KeepaliveFailStreak, false)
+		}
+		return &KeepaliveResult{
+			AccountID:      acc.ID,
+			Email:          acc.Email,
+			Outcome:        "skipped",
+			Detail:         note,
+			FailStreak:     acc.KeepaliveFailStreak,
+			KeepaliveCount: acc.KeepaliveCount,
+			AccountStatus:  acc.Status,
+		}, nil
+	}
 	if acc.Status == StatusDeadCheckpoint || acc.Status == StatusDeadAgeVerification {
 		note := fmt.Sprintf("账号已定性死号 (%s)，自动停止保活", acc.Status)
 		_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "stopped_dead", note, acc.KeepaliveFailStreak, false)
@@ -300,6 +329,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 	}
 
 	var lastDialErr error
+	crossWarnLogged := false
 	for _, uri := range candidates {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -318,420 +348,574 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			if origPlat == "" {
 				origPlat = ClientModeIOS
 			}
-			effProto := resolveAccountKeepaliveProtocol(kaProto, origPlat)
-			if kaProto != KeepaliveProtocolAuto && effProto != origPlat {
-				e.log(logFn, "[保活警告] #%d %s 原注册平台=%s，当前强制跨端保活=%s（建议切回同平台原指纹 auto）", acc.ID, acc.Email, origPlat, effProto)
+			primaryProto := resolveAccountKeepaliveProtocol(kaProto, origPlat)
+			attemptProtos := []string{primaryProto}
+			if kaProto == KeepaliveProtocolWinFallbackIOS && primaryProto == ClientModeWindows {
+				attemptProtos = []string{ClientModeWindows, ClientModeIOS}
 			}
-			// Build ephemeral session copy for effective keepalive protocol.
-			// In auto (default) mode, effProto == origPlat so the account's locked DeviceProfile is preserved untouched.
-			sess := origSess
-			sess.Platform = effProto
-			if effProto == ClientModeWindows && origPlat != ClientModeWindows {
-				sess.Device = nil
-			}
-			syncKA := func(mc *StefiMobileClient) {
-				if mc == nil {
-					return
-				}
-				if kaProto == KeepaliveProtocolAuto || effProto == origPlat || effProto == ClientModeIOS {
-					e.syncMobileClientToAccount(acc, mc)
-					return
-				}
-				// Merge ONLY refreshed tokens/IDs back into the account's original locked session & device.
-				fresh := mc.ExportSession()
-				merged := origSess
-				if strings.TrimSpace(fresh.AbraAccessToken) != "" {
-					merged.AbraAccessToken = fresh.AbraAccessToken
-				}
-				if strings.TrimSpace(fresh.AbraUserID) != "" {
-					merged.AbraUserID = fresh.AbraUserID
-				}
-				if strings.TrimSpace(fresh.FRLAccessToken) != "" {
-					merged.FRLAccessToken = fresh.FRLAccessToken
-				}
-				if strings.TrimSpace(fresh.FRLAccountID) != "" {
-					merged.FRLAccountID = fresh.FRLAccountID
-				}
-				if strings.TrimSpace(fresh.RefreshToken) != "" {
-					merged.RefreshToken = fresh.RefreshToken
-				}
-				if strings.TrimSpace(fresh.DBLAccountCUID) != "" {
-					merged.DBLAccountCUID = fresh.DBLAccountCUID
-				}
-				if strings.TrimSpace(fresh.DBLNonce) != "" {
-					merged.DBLNonce = fresh.DBLNonce
-				}
-				if strings.TrimSpace(fresh.IDForAYMH) != "" {
-					merged.IDForAYMH = fresh.IDForAYMH
-				}
-				if fresh.TokenRefreshedAt > 0 {
-					merged.TokenRefreshedAt = fresh.TokenRefreshedAt
-				}
-				if ms := MarshalMobileSession(merged); ms != "" {
-					acc.MobileSession = ms
-				}
-				acc.DeviceInfoJSON = origDeviceInfo
-				if acc.AccountIDMeta == "" && mc.AccountID != "" {
-					acc.AccountIDMeta = mc.AccountID
-				}
-			}
-			modeTag := strings.ToUpper(effProto)
-			mc, err := NewStefiMobileClientFromSession(ctx, sess, uri, "", "auto", 40)
-			if err != nil {
-				lastDialErr = err
-				if opts.SkipProxyURIs != nil {
-					opts.SkipProxyURIs.Store(uri, err.Error())
-				}
-				e.log(logFn, "[%s] [保活] 原代理连接失败 (%s): %v", modeTag, mproxy.MaskProxyDisplay(uri), err)
-				continue
-			}
-			ipInfo, err := mc.InspectExitIP(ctx)
-			if err != nil {
-				lastDialErr = err
-				mc.Close()
-				if opts.SkipProxyURIs != nil {
-					opts.SkipProxyURIs.Store(uri, err.Error())
-				}
-				e.log(logFn, "[%s] [保活] 原代理探活失败 (%s): %v", modeTag, mproxy.MaskProxyDisplay(uri), err)
-				continue
-			}
-			e.recordExitIPGeo(ipInfo)
-			if !matchesAccountOriginalIP(acc, ipInfo.IP) {
-				expectedIP := expectedAccountOriginalIP(acc)
-				lastDialErr = fmt.Errorf("原代理 %s 出口IP已漂移 (%s -> %s)，严格拒绝切IP", mproxy.MaskProxyDisplay(uri), expectedIP, ipInfo.IP)
-				mc.Close()
-				e.log(logFn, "[%s] [原IP漂移拦截] %s 当前出口 IP=%s 与账号原IP (注=%s / 活=%s) 不一致，拒绝发请求",
-					modeTag, mproxy.MaskProxyDisplay(uri), ipInfo.IP, acc.RegisterIP, acc.ActivationIP)
-				continue
-			}
-			if ipInfo.CountryCode != "" {
-				if acc.ActivationCountry == "" && acc.ActivationIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.ActivationIP)) {
-					acc.ActivationCountry = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
-				}
-				if acc.RegisterCountry == "" && acc.RegisterIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.RegisterIP)) {
-					acc.RegisterCountry = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
-				}
+			if kaProto != KeepaliveProtocolAuto && kaProto != KeepaliveProtocolWinFallbackIOS && primaryProto != origPlat && !crossWarnLogged {
+				crossWarnLogged = true
+				e.log(logFn, "[保活警告] #%d %s 原注册平台=%s，当前强制跨端保活=%s（建议切回同平台原指纹 auto 或 win_fallback_ios）", acc.ID, acc.Email, origPlat, primaryProto)
 			}
 
-			// Official Windows/iOS clients do NOT blindly rotate refresh_token on a timer.
-			// Only proactively refresh if explicitly opted in via keepalive_proactive_refresh=true;
-			// otherwise rely strictly on 401 self-healing.
-			tokenRefreshed := false
-			proactiveRefresh := false
-			if e != nil && e.Store != nil {
-				proactiveRefresh = e.Store.GetSettingDefault("keepalive_proactive_refresh", "false") == "true"
-			}
-			if proactiveRefresh && (mc.TokenRefreshedAt == 0 || time.Since(time.Unix(mc.TokenRefreshedAt, 0)) >= proactiveTokenRefreshAge) {
-				if strings.TrimSpace(mc.RefreshToken) != "" {
-					if rErr := mc.RefreshAccessToken(); rErr == nil {
-						tokenRefreshed = true
-					}
-				}
-			}
-
-			// Align with official Windows client: already-live accounts default to lightweight
-			// checkpoint/status-only probing (skipping activation_statuses & invite).
-			cpOnly := acc.Status == StatusLive
-			if e != nil && e.Store != nil {
-				cpOnly = acc.Status == StatusLive && e.Store.GetSettingDefault("keepalive_checkpoint_only", "true") == "true"
-			}
 			var (
-				cls        Classification
-				netRetry   bool
-				selfHealed bool
+				fallbackFrom string
+				proxyFailed  bool
+				cachedIPInfo *ExitIPInfo
 			)
-			if cpOnly {
-				cls, netRetry, selfHealed = e.checkMobileCheckpointOnly(mc, logFn, modeTag, true)
-			} else {
-				cls, netRetry, selfHealed = e.checkMobileSessionStatus(mc, logFn, modeTag, true)
-			}
-			if selfHealed {
-				tokenRefreshed = true
-			}
-			syncKA(mc)
-			if netRetry {
-				mc.Close()
-				note := fmt.Sprintf("上游接口临时异常（原IP=%s 正常），保留原状态待下轮", ipInfo.IP)
-				_, _ = e.Store.UpsertAccount(acc)
-				_ = e.Store.UpdateAccountKeepalive(acc.ID, acc.KeepaliveEnabled, false, "error", note, 0, false)
-				return &KeepaliveResult{
-					AccountID:      acc.ID,
-					Email:          acc.Email,
-					Outcome:        "error",
-					Detail:         note,
-					Protocol:       effProto,
-					ExitIP:         ipInfo.IP,
-					ProxyURI:       mproxy.MaskProxyDisplay(uri),
-					TokenRefreshed: tokenRefreshed,
-					KeepaliveCount: acc.KeepaliveCount,
-					AccountStatus:  acc.Status,
-				}, nil
-			}
-			if cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification {
-				mc.Close()
-				acc.Status = cls.Status
-				acc.StatusDetail = fmt.Sprintf("[%s-保活死号] %s", modeTag, cls.Label)
-				acc.StatusTag = cls.Tag
-				acc.KeepaliveEnabled = false
-				acc.KeepaliveStatus = "stopped_dead"
-				bl, _ := e.Store.RecordDeadIP(ipInfo.IP, uri, fmt.Sprintf("%s保活死号自动拉黑 (%s)", modeTag, cls.Label))
-				note := fmt.Sprintf("保活确认死号 (%s)，已停止保活（原IP %s 属激活专用池受保护跳过拉黑）", cls.Label, ipInfo.IP)
-				if bl {
-					note = fmt.Sprintf("保活确认死号 (%s)，已停止保活并拉黑原IP %s", cls.Label, ipInfo.IP)
+			for attemptIdx, effProto := range attemptProtos {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
 				}
-				acc.KeepaliveNote = note
-				_, _ = e.Store.UpsertAccount(acc)
-				_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "stopped_dead", note, 0, false)
-				e.log(logFn, "[%s] [保活死号] #%d %s %s", modeTag, acc.ID, acc.Email, note)
-				return &KeepaliveResult{
-					AccountID:      acc.ID,
-					Email:          acc.Email,
-					Outcome:        "dead",
-					Detail:         note,
-					Protocol:       effProto,
-					ExitIP:         ipInfo.IP,
-					ProxyURI:       mproxy.MaskProxyDisplay(uri),
-					TokenRefreshed: tokenRefreshed,
-					KeepaliveCount: acc.KeepaliveCount,
-					AccountStatus:  acc.Status,
-				}, nil
-			}
-			if cls.Status != StatusLive {
-				mc.Close()
-				acc.Status = cls.Status
-				acc.StatusDetail = fmt.Sprintf("[%s-保活探测] %s", modeTag, cls.Label)
-				acc.StatusTag = cls.Tag
-				note := fmt.Sprintf("当前非活号 (%s: %s)，已暂停保活", cls.Status, cls.Label)
-				acc.KeepaliveEnabled = false
-				acc.KeepaliveStatus = "paused"
-				acc.KeepaliveNote = note
-				_, _ = e.Store.UpsertAccount(acc)
-				_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "paused", note, 0, false)
-				return &KeepaliveResult{
-					AccountID:      acc.ID,
-					Email:          acc.Email,
-					Outcome:        "error",
-					Detail:         note,
-					Protocol:       effProto,
-					ExitIP:         ipInfo.IP,
-					ProxyURI:       mproxy.MaskProxyDisplay(uri),
-					TokenRefreshed: tokenRefreshed,
-					KeepaliveCount: acc.KeepaliveCount,
-					AccountStatus:  acc.Status,
-				}, nil
-			}
+				hasFallback := attemptIdx+1 < len(attemptProtos)
+				// Build ephemeral session copy for effective keepalive protocol.
+				// In auto mode (or iOS fallback), the account's locked DeviceProfile is preserved untouched.
+				sess := origSess
+				sess.Platform = effProto
+				if effProto == ClientModeWindows && origPlat != ClientModeWindows {
+					sess.Device = nil
+				}
+				syncKA := func(mc *StefiMobileClient) {
+					if mc == nil {
+						return
+					}
+					if kaProto == KeepaliveProtocolAuto || effProto == origPlat || effProto == ClientModeIOS {
+						e.syncMobileClientToAccount(acc, mc)
+						return
+					}
+					// Merge ONLY refreshed tokens/IDs back into the account's original locked session & device.
+					fresh := mc.ExportSession()
+					merged := origSess
+					if strings.TrimSpace(fresh.AbraAccessToken) != "" {
+						merged.AbraAccessToken = fresh.AbraAccessToken
+					}
+					if strings.TrimSpace(fresh.AbraUserID) != "" {
+						merged.AbraUserID = fresh.AbraUserID
+					}
+					if strings.TrimSpace(fresh.FRLAccessToken) != "" {
+						merged.FRLAccessToken = fresh.FRLAccessToken
+					}
+					if strings.TrimSpace(fresh.FRLAccountID) != "" {
+						merged.FRLAccountID = fresh.FRLAccountID
+					}
+					if strings.TrimSpace(fresh.RefreshToken) != "" {
+						merged.RefreshToken = fresh.RefreshToken
+					}
+					if strings.TrimSpace(fresh.DBLAccountCUID) != "" {
+						merged.DBLAccountCUID = fresh.DBLAccountCUID
+					}
+					if strings.TrimSpace(fresh.DBLNonce) != "" {
+						merged.DBLNonce = fresh.DBLNonce
+					}
+					if strings.TrimSpace(fresh.IDForAYMH) != "" {
+						merged.IDForAYMH = fresh.IDForAYMH
+					}
+					if fresh.TokenRefreshedAt > 0 {
+						merged.TokenRefreshedAt = fresh.TokenRefreshedAt
+					}
+					origSess = merged
+					if ms := MarshalMobileSession(merged); ms != "" {
+						acc.MobileSession = ms
+					}
+					acc.DeviceInfoJSON = origDeviceInfo
+					if acc.AccountIDMeta == "" && mc.AccountID != "" {
+						acc.AccountIDMeta = mc.AccountID
+					}
+				}
+				modeTag := strings.ToUpper(effProto)
+				mc, err := NewStefiMobileClientFromSession(ctx, sess, uri, "", "auto", 40)
+				if err != nil {
+					lastDialErr = err
+					if opts.SkipProxyURIs != nil {
+						opts.SkipProxyURIs.Store(uri, err.Error())
+					}
+					e.log(logFn, "[%s] [保活] 原代理连接失败 (%s): %v", modeTag, mproxy.MaskProxyDisplay(uri), err)
+					proxyFailed = true
+					break
+				}
+				ipInfo := cachedIPInfo
+				if ipInfo == nil {
+					var ipErr error
+					ipInfo, ipErr = mc.InspectExitIP(ctx)
+					if ipErr != nil {
+						lastDialErr = ipErr
+						mc.Close()
+						if opts.SkipProxyURIs != nil {
+							opts.SkipProxyURIs.Store(uri, ipErr.Error())
+						}
+						e.log(logFn, "[%s] [保活] 原代理探活失败 (%s): %v", modeTag, mproxy.MaskProxyDisplay(uri), ipErr)
+						proxyFailed = true
+						break
+					}
+					e.recordExitIPGeo(ipInfo)
+					if !matchesAccountOriginalIP(acc, ipInfo.IP) {
+						expectedIP := expectedAccountOriginalIP(acc)
+						lastDialErr = fmt.Errorf("原代理 %s 出口IP已漂移 (%s -> %s)，严格拒绝切IP", mproxy.MaskProxyDisplay(uri), expectedIP, ipInfo.IP)
+						mc.Close()
+						e.log(logFn, "[%s] [原IP漂移拦截] %s 当前出口 IP=%s 与账号原IP (注=%s / 活=%s) 不一致，拒绝发请求",
+							modeTag, mproxy.MaskProxyDisplay(uri), ipInfo.IP, acc.RegisterIP, acc.ActivationIP)
+						proxyFailed = true
+						break
+					}
+					cachedIPInfo = ipInfo
+				}
+				if ipInfo.CountryCode != "" {
+					if acc.ActivationCountry == "" && acc.ActivationIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.ActivationIP)) {
+						acc.ActivationCountry = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+					}
+					if acc.RegisterCountry == "" && acc.RegisterIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.RegisterIP)) {
+						acc.RegisterCountry = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
+					}
+				}
 
-			// Layer 2: VM Lease/Wake (48h TTL -> wake when VMID missing or >=12h since last VM wake) + DBLProvision
-			wsSessionMode := "windows"
-			metaCfgEnabled := true
-			wsDwellSec := defaultNodeDwellSec
-			if e != nil && e.Store != nil {
-				wsSessionMode = strings.ToLower(strings.TrimSpace(e.Store.GetSettingDefault("keepalive_ws_session", "windows")))
-				metaCfgEnabled = e.Store.GetSettingDefault("keepalive_metaconfig_enabled", "true") == "true"
-				if raw := strings.TrimSpace(e.Store.GetSettingDefault("keepalive_ws_dwell_sec", "12")); raw != "" {
-					if n, nErr := strconv.Atoi(raw); nErr == nil && n >= 0 && n <= 60 {
-						wsDwellSec = n
+				// Official Windows/iOS clients do NOT blindly rotate refresh_token on a timer.
+				// Only proactively refresh if explicitly opted in via keepalive_proactive_refresh=true;
+				// otherwise rely strictly on 401 self-healing.
+				tokenRefreshed := false
+				proactiveRefresh := false
+				if e != nil && e.Store != nil {
+					proactiveRefresh = e.Store.GetSettingDefault("keepalive_proactive_refresh", "false") == "true"
+				}
+				if proactiveRefresh && (mc.TokenRefreshedAt == 0 || time.Since(time.Unix(mc.TokenRefreshedAt, 0)) >= proactiveTokenRefreshAge) {
+					if strings.TrimSpace(mc.RefreshToken) != "" {
+						if rErr := mc.RefreshAccessToken(); rErr == nil {
+							tokenRefreshed = true
+						}
 					}
 				}
-			}
-			runWinNode := (effProto == ClientModeWindows && wsSessionMode != "off") ||
-				(effProto == ClientModeIOS && (wsSessionMode == "both" || wsSessionMode == "all"))
-			cstLoc := time.FixedZone("CST", 8*3600)
-			lastVMWakeStr := strings.TrimSpace(acc.LastVMWakeAt)
-			if lastVMWakeStr == "" {
-				lastVMWakeStr = strings.TrimSpace(acc.LastKeepaliveAt)
-			}
-			needVMWake := strings.TrimSpace(acc.VMID) == "" || runWinNode
-			if !needVMWake {
-				lastKA, parseErr := time.ParseInLocation("2006-01-02 15:04:05", lastVMWakeStr, cstLoc)
-				if parseErr != nil || time.Since(lastKA) >= 12*time.Hour {
-					needVMWake = true
-				}
-			}
-			if needVMWake {
-				if vms, vErr := mc.FetchVMs(); vErr == nil && vms != nil {
-					if eid := extractEnvID(vms); eid != "" {
-						_, _ = mc.EnableVM(eid)
-					}
-					if vid := extractVMID(vms); vid != "" {
-						acc.VMID = vid
-					}
-				}
-				if wokenID, wErr := mc.WakeVM(acc.VMID); wErr == nil {
-					if wokenID != "" {
-						acc.VMID = wokenID
-					}
-					acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
-					_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
-				}
-			}
-			if strings.TrimSpace(mc.DBLAccountCUID) == "" || strings.TrimSpace(mc.DBLNonce) == "" {
-				_, _ = mc.DBLProvision()
-			}
-			syncKA(mc)
 
-			// Layer 2.5: Official Windows 6.36.100.0 returning-client lifecycle
-			// (MetaConfig + Noise Gateway /chat/subscribe + /client/register-capabilities + /api/ping + dwell)
-			var nodeRes *NodeSessionResult
-			if runWinNode {
-				var nodeOpts NodeSessionOptions
-				if effProto == ClientModeIOS {
-					model := "iPhone"
-					if dp := mc.ExportDeviceProfile(); strings.TrimSpace(dp.Model) != "" {
-						model = dp.Model
+				wsSessionMode := "windows"
+				metaCfgEnabled := true
+				wsDwellSec := defaultNodeDwellSec
+				if e != nil && e.Store != nil {
+					wsSessionMode = strings.ToLower(strings.TrimSpace(e.Store.GetSettingDefault("keepalive_ws_session", "windows")))
+					metaCfgEnabled = e.Store.GetSettingDefault("keepalive_metaconfig_enabled", "true") == "true"
+					if raw := strings.TrimSpace(e.Store.GetSettingDefault("keepalive_ws_dwell_sec", "12")); raw != "" {
+						if n, nErr := strconv.Atoi(raw); nErr == nil && n >= 0 && n <= 60 {
+							wsDwellSec = n
+						}
 					}
-					nodeOpts = DefaultIOSNodeSessionOptions(time.Duration(wsDwellSec)*time.Second, model, !metaCfgEnabled, logFn)
+				}
+				runWinNode := (effProto == ClientModeWindows && wsSessionMode != "off") ||
+					(effProto == ClientModeIOS && (wsSessionMode == "both" || wsSessionMode == "all"))
+
+				// Windows 6.36.100.0 cold-start sequence aligned with live Fiddler captures (SUSPENDED & RUNNING):
+				// MetaConfig(127) -> MetaConfigLite -> verify_oauth_token -> onboarding_statuses -> checkpoint/status -> fetch_vms?notary_token=true -> (vm/wake if SUSPENDED) -> /v1/noise.
+				// iOS and Android keepalive sequences are untouched.
+				var (
+					winMetaCfgPreFetched bool
+					winMetaCfgRes        *MetaConfigResult
+					winMetaCfgLiteRes    *MetaConfigResult
+				)
+				if effProto == ClientModeWindows {
+					if runWinNode && metaCfgEnabled {
+						winMetaCfgRes = FetchMetaConfig(ctx, mc, "")
+						if logFn != nil {
+							if winMetaCfgRes.OK {
+								e.log(logFn, "[MetaConfig] Fetched %d value(s) across %d queries (%dms)", winMetaCfgRes.ValueCount, winMetaCfgRes.QueryCount, winMetaCfgRes.DurationMs)
+							} else {
+								e.log(logFn, "[MetaConfig] 跳过/失败 (%s, %dms)", winMetaCfgRes.ErrorDetail, winMetaCfgRes.DurationMs)
+							}
+						}
+						winMetaCfgLiteRes = FetchMetaConfigLite(ctx, mc, "")
+						if logFn != nil && !winMetaCfgLiteRes.OK {
+							e.log(logFn, "[MetaConfig-Lite] 跳过/失败 (%s, %dms)", winMetaCfgLiteRes.ErrorDetail, winMetaCfgLiteRes.DurationMs)
+						}
+						winMetaCfgPreFetched = true
+					}
+					if strings.TrimSpace(mc.AccessToken) != "" {
+						if _, vErr := mc.VerifyOAuthToken(""); vErr != nil && logFn != nil {
+							e.log(logFn, "[%s] [verify_oauth_token] 跳过/失败: %v", modeTag, vErr)
+						}
+						if _, oErr := mc.OnboardingStatuses(localeUnderscore(mc.Lang)); oErr != nil && logFn != nil {
+							e.log(logFn, "[%s] [onboarding_statuses] 跳过/失败: %v", modeTag, oErr)
+						}
+					}
+				}
+
+				// Align with official Windows client: already-live accounts default to lightweight
+				// checkpoint/status-only probing (skipping activation_statuses & invite).
+				cpOnly := acc.Status == StatusLive
+				if e != nil && e.Store != nil {
+					cpOnly = acc.Status == StatusLive && e.Store.GetSettingDefault("keepalive_checkpoint_only", "true") == "true"
+				}
+				var (
+					cls        Classification
+					netRetry   bool
+					selfHealed bool
+				)
+				if cpOnly {
+					cls, netRetry, selfHealed = e.checkMobileCheckpointOnly(mc, logFn, modeTag, true)
 				} else {
-					nodeOpts = NodeSessionOptions{
-						DwellDuration:    time.Duration(wsDwellSec) * time.Second,
-						Platform:         "windows",
-						AppVersion:       WindowsBuildVersion,
-						DisplayName:      "Windows PC",
-						SendRuntimeState: true,
-						SkipMetaConfig:   !metaCfgEnabled,
-						LogFn:            logFn,
+					cls, netRetry, selfHealed = e.checkMobileSessionStatus(mc, logFn, modeTag, true)
+				}
+				if selfHealed {
+					tokenRefreshed = true
+				}
+				syncKA(mc)
+				if netRetry {
+					mc.Close()
+					if hasFallback {
+						fallbackFrom = effProto
+						e.log(logFn, "[保活回退] #%d %s %s 上游异常，同原IP回退 %s 重试...", acc.ID, acc.Email, modeTag, strings.ToUpper(attemptProtos[attemptIdx+1]))
+						continue
 					}
+					note := fmt.Sprintf("上游接口临时异常（原IP=%s 正常），保留原状态待下轮", ipInfo.IP)
+					_, _ = e.Store.UpsertAccount(acc)
+					_ = e.Store.UpdateAccountKeepalive(acc.ID, acc.KeepaliveEnabled, false, "error", note, 0, false)
+					return &KeepaliveResult{
+						AccountID:      acc.ID,
+						Email:          acc.Email,
+						Outcome:        "error",
+						Detail:         note,
+						Protocol:       effProto,
+						FallbackFrom:   fallbackFrom,
+						ExitIP:         ipInfo.IP,
+						ProxyURI:       mproxy.MaskProxyDisplay(uri),
+						TokenRefreshed: tokenRefreshed,
+						KeepaliveCount: acc.KeepaliveCount,
+						AccountStatus:  acc.Status,
+					}, nil
 				}
-				nodeRes = ConnectAndRunWindowsNodeSession(ctx, mc, acc, uri, nodeOpts)
-				if nodeRes != nil && nodeRes.VMID != "" && acc.VMID == "" {
-					acc.VMID = nodeRes.VMID
+				if cls.Status == StatusDeadCheckpoint || cls.Status == StatusDeadAgeVerification {
+					// Never immediately retry a checkpoint/age-flagged account on another platform (avoids double-flagging).
+					mc.Close()
+					acc.Status = cls.Status
+					acc.StatusDetail = fmt.Sprintf("[%s-保活死号] %s", modeTag, cls.Label)
+					acc.StatusTag = cls.Tag
+					acc.KeepaliveEnabled = false
+					acc.KeepaliveStatus = "stopped_dead"
+					bl, _ := e.Store.RecordDeadIP(ipInfo.IP, uri, fmt.Sprintf("%s保活死号自动拉黑 (%s)", modeTag, cls.Label))
+					note := fmt.Sprintf("保活确认死号 (%s)，已停止保活（原IP %s 属激活专用池受保护跳过拉黑）", cls.Label, ipInfo.IP)
+					if bl {
+						note = fmt.Sprintf("保活确认死号 (%s)，已停止保活并拉黑原IP %s", cls.Label, ipInfo.IP)
+					} else {
+						unblk, streak := e.Store.RecordActivationOutcome(0, ipInfo.IP, cls.Status)
+						if unblk {
+							note = fmt.Sprintf("保活确认死号 (%s)，已停止保活（原IP %s 激活专用池连续%d次死号，已自动解锁退池）", cls.Label, ipInfo.IP, streak)
+						} else if streak > 0 {
+							note = fmt.Sprintf("保活确认死号 (%s)，已停止保活（原IP %s 激活专用池累计%d/2次死号预警）", cls.Label, ipInfo.IP, streak)
+						}
+					}
+					acc.KeepaliveNote = note
+					_, _ = e.Store.UpsertAccount(acc)
+					_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "stopped_dead", note, 0, false)
+					e.log(logFn, "[%s] [保活死号] #%d %s %s", modeTag, acc.ID, acc.Email, note)
+					return &KeepaliveResult{
+						AccountID:      acc.ID,
+						Email:          acc.Email,
+						Outcome:        "dead",
+						Detail:         note,
+						Protocol:       effProto,
+						FallbackFrom:   fallbackFrom,
+						ExitIP:         ipInfo.IP,
+						ProxyURI:       mproxy.MaskProxyDisplay(uri),
+						TokenRefreshed: tokenRefreshed,
+						KeepaliveCount: acc.KeepaliveCount,
+						AccountStatus:  acc.Status,
+					}, nil
 				}
-				if nodeRes != nil && nodeRes.WSOK {
-					acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
-					_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
+				if cls.Status != StatusLive {
+					mc.Close()
+					if hasFallback {
+						fallbackFrom = effProto
+						e.log(logFn, "[保活回退] #%d %s %s 返回非活态 (%s: %s)，同原IP回退 %s 重试...", acc.ID, acc.Email, modeTag, cls.Status, cls.Label, strings.ToUpper(attemptProtos[attemptIdx+1]))
+						continue
+					}
+					acc.Status = cls.Status
+					acc.StatusDetail = fmt.Sprintf("[%s-保活探测] %s", modeTag, cls.Label)
+					acc.StatusTag = cls.Tag
+					note := fmt.Sprintf("当前非活号 (%s: %s)，已暂停保活", cls.Status, cls.Label)
+					acc.KeepaliveEnabled = false
+					acc.KeepaliveStatus = "paused"
+					acc.KeepaliveNote = note
+					_, _ = e.Store.UpsertAccount(acc)
+					_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "paused", note, 0, false)
+					return &KeepaliveResult{
+						AccountID:      acc.ID,
+						Email:          acc.Email,
+						Outcome:        "error",
+						Detail:         note,
+						Protocol:       effProto,
+						FallbackFrom:   fallbackFrom,
+						ExitIP:         ipInfo.IP,
+						ProxyURI:       mproxy.MaskProxyDisplay(uri),
+						TokenRefreshed: tokenRefreshed,
+						KeepaliveCount: acc.KeepaliveCount,
+						AccountStatus:  acc.Status,
+					}, nil
 				}
-			}
 
-			// Layer 3: Web session renewal (48h hatch_vml / One-Tap) AND passwordless OIDC backfill
-			// when hatch_sess is missing on the exact same original IP tunnel.
-			webRenewed := false
-			needOIDC := !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != ""
-			if hasWeb || needOIDC {
-				if wc, wcErr := mc.CompanionWebClient(ctx); wcErr == nil {
-					exps := ParseCookiesExpJSON(acc.CookiesExpJSON)
-					if hasWeb {
-						if strings.TrimSpace(acc.Cookies) != "" {
-							wc.LoadCookiesHeader(acc.Cookies)
+				// Layer 2: VM Lease/Wake (48h TTL -> wake when VMID missing or >=12h since last VM wake) + DBLProvision
+				// Single FetchVMs call reused by ConnectAndRunWindowsNodeSession to avoid duplicate roundtrips.
+				cstLoc := time.FixedZone("CST", 8*3600)
+				lastVMWakeStr := strings.TrimSpace(acc.LastVMWakeAt)
+				if lastVMWakeStr == "" {
+					lastVMWakeStr = strings.TrimSpace(acc.LastKeepaliveAt)
+				}
+				needVMWake := strings.TrimSpace(acc.VMID) == "" || runWinNode
+				if !needVMWake {
+					lastKA, parseErr := time.ParseInLocation("2006-01-02 15:04:05", lastVMWakeStr, cstLoc)
+					if parseErr != nil || time.Since(lastKA) >= 12*time.Hour {
+						needVMWake = true
+					}
+				}
+				var (
+					preVMs         map[string]any
+					vmWokenThisRun bool
+				)
+				if needVMWake {
+					if vms, vErr := mc.FetchVMs(); vErr == nil && vms != nil {
+						preVMs = vms
+						if eid := extractEnvID(vms); eid != "" {
+							_, _ = mc.EnableVM(eid)
 						}
-						sc, sm, sErr := wc.SessionStatus()
-						sessOK := sErr == nil && sc == 200 && sm != nil
-						if acc.VMID == "" && sm != nil {
-							if vid := extractVMID(sm); vid != "" {
-								acc.VMID = vid
-							}
-						}
-						if acc.VMID != "" {
-							if wErr := wc.WakeVMByID(acc.VMID); wErr == nil {
-								acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
-								_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
-							}
-						}
-						nowUnix := time.Now().Unix()
-						sessExp := exps["hatch_sess"]
-						otExp := exps["__Host-hatch_one_tap"]
-						needOneTap := HasOneTapCookie(acc.Cookies) && (sc == 401 || !sessOK || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec || (otExp > 0 && otExp-nowUnix < webOneTapRenewWindowSec))
-						if needOneTap {
-							if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
-								acc.Cookies = otHdr
-								exps = mergeCookieExpiryMaps(exps, otExps)
-								webRenewed = true
-							}
-						} else if sessOK {
-							webRenewed = true
-						}
-						hdr, freshExps := wc.ExportCookiesWithExpiry()
-						if HasWebSessionCookies(hdr) {
-							acc.Cookies = hdr
-							exps = mergeCookieExpiryMaps(exps, freshExps)
-						}
-						if ej := ExportCookiesExpJSON(exps); ej != "" {
-							acc.CookiesExpJSON = ej
+						if vid := extractVMID(vms); vid != "" {
+							acc.VMID = vid
 						}
 					}
-					// If hatch_sess is still missing (pure mobile account or expired Web CK/One-Tap),
-					// auto-exchange frl_access_token -> hatch_sess via passwordless OIDC PKCE bridge.
-					if !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != "" {
-						oidcHdr, oidcExps, authErr, oErr := wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
-						if oErr != nil && authErr {
-							if ref, _, rErr := mc.EnsureFreshMobileSession(nil); ref && rErr == nil && strings.TrimSpace(mc.FRLAccessToken) != "" {
-								tokenRefreshed = true
-								syncKA(mc)
-								oidcHdr, oidcExps, _, oErr = wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+					if !runWinNode {
+						if wokenID, wErr := mc.WakeVM(acc.VMID); wErr == nil {
+							if wokenID != "" {
+								acc.VMID = wokenID
 							}
+							vmWokenThisRun = true
+							acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
+							_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
 						}
-						if oErr == nil && HasWebSessionCookies(oidcHdr) {
-							exps = mergeCookieExpiryMaps(exps, oidcExps)
-							if sc, sm, _ := wc.SessionStatus(); sc == 200 && sm != nil && acc.VMID == "" {
+					}
+				}
+				if strings.TrimSpace(mc.DBLAccountCUID) == "" || strings.TrimSpace(mc.DBLNonce) == "" {
+					_, _ = mc.DBLProvision()
+				}
+				syncKA(mc)
+
+				// Layer 2.5: Official Windows 6.36.100.0 returning-client lifecycle
+				// (MetaConfig + Noise Gateway /chat/subscribe + /client/register-capabilities + /api/ping + dwell)
+				var nodeRes *NodeSessionResult
+				if runWinNode {
+					var nodeOpts NodeSessionOptions
+					if effProto == ClientModeIOS {
+						model := "iPhone"
+						if dp := mc.ExportDeviceProfile(); strings.TrimSpace(dp.Model) != "" {
+							model = dp.Model
+						}
+						nodeOpts = DefaultIOSNodeSessionOptions(time.Duration(wsDwellSec)*time.Second, model, !metaCfgEnabled, logFn)
+					} else {
+						nodeOpts = NodeSessionOptions{
+							DwellDuration:    time.Duration(wsDwellSec) * time.Second,
+							Platform:         "windows",
+							AppVersion:       WindowsBuildVersion,
+							DisplayName:      "Windows PC",
+							SendRuntimeState: true,
+							SkipMetaConfig:   !metaCfgEnabled || winMetaCfgPreFetched,
+							LogFn:            logFn,
+						}
+					}
+					nodeOpts.PreFetchedVMs = preVMs
+					nodeRes = ConnectAndRunWindowsNodeSession(ctx, mc, acc, uri, nodeOpts)
+					if nodeRes != nil && winMetaCfgPreFetched {
+						if nodeRes.MetaConfig == nil {
+							nodeRes.MetaConfig = winMetaCfgRes
+						}
+						if nodeRes.MetaConfigLite == nil {
+							nodeRes.MetaConfigLite = winMetaCfgLiteRes
+						}
+					}
+					if nodeRes != nil && nodeRes.VMID != "" && acc.VMID == "" {
+						acc.VMID = nodeRes.VMID
+					}
+					if nodeRes != nil && nodeRes.WSOK {
+						vmWokenThisRun = true
+						acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
+						_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
+					}
+					// In win_fallback_ios mode, if the Windows Node session failed, fall back cleanly to iOS.
+					if hasFallback && (nodeRes == nil || !nodeRes.OK) {
+						nodeErr := "node_session_nil"
+						if nodeRes != nil && nodeRes.Error != "" {
+							nodeErr = nodeRes.Error
+						}
+						mc.Close()
+						fallbackFrom = effProto
+						e.log(logFn, "[保活回退] #%d %s %s Node会话未完成 (%s)，同原IP回退 %s 重试...", acc.ID, acc.Email, modeTag, nodeErr, strings.ToUpper(attemptProtos[attemptIdx+1]))
+						continue
+					}
+				}
+
+				// Layer 3: Web session renewal (48h hatch_vml / One-Tap) AND passwordless OIDC backfill
+				// Only touches the Web layer when hatch_sess is missing, near expiry (<15d), One-Tap near expiry (<30d),
+				// or VM wasn't already resolved & woken this run.
+				webRenewed := false
+				expsCheck := ParseCookiesExpJSON(acc.CookiesExpJSON)
+				nowUnixCheck := time.Now().Unix()
+				sessExpCheck := expsCheck["hatch_sess"]
+				otExpCheck := expsCheck["__Host-hatch_one_tap"]
+				needOIDC := !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != ""
+				needWebRenew := hasWeb && (!HasWebSessionCookies(acc.Cookies) ||
+					sessExpCheck == 0 ||
+					sessExpCheck-nowUnixCheck < webSessRenewWindowSec ||
+					(HasOneTapCookie(acc.Cookies) && otExpCheck > 0 && otExpCheck-nowUnixCheck < webOneTapRenewWindowSec) ||
+					strings.TrimSpace(acc.VMID) == "" ||
+					(needVMWake && !vmWokenThisRun))
+				if needWebRenew || needOIDC {
+					if wc, wcErr := mc.CompanionWebClient(ctx); wcErr == nil {
+						exps := expsCheck
+						if hasWeb {
+							if strings.TrimSpace(acc.Cookies) != "" {
+								wc.LoadCookiesHeader(acc.Cookies)
+							}
+							sc, sm, sErr := wc.SessionStatus()
+							sessOK := sErr == nil && sc == 200 && sm != nil
+							if acc.VMID == "" && sm != nil {
 								if vid := extractVMID(sm); vid != "" {
 									acc.VMID = vid
 								}
 							}
-							if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
-								oidcHdr = freshHdr
+							if acc.VMID != "" && !vmWokenThisRun && needVMWake {
+								if wErr := wc.WakeVMByID(acc.VMID); wErr == nil {
+									vmWokenThisRun = true
+									acc.LastVMWakeAt = time.Now().In(cstLoc).Format("2006-01-02 15:04:05")
+									_ = e.Store.UpdateAccountLastVMWake(acc.ID, acc.LastVMWakeAt)
+								}
+							}
+							nowUnix := time.Now().Unix()
+							sessExp := exps["hatch_sess"]
+							otExp := exps["__Host-hatch_one_tap"]
+							needOneTap := HasOneTapCookie(acc.Cookies) && (sc == 401 || !sessOK || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec || (otExp > 0 && otExp-nowUnix < webOneTapRenewWindowSec))
+							if needOneTap {
+								if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
+									acc.Cookies = otHdr
+									exps = mergeCookieExpiryMaps(exps, otExps)
+									webRenewed = true
+								}
+							} else if sessOK {
+								webRenewed = true
+							}
+							hdr, freshExps := wc.ExportCookiesWithExpiry()
+							if HasWebSessionCookies(hdr) {
+								acc.Cookies = hdr
 								exps = mergeCookieExpiryMaps(exps, freshExps)
 							}
-							acc.Cookies = oidcHdr
 							if ej := ExportCookiesExpJSON(exps); ej != "" {
 								acc.CookiesExpJSON = ej
 							}
-							webRenewed = true
-							e.log(logFn, "[%s] [保活][OIDC] 检测到缺少 hatch_sess，已自动免密换取成功 (IP=%s, 长度=%dB)", modeTag, ipInfo.IP, len(oidcHdr))
-						} else if oErr != nil {
-							e.log(logFn, "[%s] [保活][OIDC] 自动免密换取 hatch_sess 跳过/失败: %v", modeTag, oErr)
 						}
+						// If hatch_sess is still missing (pure mobile account or expired Web CK/One-Tap),
+						// auto-exchange frl_access_token -> hatch_sess via passwordless OIDC PKCE bridge.
+						if !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != "" {
+							oidcHdr, oidcExps, authErr, oErr := wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+							if oErr != nil && authErr {
+								if ref, _, rErr := mc.EnsureFreshMobileSession(nil); ref && rErr == nil && strings.TrimSpace(mc.FRLAccessToken) != "" {
+									tokenRefreshed = true
+									syncKA(mc)
+									oidcHdr, oidcExps, _, oErr = wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+								}
+							}
+							if oErr == nil && HasWebSessionCookies(oidcHdr) {
+								exps = mergeCookieExpiryMaps(exps, oidcExps)
+								if sc, sm, _ := wc.SessionStatus(); sc == 200 && sm != nil && acc.VMID == "" {
+									if vid := extractVMID(sm); vid != "" {
+										acc.VMID = vid
+									}
+								}
+								if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
+									oidcHdr = freshHdr
+									exps = mergeCookieExpiryMaps(exps, freshExps)
+								}
+								acc.Cookies = oidcHdr
+								if ej := ExportCookiesExpJSON(exps); ej != "" {
+									acc.CookiesExpJSON = ej
+								}
+								webRenewed = true
+								e.log(logFn, "[%s] [保活][OIDC] 检测到缺少 hatch_sess，已自动免密换取成功 (IP=%s, 长度=%dB)", modeTag, ipInfo.IP, len(oidcHdr))
+							} else if oErr != nil {
+								e.log(logFn, "[%s] [保活][OIDC] 自动免密换取 hatch_sess 跳过/失败: %v", modeTag, oErr)
+							}
+						}
+						wc.Close()
 					}
-					wc.Close()
 				}
-			}
 
-			mc.Close()
-			if acc.ActivationIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.ActivationIP)) && uri != strings.TrimSpace(acc.ActivationProxy) {
-				acc.ActivationProxy = uri
-			} else if acc.RegisterIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.RegisterIP)) && uri != strings.TrimSpace(acc.RegisterProxy) {
-				acc.RegisterProxy = uri
-			}
-			acc.Status = StatusLive
-			acc.StatusDetail = fmt.Sprintf("[%s] 已激活活号", modeTag)
-			newCount := acc.KeepaliveCount + 1
-			note := fmt.Sprintf("%s+VM保活成功 #%d (IP=%s, refresh=%v, web=%v, node=skip(%s), vm=%s)", modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, strings.ToLower(effProto), acc.VMID)
-			kaRes := &KeepaliveResult{
-				AccountID:      acc.ID,
-				Email:          acc.Email,
-				Outcome:        "ok",
-				Detail:         note,
-				Protocol:       effProto,
-				ExitIP:         ipInfo.IP,
-				ProxyURI:       mproxy.MaskProxyDisplay(uri),
-				VMID:           acc.VMID,
-				TokenRefreshed: tokenRefreshed,
-				WebRenewed:     webRenewed,
-				FailStreak:     0,
-				KeepaliveCount: newCount,
-				AccountStatus:  acc.Status,
-			}
-			if nodeRes != nil {
-				kaRes.NodeID = nodeRes.NodeID
-				kaRes.WSOK = nodeRes.WSOK
-				kaRes.NodeRegistered = nodeRes.Registered
-				kaRes.Presence = nodeRes.Presence
-				if nodeRes.MetaConfig != nil {
-					kaRes.MetaConfigOK = nodeRes.MetaConfig.OK
+				mc.Close()
+				if acc.ActivationIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.ActivationIP)) && uri != strings.TrimSpace(acc.ActivationProxy) {
+					acc.ActivationProxy = uri
+				} else if acc.RegisterIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.RegisterIP)) && uri != strings.TrimSpace(acc.RegisterProxy) {
+					acc.RegisterProxy = uri
 				}
-				note = fmt.Sprintf("%s+NODE保活成功 #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v, vm=%s)",
-					modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, acc.VMID)
-				kaRes.Detail = note
+				prevStatus := acc.Status
+				acc.Status = StatusLive
+				if prevStatus != StatusLive || strings.TrimSpace(acc.StatusDetail) == "" || strings.Contains(acc.StatusDetail, "保活") || strings.Contains(acc.StatusDetail, "死号") {
+					origTag := strings.ToUpper(strings.TrimSpace(origPlat))
+					if origTag == "" {
+						origTag = modeTag
+					}
+					acc.StatusDetail = fmt.Sprintf("[%s] 已激活活号", origTag)
+				}
+				newCount := acc.KeepaliveCount + 1
+				fbSuffix := ""
+				if fallbackFrom != "" {
+					fbSuffix = fmt.Sprintf(", fallback=%s->%s", fallbackFrom, effProto)
+				}
+				note := fmt.Sprintf("%s+VM保活成功 #%d (IP=%s, refresh=%v, web=%v, node=skip(%s)%s, vm=%s)", modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, strings.ToLower(effProto), fbSuffix, acc.VMID)
+				kaRes := &KeepaliveResult{
+					AccountID:      acc.ID,
+					Email:          acc.Email,
+					Outcome:        "ok",
+					Detail:         note,
+					Protocol:       effProto,
+					FallbackFrom:   fallbackFrom,
+					ExitIP:         ipInfo.IP,
+					ProxyURI:       mproxy.MaskProxyDisplay(uri),
+					VMID:           acc.VMID,
+					TokenRefreshed: tokenRefreshed,
+					WebRenewed:     webRenewed,
+					FailStreak:     0,
+					KeepaliveCount: newCount,
+					AccountStatus:  acc.Status,
+				}
+				if nodeRes != nil {
+					kaRes.NodeID = nodeRes.NodeID
+					kaRes.WSOK = nodeRes.WSOK
+					kaRes.NodeRegistered = nodeRes.Registered
+					kaRes.Presence = nodeRes.Presence
+					if nodeRes.MetaConfig != nil {
+						kaRes.MetaConfigOK = nodeRes.MetaConfig.OK
+					}
+					if nodeRes.OK {
+						note = fmt.Sprintf("%s+NODE保活成功 #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v%s, vm=%s)",
+							modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, fbSuffix, acc.VMID)
+					} else {
+						nErr := strings.TrimSpace(nodeRes.Error)
+						if len(nErr) > 80 {
+							nErr = nErr[:80]
+						}
+						if nErr == "" {
+							nErr = "node_incomplete"
+						}
+						note = fmt.Sprintf("%s保活成功(NODE未连:%s) #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v%s, vm=%s)",
+							modeTag, nErr, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, fbSuffix, acc.VMID)
+					}
+					kaRes.Detail = note
+				}
+				keepEnabled := acc.KeepaliveEnabled
+				if !opts.Force && !acc.IsAutoProtected() {
+					keepEnabled = true
+				}
+				if acc.IsAutoProtected() {
+					keepEnabled = false
+				}
+				acc.KeepaliveEnabled = keepEnabled
+				acc.KeepaliveStatus = "ok"
+				acc.KeepaliveNote = note
+				_, _ = e.Store.UpsertAccount(acc)
+				_ = e.Store.UpdateAccountKeepalive(acc.ID, keepEnabled, true, "ok", note, 0, true)
+				e.log(logFn, "[%s] [保活成功] #%d %s %s", modeTag, acc.ID, acc.Email, note)
+				return kaRes, nil
 			}
-			keepEnabled := acc.KeepaliveEnabled
-			if !opts.Force {
-				keepEnabled = true
+			if proxyFailed {
+				continue
 			}
-			acc.KeepaliveEnabled = keepEnabled
-			acc.KeepaliveStatus = "ok"
-			acc.KeepaliveNote = note
-			_, _ = e.Store.UpsertAccount(acc)
-			_ = e.Store.UpdateAccountKeepalive(acc.ID, keepEnabled, true, "ok", note, 0, true)
-			e.log(logFn, "[%s] [保活成功] #%d %s %s", modeTag, acc.ID, acc.Email, note)
-			return kaRes, nil
 		}
 
 		// Web-only strict original-IP keepalive
@@ -810,6 +994,13 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			note := fmt.Sprintf("Web 保活确认死号 (%s)，已停止保活（原IP %s 属激活专用池受保护跳过拉黑）", cls.Label, ipInfo.IP)
 			if bl {
 				note = fmt.Sprintf("Web 保活确认死号 (%s)，已停止保活并拉黑原IP %s", cls.Label, ipInfo.IP)
+			} else {
+				unblk, streak := e.Store.RecordActivationOutcome(0, ipInfo.IP, cls.Status)
+				if unblk {
+					note = fmt.Sprintf("Web 保活确认死号 (%s)，已停止保活（原IP %s 激活专用池连续%d次死号，已自动解锁退池）", cls.Label, ipInfo.IP, streak)
+				} else if streak > 0 {
+					note = fmt.Sprintf("Web 保活确认死号 (%s)，已停止保活（原IP %s 激活专用池累计%d/2次死号预警）", cls.Label, ipInfo.IP, streak)
+				}
 			}
 			_, _ = e.Store.UpsertAccount(acc)
 			_ = e.Store.UpdateAccountKeepalive(acc.ID, false, false, "stopped_dead", note, 0, false)
@@ -891,8 +1082,11 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 		newCount := acc.KeepaliveCount + 1
 		note := fmt.Sprintf("Web保活成功 #%d (IP=%s, renewed=%v, vm=%s)", newCount, ipInfo.IP, webRenewed, acc.VMID)
 		keepEnabled := acc.KeepaliveEnabled
-		if !opts.Force {
+		if !opts.Force && !acc.IsAutoProtected() {
 			keepEnabled = true
+		}
+		if acc.IsAutoProtected() {
+			keepEnabled = false
 		}
 		acc.KeepaliveEnabled = keepEnabled
 		acc.KeepaliveStatus = "ok"
@@ -974,6 +1168,10 @@ type SwapProxyOptions struct {
 	ExcludeProxyURIs  map[string]bool
 	ExcludeProxyIDs   map[int64]bool
 	ExcludeExitIPs    map[string]bool
+	NoReuseExcluded   bool
+	SkipProxyURIs     *sync.Map
+	TryReserve        func(proxyID int64, exitIP string) bool
+	ReleaseReserve    func(proxyID int64, exitIP string)
 	LogFn             func(string)
 }
 
@@ -1235,17 +1433,26 @@ func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts
 			if blGuard[c.ExitIP] {
 				continue
 			}
+			if opts.SkipProxyURIs != nil {
+				if _, dead := opts.SkipProxyURIs.Load(c.URI); dead {
+					continue
+				}
+			}
 			if (opts.ExcludeProxyURIs != nil && opts.ExcludeProxyURIs[c.URI]) ||
 				(opts.ExcludeProxyIDs != nil && opts.ExcludeProxyIDs[c.ProxyID]) ||
 				(opts.ExcludeExitIPs != nil && c.ExitIP != "" && opts.ExcludeExitIPs[c.ExitIP]) {
-				reused = append(reused, c)
+				if !opts.NoReuseExcluded {
+					reused = append(reused, c)
+				}
 				continue
 			}
 			ordered = append(ordered, c)
 		}
-		ordered = append(ordered, reused...)
+		if !opts.NoReuseExcluded {
+			ordered = append(ordered, reused...)
+		}
 		if len(ordered) == 0 {
-			return nil, fmt.Errorf("同区候选节点均处于黑名单或无可拨号候选 (同区=%d)", sameCnt)
+			return nil, fmt.Errorf("同区候选节点均处于黑名单、本批已占用或无可拨号候选 (同区=%d)", sameCnt)
 		}
 
 		maxAttempts := opts.MaxProbeAttempts
@@ -1261,15 +1468,31 @@ func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts
 				return nil, ctx.Err()
 			}
 			cand := ordered[i]
+			if opts.SkipProxyURIs != nil {
+				if _, dead := opts.SkipProxyURIs.Load(cand.URI); dead {
+					continue
+				}
+			}
 			ipInfo, pErr := e.probeSwapProxyCandidate(ctx, cand.URI, targetCountry, oldIP, opts.AllowCrossCountry, false, blGuard, 12)
 			if pErr != nil {
+				if opts.SkipProxyURIs != nil {
+					opts.SkipProxyURIs.Store(cand.URI, pErr.Error())
+				}
+				if cand.Tier == store.TierActivationOnly && cand.ProxyID > 0 && !strings.Contains(pErr.Error(), "黑名单") && !strings.Contains(pErr.Error(), "不一致") {
+					e.recordActivationDialFailure(cand.ProxyID, cand.ExitIP, pErr.Error(), opts.LogFn)
+				}
 				e.log(opts.LogFn, "[换IP] [自动探测 %d/%d] 代理 #%d (%s) 跳过: %v", i+1, maxAttempts, cand.ProxyID, cand.MaskedURI, pErr)
 				failMsgs = append(failMsgs, fmt.Sprintf("#%d(%s): %v", cand.ProxyID, cand.ExitIP, pErr))
 				continue
 			}
+			candIP := strings.TrimSpace(ipInfo.IP)
+			if opts.TryReserve != nil && !opts.TryReserve(cand.ProxyID, candIP) {
+				e.log(opts.LogFn, "[换IP] [自动探测 %d/%d] 代理 #%d 出口 %s 已被本批其他账号并发占用，继续寻找下一个节点", i+1, maxAttempts, cand.ProxyID, candIP)
+				continue
+			}
 			pickedID = cand.ProxyID
 			pickedURI = cand.URI
-			finalIP = strings.TrimSpace(ipInfo.IP)
+			finalIP = candIP
 			finalCC = strings.ToUpper(strings.TrimSpace(ipInfo.CountryCode))
 			if cand.ProxyID > 0 {
 				lat := cand.LatencyMS
@@ -1341,6 +1564,9 @@ func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts
 		finalCC = e.Store.LookupCachedIPCountry(finalIP)
 	}
 	if err := e.Store.UpdateAccountOriginalProxyWithCountry(acc.ID, pickedURI, finalIP, finalCC); err != nil {
+		if opts.ReleaseReserve != nil {
+			opts.ReleaseReserve(pickedID, finalIP)
+		}
 		return nil, err
 	}
 
@@ -1359,11 +1585,11 @@ func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts
 		note = fmt.Sprintf("死号禁止启用保活（已%s绑定代理 IP=%s %s）", modeLabel, finalIP, finalCC)
 	} else {
 		globalAuto := e.Store.GetSettingDefault("keepalive_enabled", "true") == "true"
-		nextEnabled = globalAuto && acc.Status == StatusLive
-		if opts.ResumeKeepalive != nil && acc.Status == StatusLive {
+		nextEnabled = globalAuto && acc.Status == StatusLive && !acc.IsAutoProtected()
+		if opts.ResumeKeepalive != nil && acc.Status == StatusLive && !acc.IsAutoProtected() {
 			nextEnabled = *opts.ResumeKeepalive
 		}
-		if acc.Status != StatusLive {
+		if acc.Status != StatusLive || acc.IsAutoProtected() {
 			nextEnabled = false
 			nextStatus = "paused"
 		} else {
@@ -1392,8 +1618,9 @@ func (e *Engine) SwapAccountOriginalProxy(ctx context.Context, accID int64, opts
 
 	if opts.VerifyNow && acc.Status == StatusLive {
 		kaRes, kaErr := e.KeepaliveAccount(ctx, acc.ID, KeepaliveOptions{
-			Force: true,
-			LogFn: opts.LogFn,
+			Force:     true,
+			AllowSold: true,
+			LogFn:     opts.LogFn,
 		})
 		res.Verified = true
 		if kaErr != nil {

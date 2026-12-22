@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	fhttp "github.com/bogdanfinn/fhttp"
 	utls "github.com/bogdanfinn/utls"
 	"github.com/bogdanfinn/websocket"
+	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	mproxy "muse-go/internal/proxy"
 )
@@ -1010,12 +1012,15 @@ func UnmarshalNoiseChunk(b []byte) (NoiseChunk, error) {
 // --- VM Resolution & Wake ---
 
 type VMInfo struct {
-	VMID      string         `json:"vm_id"`
-	WSURL     string         `json:"vm_ws_url"`
-	AuthToken string         `json:"-"`
-	VMType    string         `json:"vm_type"`
-	VMState   string         `json:"vm_state"`
-	Raw       map[string]any `json:"-"`
+	VMID             string         `json:"vm_id"`
+	WSURL            string         `json:"vm_ws_url"`
+	AuthToken        string         `json:"-"`
+	NotaryToken      string         `json:"-"`
+	NotaryTokenExpTS int64          `json:"notary_token_expiration_ts,omitempty"`
+	IngressKind      int            `json:"vm_ingress_kind,omitempty"`
+	VMType           string         `json:"vm_type"`
+	VMState          string         `json:"vm_state"`
+	Raw              map[string]any `json:"-"`
 }
 
 func extractVMInfoFromList(vms map[string]any) *VMInfo {
@@ -1049,13 +1054,28 @@ func extractVMInfoFromList(vms map[string]any) *VMInfo {
 	if chosen == nil {
 		return nil
 	}
+	notaryTok := ""
+	if ntMap, ok := chosen["vm_notary_tokens"].(map[string]any); ok {
+		notaryTok = strings.TrimSpace(strVal(ntMap["/v1/noise"]))
+	}
+	var notaryExp int64
+	if f, ok := chosen["notary_token_expiration_ts"].(float64); ok {
+		notaryExp = int64(f)
+	}
+	var ingressKind int
+	if f, ok := chosen["vm_ingress_kind"].(float64); ok {
+		ingressKind = int(f)
+	}
 	return &VMInfo{
-		VMID:      strings.TrimSpace(strVal(chosen["vm_id"])),
-		WSURL:     strings.TrimSpace(strVal(chosen["vm_ws_url"])),
-		AuthToken: strings.TrimSpace(strVal(chosen["vm_auth_token"])),
-		VMType:    strings.TrimSpace(strVal(chosen["vm_type"])),
-		VMState:   strings.TrimSpace(strVal(chosen["vm_state"])),
-		Raw:       chosen,
+		VMID:             strings.TrimSpace(strVal(chosen["vm_id"])),
+		WSURL:            strings.TrimSpace(strVal(chosen["vm_ws_url"])),
+		AuthToken:        strings.TrimSpace(strVal(chosen["vm_auth_token"])),
+		NotaryToken:      notaryTok,
+		NotaryTokenExpTS: notaryExp,
+		IngressKind:      ingressKind,
+		VMType:           strings.TrimSpace(strVal(chosen["vm_type"])),
+		VMState:          strings.TrimSpace(strVal(chosen["vm_state"])),
+		Raw:              chosen,
 	}
 }
 
@@ -1064,13 +1084,25 @@ func strVal(v any) string {
 	return s
 }
 
+var windowsWakeSettleWait = 2 * time.Second
+
 func ResolveAndWakeVM(ctx context.Context, mc *StefiMobileClient) (*VMInfo, error) {
+	return ResolveAndWakeVMWithCached(ctx, mc, nil)
+}
+
+// ResolveAndWakeVMWithCached reuses an already fetched /fetch_vms payload when supplied,
+// avoiding duplicate FetchVMs roundtrips during returning-client Node keepalive.
+func ResolveAndWakeVMWithCached(ctx context.Context, mc *StefiMobileClient, preVMs map[string]any) (*VMInfo, error) {
 	if mc == nil {
 		return nil, errors.New("nil StefiMobileClient")
 	}
-	vms, err := mc.FetchVMs()
-	if err != nil {
-		return nil, fmt.Errorf("fetch_vms: %w", err)
+	vms := preVMs
+	if len(vms) == 0 {
+		var err error
+		vms, err = mc.FetchVMs()
+		if err != nil {
+			return nil, fmt.Errorf("fetch_vms: %w", err)
+		}
 	}
 	info := extractVMInfoFromList(vms)
 	if info == nil || info.VMID == "" {
@@ -1080,24 +1112,46 @@ func ResolveAndWakeVM(ctx context.Context, mc *StefiMobileClient) (*VMInfo, erro
 		if _, wErr := mc.WakeVM(info.VMID); wErr != nil {
 			return nil, fmt.Errorf("vm/wake %s: %w", info.VMID, wErr)
 		}
-		deadline := time.Now().Add(40 * time.Second)
-		for time.Now().Before(deadline) {
+		if strings.EqualFold(mc.Platform, ClientModeWindows) && info.WSURL != "" && info.AuthToken != "" && info.NotaryToken != "" {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(2 * time.Second):
+			case <-time.After(windowsWakeSettleWait):
 			}
-			vms2, err2 := mc.FetchVMs()
-			if err2 != nil {
-				continue
+			if vms2, err2 := mc.FetchVMs(); err2 == nil {
+				if inf2 := extractVMInfoFromList(vms2); inf2 != nil && inf2.WSURL != "" && inf2.AuthToken != "" {
+					if inf2.NotaryToken == "" {
+						inf2.NotaryToken = info.NotaryToken
+					}
+					if inf2.NotaryTokenExpTS == 0 {
+						inf2.NotaryTokenExpTS = info.NotaryTokenExpTS
+					}
+					info = inf2
+				}
 			}
-			if inf2 := extractVMInfoFromList(vms2); inf2 != nil {
-				info = inf2
-				if strings.EqualFold(info.VMState, "RUNNING") && info.WSURL != "" && info.AuthToken != "" {
-					break
+		} else {
+			deadline := time.Now().Add(40 * time.Second)
+			for time.Now().Before(deadline) {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(2 * time.Second):
+				}
+				vms2, err2 := mc.FetchVMs()
+				if err2 != nil {
+					continue
+				}
+				if inf2 := extractVMInfoFromList(vms2); inf2 != nil {
+					info = inf2
+					if strings.EqualFold(info.VMState, "RUNNING") && info.WSURL != "" && info.AuthToken != "" {
+						break
+					}
 				}
 			}
 		}
@@ -1157,8 +1211,32 @@ func BuildNoiseWSSURL(vmWSURL string) (string, string, error) {
 	return buildNoiseWSSURLWithAuth(vmWSURL, "", "")
 }
 
+// NoiseDialOptions configures a WebSocket Noise gateway dial (matching live Windows 6.36.100.0 params).
+type NoiseDialOptions struct {
+	VMWSURL         string
+	VMID            string
+	VMAuthToken     string
+	NotaryToken     string
+	AppID           string
+	AppVersion      string
+	RequestID       string
+	UserAgent       string
+	Origin          string
+	ProxyURI        string
+	OmitSubprotocol bool
+	OmitUserAgent   bool
+}
+
 func buildNoiseWSSURLWithAuth(vmWSURL, vmID, vmAuthToken string) (string, string, error) {
-	raw := strings.TrimSpace(vmWSURL)
+	return buildNoiseWSSURLWithOptions(NoiseDialOptions{
+		VMWSURL:     vmWSURL,
+		VMID:        vmID,
+		VMAuthToken: vmAuthToken,
+	})
+}
+
+func buildNoiseWSSURLWithOptions(opts NoiseDialOptions) (string, string, error) {
+	raw := strings.TrimSpace(opts.VMWSURL)
 	if raw == "" {
 		return "", "", errors.New("empty vm_ws_url")
 	}
@@ -1178,9 +1256,9 @@ func buildNoiseWSSURLWithAuth(vmWSURL, vmID, vmAuthToken string) (string, string
 	q := u.Query()
 	origHost := strings.ToLower(u.Hostname())
 	port := u.Port()
-	resolvedVMID := strings.TrimSpace(vmID)
+	resolvedVMID := strings.TrimSpace(opts.VMID)
 	// Per-VM subdomains (*.metaaivm.com) are not published in public DNS (NXDOMAIN);
-	// HatchApp routes them through hatch.metaaivm.com/v1/noise?vm_id=<id>&auth_token=<tok>.
+	// HatchApp routes them through hatch.metaaivm.com/v1/noise?vm_id=<id>&auth_token=<tok>&notary_token=...&app_id=...&app_version=...&request_id=...
 	if strings.HasSuffix(origHost, ".metaaivm.com") && origHost != noiseIngressHost && !strings.HasSuffix(origHost, ".test-only.metaaivm.com") {
 		sub := strings.TrimSuffix(origHost, ".metaaivm.com")
 		if resolvedVMID == "" && sub != "" && !strings.Contains(sub, ".") {
@@ -1197,11 +1275,77 @@ func buildNoiseWSSURLWithAuth(vmWSURL, vmID, vmAuthToken string) (string, string
 	if resolvedVMID != "" && q.Get("vm_id") == "" {
 		q.Set("vm_id", resolvedVMID)
 	}
-	if tok := strings.TrimSpace(vmAuthToken); tok != "" && q.Get("auth_token") == "" {
+	if tok := strings.TrimSpace(opts.VMAuthToken); tok != "" && q.Get("auth_token") == "" {
 		q.Set("auth_token", tok)
 	}
-	u.RawQuery = q.Encode()
+	if nt := strings.TrimSpace(opts.NotaryToken); nt != "" && q.Get("notary_token") == "" {
+		q.Set("notary_token", nt)
+	}
+	if aid := strings.TrimSpace(opts.AppID); aid != "" && q.Get("app_id") == "" {
+		q.Set("app_id", aid)
+	}
+	if ver := strings.TrimSpace(opts.AppVersion); ver != "" && q.Get("app_version") == "" {
+		q.Set("app_version", ver)
+	}
+	if rid := strings.TrimSpace(opts.RequestID); rid != "" && q.Get("request_id") == "" {
+		q.Set("request_id", rid)
+	}
+	// Preserve exact query param order observed on live Windows 6.36.100.0 capture (#38).
+	orderedKeys := []string{"vm_id", "auth_token", "notary_token", "app_id", "app_version", "request_id"}
+	used := map[string]bool{}
+	parts := make([]string, 0, len(q))
+	for _, k := range orderedKeys {
+		if vals, ok := q[k]; ok {
+			used[k] = true
+			ek := url.QueryEscape(k)
+			for _, v := range vals {
+				parts = append(parts, ek+"="+url.QueryEscape(v))
+			}
+		}
+	}
+	var extras []string
+	for k := range q {
+		if !used[k] {
+			extras = append(extras, k)
+		}
+	}
+	sort.Strings(extras)
+	for _, k := range extras {
+		ek := url.QueryEscape(k)
+		for _, v := range q[k] {
+			parts = append(parts, ek+"="+url.QueryEscape(v))
+		}
+	}
+	u.RawQuery = strings.Join(parts, "&")
 	return u.String(), u.Hostname(), nil
+}
+
+// BuildNoiseDialOptions builds platform-aligned NoiseDialOptions (Windows 6.36.100.0 capture #38 / iOS).
+func BuildNoiseDialOptions(mc *StefiMobileClient, vm *VMInfo, proxyURI string) NoiseDialOptions {
+	opts := NoiseDialOptions{
+		ProxyURI: proxyURI,
+	}
+	if vm != nil {
+		opts.VMWSURL = vm.WSURL
+		opts.VMID = vm.VMID
+		opts.VMAuthToken = vm.AuthToken
+		opts.NotaryToken = vm.NotaryToken
+	}
+	if mc != nil {
+		opts.UserAgent = mc.UserAgent
+		if strings.EqualFold(mc.Platform, ClientModeWindows) {
+			opts.AppID = GatewayNodeAppID
+			opts.AppVersion = WindowsBuildVersion
+			opts.RequestID = uuid.NewString()
+			opts.OmitSubprotocol = true
+			opts.OmitUserAgent = true
+		} else if strings.EqualFold(mc.Platform, ClientModeIOS) {
+			opts.AppID = IOSAppID
+			opts.AppVersion = IOSAppVersion
+			opts.RequestID = uuid.NewString()
+		}
+	}
+	return opts
 }
 
 func redactNoiseURL(rawURL string) string {
@@ -1221,12 +1365,21 @@ func redactNoiseURL(rawURL string) string {
 }
 
 func DialNoiseGateway(ctx context.Context, vmWSURL, vmAuthToken, userAgent, proxyURI string) (*NoiseGatewayClient, error) {
-	targetURL, host, err := buildNoiseWSSURLWithAuth(vmWSURL, "", vmAuthToken)
+	return DialNoiseGatewayWithOptions(ctx, NoiseDialOptions{
+		VMWSURL:     vmWSURL,
+		VMAuthToken: vmAuthToken,
+		UserAgent:   userAgent,
+		ProxyURI:    proxyURI,
+	})
+}
+
+func DialNoiseGatewayWithOptions(ctx context.Context, opts NoiseDialOptions) (*NoiseGatewayClient, error) {
+	targetURL, host, err := buildNoiseWSSURLWithOptions(opts)
 	if err != nil {
 		return nil, err
 	}
 	safeTargetURL := redactNoiseURL(targetURL)
-	dialFn, closeProxy, err := mproxy.NewRawDialer(ctx, proxyURI)
+	dialFn, closeProxy, err := mproxy.NewRawDialer(ctx, opts.ProxyURI)
 	if err != nil {
 		return nil, fmt.Errorf("dial proxy: %w", err)
 	}
@@ -1238,16 +1391,21 @@ func DialNoiseGateway(ctx context.Context, vmWSURL, vmAuthToken, userAgent, prox
 			NextProtos: []string{"http/1.1"},
 		},
 		HandshakeTimeout: 25 * time.Second,
-		Subprotocols:     []string{noiseSubprotocol},
+	}
+	if !opts.OmitSubprotocol {
+		dialer.Subprotocols = []string{noiseSubprotocol}
 	}
 	hdrs := fhttp.Header{}
 	// Only attach Authorization header if auth_token is not already passed via query string
 	// (hatch.metaaivm.com routes via vm_id + auth_token query params).
-	if strings.TrimSpace(vmAuthToken) != "" && !strings.Contains(targetURL, "auth_token=") {
-		hdrs.Set("Authorization", "Bearer "+strings.TrimSpace(vmAuthToken))
+	if strings.TrimSpace(opts.VMAuthToken) != "" && !strings.Contains(targetURL, "auth_token=") {
+		hdrs.Set("Authorization", "Bearer "+strings.TrimSpace(opts.VMAuthToken))
 	}
-	if strings.TrimSpace(userAgent) != "" {
-		hdrs.Set("User-Agent", strings.TrimSpace(userAgent))
+	if !opts.OmitUserAgent && strings.TrimSpace(opts.UserAgent) != "" {
+		hdrs.Set("User-Agent", strings.TrimSpace(opts.UserAgent))
+	}
+	if strings.TrimSpace(opts.Origin) != "" {
+		hdrs.Set("Origin", strings.TrimSpace(opts.Origin))
 	}
 
 	ws, resp, err := dialer.DialContext(ctx, targetURL, hdrs)

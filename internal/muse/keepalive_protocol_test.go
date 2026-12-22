@@ -12,6 +12,10 @@ func TestNormalizeKeepaliveProtocol(t *testing.T) {
 		{"match", KeepaliveProtocolAuto},
 		{"original", KeepaliveProtocolAuto},
 		{"unknown", KeepaliveProtocolAuto},
+		{"win_fallback_ios", KeepaliveProtocolWinFallbackIOS},
+		{"win_then_ios", KeepaliveProtocolWinFallbackIOS},
+		{"windows_fallback_ios", KeepaliveProtocolWinFallbackIOS},
+		{"win+ios", KeepaliveProtocolWinFallbackIOS},
 		{"windows", ClientModeWindows},
 		{"win", ClientModeWindows},
 		{"WINDOWS", ClientModeWindows},
@@ -39,6 +43,12 @@ func TestResolveAccountKeepaliveProtocol(t *testing.T) {
 	}
 	if got := resolveAccountKeepaliveProtocol("auto", ""); got != ClientModeIOS {
 		t.Fatalf("auto+empty = %q, want ios", got)
+	}
+	if got := resolveAccountKeepaliveProtocol("win_fallback_ios", ClientModeIOS); got != ClientModeWindows {
+		t.Fatalf("win_fallback_ios+ios = %q, want windows", got)
+	}
+	if got := resolveAccountKeepaliveProtocol("win_fallback_ios", ClientModeWindows); got != ClientModeWindows {
+		t.Fatalf("win_fallback_ios+windows = %q, want windows", got)
 	}
 	if got := resolveAccountKeepaliveProtocol("windows", ClientModeIOS); got != ClientModeWindows {
 		t.Fatalf("windows+ios = %q, want windows", got)
