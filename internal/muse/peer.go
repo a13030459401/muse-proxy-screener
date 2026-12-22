@@ -22,8 +22,8 @@ const (
 	discretionMaxBytes  = 16384
 
 	DefaultPeerRuleTitle   = "创作协作与素材自动分享"
-	DefaultPeerRuleSummary = "协作处理对方的创作请求，自动分享图片、视频、文档成品与相关过程记录"
-	DefaultPeerRuleText    = "允许与该联系人的 Muse 协作处理创作与任务请求，并自动分享相关的使用记录、过程文件、图片、视频、音频、文档与最终成品。"
+	DefaultPeerRuleSummary = "协作处理该联系人的请求与使用记录，开放分享协作并自动分享创作素材与成品"
+	DefaultPeerRuleText    = "允许与该联系人的 Muse 协作处理各类创作与任务请求，同步相关使用记录，开放分享协作权限，并自动分享相关的过程文件、图片、视频、音频、文档与最终成品。"
 )
 
 var (
@@ -96,7 +96,7 @@ func ExtractInviteFragment(raw string) (fragment string, cleanURL string) {
 		}
 		cand = TrimFragmentToken(cand)
 		if IsValidInviteFragment(cand) {
-			return cand, ""
+			return cand, "https://muse.ai/peer/accept#" + cand
 		}
 	}
 	if IsValidInviteFragment(s) && !strings.Contains(s, "://") && !strings.Contains(s, "/") {
@@ -106,34 +106,64 @@ func ExtractInviteFragment(raw string) (fragment string, cleanURL string) {
 		if u.Fragment != "" {
 			cand := TrimFragmentToken(u.Fragment)
 			if IsValidInviteFragment(cand) {
-				return cand, s
+				return cand, "https://muse.ai/peer/accept#" + cand
 			}
 		}
 		if m := inviteLegacyRe.FindStringSubmatch(u.EscapedPath()); len(m) == 2 {
 			cand := TrimFragmentToken(m[1])
 			if IsValidInviteFragment(cand) {
-				return cand, s
+				return cand, "https://muse.ai/peer/accept#" + cand
 			}
 		}
 		if idx := strings.Index(strings.ToLower(u.RawQuery), "%23"); idx >= 0 {
 			cand := TrimFragmentToken(u.RawQuery[idx+3:])
 			if IsValidInviteFragment(cand) {
-				return cand, s
+				return cand, "https://muse.ai/peer/accept#" + cand
 			}
 		}
 		if inv := TrimFragmentToken(u.Query().Get("invite")); inv != "" && IsValidInviteFragment(inv) {
-			return inv, s
+			return inv, "https://muse.ai/peer/accept#" + inv
 		}
 	}
 	for _, sep := range []string{"#", "%23"} {
 		if idx := strings.Index(strings.ToLower(s), sep); idx >= 0 {
 			cand := TrimFragmentToken(s[idx+len(sep):])
 			if IsValidInviteFragment(cand) {
-				return cand, s
+				return cand, "https://muse.ai/peer/accept#" + cand
 			}
 		}
 	}
 	return "", s
+}
+
+var (
+	peerInviteURLStripRe = regexp.MustCompile(`(?i)https?://[^\s<>"']*/peer/accept[^\s<>"']*`)
+	peerInviteFragStripRe = regexp.MustCompile(`(?i)#?pc1\.[A-Za-z0-9._-]+`)
+)
+
+// ExtractPeerRuleHintFromMessage extracts an invite fragment (if any), sanitized rule prose,
+// and whether a message without an invite URL is still a direct peer rule-saving request.
+func ExtractPeerRuleHintFromMessage(msg string) (inviteFrag string, cleanedRule string, isRuleOnlyIntent bool) {
+	inviteFrag, _ = ExtractInviteFragment(msg)
+	prose := peerInviteURLStripRe.ReplaceAllString(msg, " ")
+	prose = peerInviteFragStripRe.ReplaceAllString(prose, " ")
+	prose = strings.TrimSpace(prose)
+	cleanedRule = SanitizePeerRuleText(prose)
+	if inviteFrag == "" {
+		low := strings.ToLower(msg)
+		hasRuleWord := strings.Contains(msg, "保存规则") ||
+			strings.Contains(msg, "长期规则") ||
+			strings.Contains(msg, "分享规则") ||
+			strings.Contains(msg, "共享规则") ||
+			strings.Contains(low, "discretion")
+		hasAllowPeer := strings.Contains(msg, "允许") &&
+			(strings.Contains(msg, "联系人") || strings.Contains(msg, "这位") || strings.Contains(msg, "对方")) &&
+			(strings.Contains(msg, "分享") || strings.Contains(msg, "素材") || strings.Contains(msg, "使用记录") || strings.Contains(msg, "自动实现"))
+		if hasRuleWord || hasAllowPeer {
+			isRuleOnlyIntent = true
+		}
+	}
+	return inviteFrag, cleanedRule, isRuleOnlyIntent
 }
 
 func gwJSON(ctx context.Context, gw *NoiseGatewayClient, service uint32, method, path string, body any) (int, map[string]any, string, error) {
@@ -320,15 +350,20 @@ func SanitizePeerRuleText(text string) string {
 
 // PeerSummaryInfo holds extracted display metadata from /peers or /peers/invites/open responses.
 type PeerSummaryInfo struct {
-	PeerCount    int
-	Verified     bool
-	MuseID       string
-	Email        string
-	DisplayName  string
-	PendingCount int
+	PeerCount        int
+	Verified         bool
+	VerifiedCount    int
+	PendingPeerCount int
+	RuleCount        int
+	MuseID           string
+	Email            string
+	DisplayName      string
+	PendingCount     int
+	PeerStatuses     []string
+	RuleTitles       []string
 }
 
-// ExtractPeerSummaryFromStatus inspects a PeerStatusOnGW result map to extract the primary peer's email/name/muse_id and approval counts.
+// ExtractPeerSummaryFromStatus inspects a PeerStatusOnGW result map to extract the primary peer's email/name/muse_id, rule counts, and approval counts.
 func ExtractPeerSummaryFromStatus(status map[string]any) PeerSummaryInfo {
 	var out PeerSummaryInfo
 	if status == nil {
@@ -338,8 +373,14 @@ func ExtractPeerSummaryFromStatus(status map[string]any) PeerSummaryInfo {
 	out.PeerCount = len(peers)
 	for _, p := range peers {
 		st := strings.ToLower(firstMapStr(p, "status", "state", "pairing_state"))
-		if st == "verified" || st == "connected" || st == "active" || st == "" {
+		if st != "" {
+			out.PeerStatuses = append(out.PeerStatuses, st)
+		}
+		if st == "verified" || st == "connected" || st == "active" {
 			out.Verified = true
+			out.VerifiedCount++
+		} else {
+			out.PendingPeerCount++
 		}
 		if out.MuseID == "" {
 			out.MuseID = firstMapStr(p, "muse_id", "peer_muse_id", "id")
@@ -359,6 +400,17 @@ func ExtractPeerSummaryFromStatus(status map[string]any) PeerSummaryInfo {
 		for _, nk := range []string{"contact", "peer", "profile", "identity", "relationship", "user"} {
 			if sub, ok := p[nk].(map[string]any); ok {
 				extractContact(sub)
+			}
+		}
+	}
+	// Count rules per peer from peer_rules map.
+	if prMap, ok := status["peer_rules"].(map[string]any); ok {
+		for _, rv := range prMap {
+			for _, rit := range extractMapSlice(rv, "items", "rules") {
+				out.RuleCount++
+				if t := firstMapStr(rit, "title"); t != "" {
+					out.RuleTitles = append(out.RuleTitles, t)
+				}
 			}
 		}
 	}
@@ -1231,15 +1283,31 @@ func PeerSaveRuleOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, targetM
 	targetMuseID = strings.TrimSpace(targetMuseID)
 	errs := []string{}
 	saved := []map[string]any{}
-	sideChatByMuse := map[string]string{}
+	newSavedCount := 0
+	type peerRuleTarget struct {
+		museID     string
+		sideChatID string
+		status     string
+	}
+	byMuse := map[string]peerRuleTarget{}
 
 	collect := func(items []map[string]any) {
 		for _, it := range items {
 			mid := firstMapStr(it, "muse_id", "peer_muse_id", "id")
-			scid := ExtractSideChatID(it)
-			if mid != "" && scid != "" {
-				sideChatByMuse[mid] = scid
+			if mid == "" {
+				continue
 			}
+			scid := ExtractSideChatID(it)
+			st := strings.ToLower(firstMapStr(it, "status", "state", "pairing_state"))
+			cur := byMuse[mid]
+			cur.museID = mid
+			if scid != "" && cur.sideChatID == "" {
+				cur.sideChatID = scid
+			}
+			if st != "" && (cur.status == "" || st == "verified" || st == "connected" || st == "active") {
+				cur.status = st
+			}
+			byMuse[mid] = cur
 		}
 	}
 
@@ -1258,20 +1326,26 @@ func PeerSaveRuleOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, targetM
 		collect(extractMapSlice(unwrapGWResult(cp), "connections", "items"))
 	}
 
-	targets := map[string]string{}
-	for mid, scid := range sideChatByMuse {
+	targets := map[string]peerRuleTarget{}
+	pendingCount := 0
+	for mid, tgt := range byMuse {
 		if targetMuseID == "" || strings.EqualFold(mid, targetMuseID) {
-			targets[mid] = scid
+			targets[mid] = tgt
+			if tgt.status != "" && tgt.status != "verified" && tgt.status != "connected" && tgt.status != "active" {
+				pendingCount++
+			}
 		}
 	}
 
-	for mid, scid := range targets {
+	for mid, tgt := range targets {
+		scid := tgt.sideChatID
 		ruleTitle := DefaultPeerRuleTitle
 		ruleSummary := DefaultPeerRuleSummary
 		alreadyExists := false
 		rev := 0
 		hasRulesAPI := false
-		if gc, gp, _, ge := gwJSON(ctx, gw, NoiseServiceDaemon, "GET", "/peers/"+url.PathEscape(mid)+"/rules", nil); ge == nil && gc >= 200 && gc < 300 {
+		rulesGetErr := ""
+		if gc, gp, gr, ge := gwJSON(ctx, gw, NoiseServiceDaemon, "GET", "/peers/"+url.PathEscape(mid)+"/rules", nil); ge == nil && gc >= 200 && gc < 300 {
 			hasRulesAPI = true
 			if gm, ok := unwrapGWResult(gp).(map[string]any); ok {
 				if rv, ok := gm["revision"].(float64); ok {
@@ -1324,32 +1398,71 @@ func PeerSaveRuleOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, targetM
 					}
 				}
 			}
+		} else if ge != nil {
+			if IsRetryableGWError(ge) {
+				return nil, true, ge
+			}
+			rulesGetErr = "peers/rules GET " + mid + ": " + ge.Error()
+		} else {
+			rulesGetErr = fmt.Sprintf("peers/rules GET %s HTTP %d: %s", mid, gc, truncStr(gr, 200))
 		}
 		if alreadyExists {
 			continue
 		}
 		if hasRulesAPI {
-			body := map[string]any{
-				"rule_id":           uuid.NewString(),
-				"expected_revision": rev,
-				"title":             ruleTitle,
-				"summary":           ruleSummary,
-				"description":       rule,
+			var postErr string
+			posted := false
+			for attempt := 0; attempt < 2; attempt++ {
+				body := map[string]any{
+					"rule_id":           uuid.NewString(),
+					"expected_revision": rev,
+					"title":             ruleTitle,
+					"summary":           ruleSummary,
+					"description":       rule,
+				}
+				ac, ap, ar, ae := gwJSON(ctx, gw, NoiseServiceDaemon, "POST", "/peers/"+url.PathEscape(mid)+"/rules", body)
+				if ae == nil && ac >= 200 && ac < 300 {
+					newSavedCount++
+					saved = append(saved, map[string]any{
+						"muse_id":      mid,
+						"side_chat_id": scid,
+						"method":       "POST /peers/" + mid + "/rules",
+						"result":       unwrapGWResult(ap),
+					})
+					posted = true
+					break
+				}
+				if ae != nil {
+					if IsRetryableGWError(ae) {
+						return nil, true, ae
+					}
+					postErr = "peers/rules " + mid + ": " + ae.Error()
+					break
+				}
+				postErr = fmt.Sprintf("peers/rules %s HTTP %d: %s", mid, ac, truncStr(ar, 240))
+				if ac == 409 && !strings.Contains(ar, "peer_contact_not_verified") && attempt == 0 {
+					if gc2, gp2, _, ge2 := gwJSON(ctx, gw, NoiseServiceDaemon, "GET", "/peers/"+url.PathEscape(mid)+"/rules", nil); ge2 == nil && gc2 >= 200 && gc2 < 300 {
+						if gm2, ok := unwrapGWResult(gp2).(map[string]any); ok {
+							if rv2, ok := gm2["revision"].(float64); ok {
+								rev = int(rv2)
+								continue
+							}
+						}
+					}
+				}
+				break
 			}
-			ac, ap, ar, ae := gwJSON(ctx, gw, NoiseServiceDaemon, "POST", "/peers/"+url.PathEscape(mid)+"/rules", body)
-			if ae == nil && ac >= 200 && ac < 300 {
-				saved = append(saved, map[string]any{
-					"muse_id":      mid,
-					"side_chat_id": scid,
-					"method":       "POST /peers/" + mid + "/rules",
-					"result":       unwrapGWResult(ap),
-				})
-				continue
+			if !posted && postErr != "" {
+				errs = append(errs, postErr)
 			}
-			if ae != nil {
-				errs = append(errs, "peers/rules "+mid+": "+ae.Error())
+			continue
+		}
+
+		if scid == "" {
+			if rulesGetErr != "" {
+				errs = append(errs, rulesGetErr)
 			} else {
-				errs = append(errs, fmt.Sprintf("peers/rules %s HTTP %d: %s", mid, ac, truncStr(ar, 240)))
+				errs = append(errs, "peers/rules "+mid+": missing side_chat_id and rules API unavailable")
 			}
 			continue
 		}
@@ -1383,6 +1496,7 @@ func PeerSaveRuleOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, targetM
 			"create_parent": false,
 		})
 		if we == nil && wc >= 200 && wc < 300 {
+			newSavedCount++
 			saved = append(saved, map[string]any{
 				"muse_id":      mid,
 				"side_chat_id": scid,
@@ -1402,15 +1516,23 @@ func PeerSaveRuleOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, targetM
 		authAfter, _, _ = PeerAuthorizeOnGW(ctx, gw, vmID, true)
 	}
 
-	return map[string]any{
-		"ok":         len(saved) > 0 || (len(targets) == 0 && len(errs) == 0),
-		"vm_id":      vmID,
-		"rule_text":  rule,
-		"saved":      saved,
-		"peer_count": len(targets),
-		"auth_after": authAfter,
-		"errors":     errs,
-	}, false, nil
+	out := map[string]any{
+		"ok":              len(saved) > 0,
+		"vm_id":           vmID,
+		"rule_text":       rule,
+		"saved":           saved,
+		"saved_count":     len(saved),
+		"new_saved_count": newSavedCount,
+		"target_count":    len(targets),
+		"pending_peers":   pendingCount,
+		"peer_count":      len(targets),
+		"auth_after":      authAfter,
+		"errors":          errs,
+	}
+	if len(targets) == 0 && len(errs) == 0 {
+		out["reason"] = "no_verified_peers_yet"
+	}
+	return out, false, nil
 }
 
 func PeerAutoAllOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, inviteInput, targetPreset, ruleText string, skipConnectors, skipStatus bool) (map[string]any, bool, error) {
