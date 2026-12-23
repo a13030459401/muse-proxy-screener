@@ -462,3 +462,102 @@ func TestMailViewerPaginationAndLatestRecipient(t *testing.T) {
 		t.Fatalf("expected nil for missing recipient, got %+v err=%v", missing, err)
 	}
 }
+
+func TestImapHubBatchedUIDFetchConcurrentWake(t *testing.T) {
+	cert := selfSignedTLSCert(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	msgA := "From: noreply@meta.com\r\nTo: alice@5251314.xyz\r\nSubject: Code\r\n\r\nYour code is 112233\r\n"
+	msgB := "From: noreply@meta.com\r\nTo: bob@5251314.xyz\r\nSubject: Code\r\n\r\nYour code is 445566\r\n"
+	var fetchCmds atomic.Int32
+	var sawBatch atomic.Bool
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				_, _ = w.WriteString("* OK batch mock IMAP ready\r\n")
+				_ = w.Flush()
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					parts := strings.SplitN(strings.TrimRight(line, "\r\n"), " ", 2)
+					if len(parts) < 2 {
+						continue
+					}
+					tag, cmd := parts[0], parts[1]
+					upper := strings.ToUpper(cmd)
+					switch {
+					case strings.HasPrefix(upper, "LOGIN "), strings.HasPrefix(upper, "ID "), strings.HasPrefix(upper, "EXAMINE "):
+						_, _ = fmt.Fprintf(w, "%s OK done\r\n", tag)
+					case strings.HasPrefix(upper, "UID SEARCH "):
+						_, _ = fmt.Fprintf(w, "* SEARCH 201 202\r\n%s OK SEARCH completed\r\n", tag)
+					case strings.HasPrefix(upper, "UID FETCH 202,201 "):
+						fetchCmds.Add(1)
+						sawBatch.Store(true)
+						_, _ = fmt.Fprintf(w, "* 2 FETCH (UID 202 BODY[] {%d}\r\n%s)\r\n", len(msgB), msgB)
+						_, _ = fmt.Fprintf(w, "* 1 FETCH (UID 201 BODY[] {%d}\r\n%s)\r\n", len(msgA), msgA)
+						_, _ = fmt.Fprintf(w, "%s OK FETCH completed\r\n", tag)
+					case strings.HasPrefix(upper, "UID FETCH "):
+						fetchCmds.Add(1)
+						_, _ = fmt.Fprintf(w, "%s NO unexpected single fetch\r\n", tag)
+					case upper == "LOGOUT":
+						_, _ = fmt.Fprintf(w, "* BYE\r\n%s OK LOGOUT\r\n", tag)
+						_ = w.Flush()
+						return
+					default:
+						_, _ = fmt.Fprintf(w, "%s OK\r\n", tag)
+					}
+					_ = w.Flush()
+				}
+			}(conn)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	cfg := IMAPConfig{
+		Host:      host,
+		Port:      port,
+		Email:     "batch-test@163.com",
+		AuthCode:  "auth",
+		Folder:    "INBOX",
+		tlsConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	results := make([]string, 2)
+	errs := make([]error, 2)
+	for idx, target := range []string{"alice@5251314.xyz", "bob@5251314.xyz"} {
+		wg.Add(1)
+		go func(i int, email string) {
+			defer wg.Done()
+			results[i], errs[i] = PollMetaOTP(ctx, cfg, email, 200, 4*time.Second, 200*time.Millisecond, 6)
+		}(idx, target)
+	}
+	wg.Wait()
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("unexpected PollMetaOTP errors: %v, %v", errs[0], errs[1])
+	}
+	if results[0] != "112233" || results[1] != "445566" {
+		t.Fatalf("unexpected OTPs: %v", results)
+	}
+	if !sawBatch.Load() || fetchCmds.Load() != 1 {
+		t.Fatalf("expected exactly 1 batched UID FETCH command, sawBatch=%v count=%d", sawBatch.Load(), fetchCmds.Load())
+	}
+}

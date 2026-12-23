@@ -1698,6 +1698,39 @@ func (e *Engine) recoverExistingRegistrationViaOTP(
 	return nil
 }
 
+func (e *Engine) iosRegJitterDelay(minKey, maxKey string, defMin, defMax, floorMin, ceilMax int) time.Duration {
+	minVal, maxVal := defMin, defMax
+	if e != nil && e.Store != nil {
+		if raw := strings.TrimSpace(e.Store.GetSettingDefault(minKey, "")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil {
+				minVal = v
+			}
+		}
+		if raw := strings.TrimSpace(e.Store.GetSettingDefault(maxKey, "")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil {
+				maxVal = v
+			}
+		}
+	}
+	if minVal < floorMin {
+		minVal = floorMin
+	}
+	if minVal > ceilMax {
+		minVal = ceilMax
+	}
+	if maxVal < minVal {
+		maxVal = minVal
+	}
+	if maxVal > ceilMax {
+		maxVal = ceilMax
+	}
+	span := maxVal - minVal
+	if span <= 0 {
+		return time.Duration(minVal) * time.Millisecond
+	}
+	return time.Duration(minVal+rand.Intn(span+1)) * time.Millisecond
+}
+
 func (e *Engine) registerMobileOnce(
 	ctx context.Context,
 	opt RegisterOptions,
@@ -1799,7 +1832,7 @@ func (e *Engine) registerMobileOnce(
 			}
 		}
 		_, _ = c.OnboardingAssets()
-		if sErr := sleepWithContext(ctx, time.Duration(3000+rand.Intn(3000))*time.Millisecond); sErr != nil {
+		if sErr := sleepWithContext(ctx, e.iosRegJitterDelay("ios_reg_step1_min_ms", "ios_reg_step1_max_ms", 3000, 6000, 500, 15000)); sErr != nil {
 			return nil, sErr
 		}
 	}
@@ -1867,7 +1900,7 @@ func (e *Engine) registerMobileOnce(
 	usedPassword := ""
 	if c.CompletionHandle != "" {
 		if mode == ClientModeIOS {
-			if sErr := sleepWithContext(ctx, time.Duration(8000+rand.Intn(6000))*time.Millisecond); sErr != nil {
+			if sErr := sleepWithContext(ctx, e.iosRegJitterDelay("ios_reg_step4_min_ms", "ios_reg_step4_max_ms", 8000, 14000, 1000, 30000)); sErr != nil {
 				return nil, sErr
 			}
 		} else {
@@ -2795,34 +2828,41 @@ func (e *Engine) completeLiveMobileAccount(ctx context.Context, c *StefiMobileCl
 		}
 	}
 	// Auto-exchange pure mobile frl_access_token -> hatch_sess via passwordless OIDC PKCE bridge
+	deferOIDC := e.Store != nil &&
+		e.Store.GetSettingDefault("register_defer_oidc_to_warmup", "false") == "true" &&
+		e.Store.GetSettingDefault("warmup_enabled", "true") == "true"
 	if !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(c.FRLAccessToken) != "" {
-		if wc == nil && recClient == nil {
-			if tmpWC, wcErr := c.CompanionWebClient(ctx); wcErr == nil {
-				wc = tmpWC
-			}
-		}
-		oidcClient := recClient
-		if oidcClient == nil {
-			oidcClient = wc
-		}
-		if oidcClient != nil {
-			oidcHdr, oidcExps, authErr, oErr := oidcClient.ExchangeHatchSessViaOIDC(ctx, c.FRLAccessToken)
-			if oErr != nil && authErr {
-				if ref, _, rErr := c.EnsureFreshMobileSession(nil); ref && rErr == nil && strings.TrimSpace(c.FRLAccessToken) != "" {
-					oidcHdr, oidcExps, _, oErr = oidcClient.ExchangeHatchSessViaOIDC(ctx, c.FRLAccessToken)
+		if deferOIDC {
+			e.log(opt.LogFn, "[%s] [OIDC] 已启用注册后异步换取 hatch_sess，将交由一次性热启动保活补齐", modeTag)
+		} else {
+			if wc == nil && recClient == nil {
+				if tmpWC, wcErr := c.CompanionWebClient(ctx); wcErr == nil {
+					wc = tmpWC
 				}
 			}
-			if oErr == nil && HasWebSessionCookies(oidcHdr) {
-				acc.Cookies = oidcHdr
-				if expRaw := ExportCookiesExpJSON(oidcExps); expRaw != "" {
-					acc.CookiesExpJSON = expRaw
+			oidcClient := recClient
+			if oidcClient == nil {
+				oidcClient = wc
+			}
+			if oidcClient != nil {
+				oidcHdr, oidcExps, authErr, oErr := oidcClient.ExchangeHatchSessViaOIDC(ctx, c.FRLAccessToken)
+				if oErr != nil && authErr {
+					if ref, _, rErr := c.EnsureFreshMobileSession(nil); ref && rErr == nil && strings.TrimSpace(c.FRLAccessToken) != "" {
+						oidcHdr, oidcExps, _, oErr = oidcClient.ExchangeHatchSessViaOIDC(ctx, c.FRLAccessToken)
+					}
 				}
-				if locale := e.Store.GetSettingDefault("default_ui_locale", "zh_CN"); locale != "" {
-					oidcClient.SetUILocale(locale)
+				if oErr == nil && HasWebSessionCookies(oidcHdr) {
+					acc.Cookies = oidcHdr
+					if expRaw := ExportCookiesExpJSON(oidcExps); expRaw != "" {
+						acc.CookiesExpJSON = expRaw
+					}
+					if locale := e.Store.GetSettingDefault("default_ui_locale", "zh_CN"); locale != "" {
+						oidcClient.SetUILocale(locale)
+					}
+					e.log(opt.LogFn, "[%s] [OIDC] 注册成功后已自动免密换取 hatch_sess Cookie", modeTag)
+				} else if oErr != nil {
+					e.log(opt.LogFn, "[%s] [OIDC] 注册后自动免密换取 hatch_sess 跳过/失败: %v", modeTag, oErr)
 				}
-				e.log(opt.LogFn, "[%s] [OIDC] 注册成功后已自动免密换取 hatch_sess Cookie", modeTag)
-			} else if oErr != nil {
-				e.log(opt.LogFn, "[%s] [OIDC] 注册后自动免密换取 hatch_sess 跳过/失败: %v", modeTag, oErr)
 			}
 		}
 	}

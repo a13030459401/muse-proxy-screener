@@ -87,6 +87,12 @@ type Store struct {
 	summaryCache   map[string]any
 	summaryCacheAt time.Time
 
+	ipSetMu       sync.RWMutex
+	actIPSetCache map[string]bool
+	actIPSetAt    time.Time
+	blIPSetCache  map[string]bool
+	blIPSetAt     time.Time
+
 	metricsMu        sync.Mutex
 	metricsPending   int
 	metricsUnred     int
@@ -1262,6 +1268,7 @@ func (s *Store) UpsertProxies(items []ProxyRecord, allowTierChange bool) (*Upser
 	}
 	if stats.Inserted > 0 || stats.Updated > 0 {
 		_, _ = s.reconcileSplitTierExitIPsLocked()
+		s.InvalidateIPSetCache()
 	}
 	return stats, nil
 }
@@ -1517,6 +1524,9 @@ func (s *Store) RestoreProbedProxyFromKeepaliveBlacklist(id int64, exitIP, cc, c
 
 func (s *Store) DeleteProxy(id int64) error {
 	_, err := s.DB.Exec("DELETE FROM muse_proxies WHERE id = ?", id)
+	if err == nil {
+		s.InvalidateIPSetCache()
+	}
 	return err
 }
 
@@ -1544,6 +1554,9 @@ func (s *Store) BatchDeleteProxies(ids []int64, forceUnlock bool) (deleted int64
 			return 0, skippedLocked, e
 		}
 		deleted, _ = res.RowsAffected()
+		if deleted > 0 {
+			s.InvalidateIPSetCache()
+		}
 		return deleted, skippedLocked, nil
 	}
 	res, e := s.DB.Exec("DELETE FROM muse_proxies WHERE id IN "+inClause, args...)
@@ -1551,6 +1564,9 @@ func (s *Store) BatchDeleteProxies(ids []int64, forceUnlock bool) (deleted int64
 		return 0, 0, e
 	}
 	deleted, _ = res.RowsAffected()
+	if deleted > 0 {
+		s.InvalidateIPSetCache()
+	}
 	return deleted, 0, nil
 }
 
@@ -1574,6 +1590,9 @@ func (s *Store) ClearProxiesByTier(tier string, forceUnlock bool) (deleted int64
 			return 0, skippedLocked, e
 		}
 		deleted, _ = res.RowsAffected()
+		if deleted > 0 {
+			s.InvalidateIPSetCache()
+		}
 		return deleted, skippedLocked, nil
 	}
 	res, e := s.DB.Exec("DELETE FROM muse_proxies WHERE "+where, args...)
@@ -1581,11 +1600,42 @@ func (s *Store) ClearProxiesByTier(tier string, forceUnlock bool) (deleted int64
 		return 0, 0, e
 	}
 	deleted, _ = res.RowsAffected()
+	if deleted > 0 {
+		s.InvalidateIPSetCache()
+	}
 	return deleted, 0, nil
+}
+
+const ipSetCacheTTL = 5 * time.Second
+
+func cloneStringBoolMap(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// InvalidateIPSetCache clears the short-TTL cached activation_only and blacklisted IP sets.
+func (s *Store) InvalidateIPSetCache() {
+	s.ipSetMu.Lock()
+	s.actIPSetCache = nil
+	s.actIPSetAt = time.Time{}
+	s.blIPSetCache = nil
+	s.blIPSetAt = time.Time{}
+	s.ipSetMu.Unlock()
 }
 
 // GetActivationOnlyIPSetErr returns all exit IPs locked or classified as activation_only, propagating DB query/scan errors.
 func (s *Store) GetActivationOnlyIPSetErr() (map[string]bool, error) {
+	s.ipSetMu.RLock()
+	if s.actIPSetCache != nil && time.Since(s.actIPSetAt) < ipSetCacheTTL {
+		cloned := cloneStringBoolMap(s.actIPSetCache)
+		s.ipSetMu.RUnlock()
+		return cloned, nil
+	}
+	s.ipSetMu.RUnlock()
+
 	out := map[string]bool{}
 	rows, err := s.DB.Query("SELECT exit_ip FROM muse_proxies WHERE (tier = ? OR locked_activation = 1) AND exit_ip <> ''", TierActivationOnly)
 	if err != nil {
@@ -1604,7 +1654,11 @@ func (s *Store) GetActivationOnlyIPSetErr() (map[string]bool, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return out, nil
+	s.ipSetMu.Lock()
+	s.actIPSetCache = out
+	s.actIPSetAt = time.Now()
+	s.ipSetMu.Unlock()
+	return cloneStringBoolMap(out), nil
 }
 
 // GetActivationOnlyIPSet returns all exit IPs locked or classified as activation_only (for anti-misuse guard).
@@ -1618,6 +1672,14 @@ func (s *Store) GetActivationOnlyIPSet() map[string]bool {
 
 // GetBlacklistedIPSetErr returns all exit IPs marked as blacklisted or isolated for age verification, propagating errors.
 func (s *Store) GetBlacklistedIPSetErr() (map[string]bool, error) {
+	s.ipSetMu.RLock()
+	if s.blIPSetCache != nil && time.Since(s.blIPSetAt) < ipSetCacheTTL {
+		cloned := cloneStringBoolMap(s.blIPSetCache)
+		s.ipSetMu.RUnlock()
+		return cloned, nil
+	}
+	s.ipSetMu.RUnlock()
+
 	out := map[string]bool{}
 	rows, err := s.DB.Query("SELECT exit_ip FROM muse_proxies WHERE tier IN (?, ?) AND exit_ip <> ''", TierBlacklisted, TierAgeVerification)
 	if err != nil {
@@ -1636,7 +1698,11 @@ func (s *Store) GetBlacklistedIPSetErr() (map[string]bool, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return out, nil
+	s.ipSetMu.Lock()
+	s.blIPSetCache = out
+	s.blIPSetAt = time.Now()
+	s.ipSetMu.Unlock()
+	return cloneStringBoolMap(out), nil
 }
 
 // GetBlacklistedIPSet returns all exit IPs marked as blacklisted or isolated for age verification.
@@ -1836,6 +1902,7 @@ func (s *Store) RecordWaitlistIP(exitIP, uri string) {
 	now := s.nowStr()
 	_, _ = s.DB.Exec("UPDATE muse_proxies SET tier = ?, success_count = success_count + 1, waitlist_success_count = waitlist_success_count + 1, last_error = '', updated_at = ? WHERE exit_ip = ? AND locked_activation = 0 AND tier NOT IN (?, ?)",
 		TierWaitlistOnly, now, ip, TierBlacklisted, TierAgeVerification)
+	s.InvalidateIPSetCache()
 }
 
 // RecordActivationOutcome tracks activation_only IP outcomes:
@@ -4233,6 +4300,8 @@ func (s *Store) InvalidateSummaryCache() {
 	s.metricsMu.Lock()
 	s.metricsCacheAt = time.Time{}
 	s.metricsMu.Unlock()
+
+	s.InvalidateIPSetCache()
 }
 
 func (s *Store) CreateTask(taskType string, total int, summary string) (int64, error) {

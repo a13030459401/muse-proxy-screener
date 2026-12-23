@@ -682,3 +682,60 @@ func TestV1640UpsertReconcileAndPausedFilterAndCandidateUnlock(t *testing.T) {
 		t.Fatalf("expected only lp@example.com in paused filter, got total=%d items=%+v", total, items)
 	}
 }
+
+func TestIPSetCacheCloneAndInvalidation(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "ipcache.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	// Seed one blacklisted and one activation_only proxy
+	_, _ = st.RecordDeadIP("198.51.100.1", "socks5://bl:1080", "test_dead")
+	_, _ = st.PromoteActivationProxy("198.51.100.2", "socks5://act:1080", "test_act")
+
+	bl := st.GetBlacklistedIPSet()
+	act := st.GetActivationOnlyIPSet()
+	if !bl["198.51.100.1"] || !act["198.51.100.2"] {
+		t.Fatalf("expected seeded IPs in cached sets: bl=%v act=%v", bl, act)
+	}
+
+	// Mutating returned maps must NOT mutate internal cache
+	bl["198.51.100.99"] = true
+	delete(bl, "198.51.100.1")
+	act["198.51.100.88"] = true
+	delete(act, "198.51.100.2")
+
+	bl2 := st.GetBlacklistedIPSet()
+	act2 := st.GetActivationOnlyIPSet()
+	if !bl2["198.51.100.1"] || bl2["198.51.100.99"] {
+		t.Fatalf("blacklist cache leaked mutation: %v", bl2)
+	}
+	if !act2["198.51.100.2"] || act2["198.51.100.88"] {
+		t.Fatalf("activation cache leaked mutation: %v", act2)
+	}
+
+	// RecordDeadIP invalidates immediately (< 5s TTL)
+	_, _ = st.RecordDeadIP("198.51.100.3", "socks5://bl3:1080", "test_dead3")
+	if !st.GetBlacklistedIPSet()["198.51.100.3"] {
+		t.Fatal("expected RecordDeadIP to invalidate blacklist cache immediately")
+	}
+
+	// PromoteActivationProxy invalidates immediately (< 5s TTL)
+	_, _ = st.PromoteActivationProxy("198.51.100.4", "socks5://act4:1080", "test_act4")
+	if !st.GetActivationOnlyIPSet()["198.51.100.4"] {
+		t.Fatal("expected PromoteActivationProxy to invalidate activation cache immediately")
+	}
+
+	// DeleteProxy invalidates immediately (< 5s TTL)
+	blProxies, _ := st.FindProxiesByExitIP("198.51.100.3")
+	if len(blProxies) == 0 {
+		t.Fatal("expected proxy row for 198.51.100.3")
+	}
+	if err := st.DeleteProxy(blProxies[0].ID); err != nil {
+		t.Fatalf("DeleteProxy: %v", err)
+	}
+	if st.GetBlacklistedIPSet()["198.51.100.3"] {
+		t.Fatal("expected DeleteProxy to invalidate blacklist cache immediately")
+	}
+}

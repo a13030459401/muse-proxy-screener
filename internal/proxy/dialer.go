@@ -175,7 +175,7 @@ func NewHTTPClient(ctx context.Context, proxyURI, profileName string, timeoutSec
 			if err != nil {
 				return nil, fmt.Errorf("parse sstp uri: %w", err)
 			}
-			dialCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			dialCtx, cancel := context.WithTimeout(ctx, 16*time.Second)
 			sess, err := DialSSTPSession(dialCtx, target)
 			cancel()
 			if err != nil {
@@ -188,7 +188,7 @@ func NewHTTPClient(ctx context.Context, proxyURI, profileName string, timeoutSec
 			if err != nil {
 				return nil, fmt.Errorf("parse ovpn uri: %w", err)
 			}
-			dialCtx, cancel := context.WithTimeout(ctx, 28*time.Second)
+			dialCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 			sess, err := DialOVPNSession(dialCtx, cfg)
 			cancel()
 			if err != nil {
@@ -259,7 +259,7 @@ func NewRawDialer(ctx context.Context, proxyURI string) (dialFn func(context.Con
 		if pErr != nil {
 			return nil, nil, fmt.Errorf("parse sstp uri: %w", pErr)
 		}
-		dCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		dCtx, cancel := context.WithTimeout(ctx, 16*time.Second)
 		sess, dErr := DialSSTPSession(dCtx, target)
 		cancel()
 		if dErr != nil {
@@ -272,7 +272,7 @@ func NewRawDialer(ctx context.Context, proxyURI string) (dialFn func(context.Con
 		if pErr != nil {
 			return nil, nil, fmt.Errorf("parse ovpn uri: %w", pErr)
 		}
-		dCtx, cancel := context.WithTimeout(ctx, 28*time.Second)
+		dCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 		sess, dErr := DialOVPNSession(dCtx, cfg)
 		cancel()
 		if dErr != nil {

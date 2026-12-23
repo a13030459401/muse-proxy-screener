@@ -134,9 +134,9 @@ func (s *SSTPSession) DialContext(ctx context.Context, network, addr string) (ne
 		return nil, errors.New("sstp session closed")
 	}
 	dCtx := ctx
-	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 15*time.Second {
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 12*time.Second {
 		var cancel context.CancelFunc
-		dCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		dCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 	}
 	conn, err := s.tnet.DialContext(dCtx, "tcp4", addr)
@@ -226,7 +226,7 @@ func randomGUID() string {
 // DialSSTPSession establishes an in-process SSTP tunnel directly to the target server.
 func DialSSTPSession(ctx context.Context, target *SSTPTarget) (*SSTPSession, error) {
 	dialer := &net.Dialer{
-		Timeout:   15 * time.Second,
+		Timeout:   8 * time.Second,
 		KeepAlive: 20 * time.Second,
 	}
 	addr := net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
@@ -240,7 +240,7 @@ func DialSSTPSession(ctx context.Context, target *SSTPTarget) (*SSTPSession, err
 		InsecureSkipVerify: !target.Verify,
 	})
 
-	handshakeDeadline := time.Now().Add(22 * time.Second)
+	handshakeDeadline := time.Now().Add(14 * time.Second)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(handshakeDeadline) {
 		handshakeDeadline = dl
 	}

@@ -816,3 +816,46 @@ func TestNoise502HelpersAndWake409Polling(t *testing.T) {
 		t.Fatalf("expected cpCalls=1 and cpFetchCalls=0, got cp=%d fetch=%d", cpCalls, cpFetchCalls)
 	}
 }
+
+func TestIOSRegJitterDelayBounds(t *testing.T) {
+	st, err := store.Open("sqlite", t.TempDir()+"/jitter.db")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+	eng := NewEngine(st)
+
+	// Defaults
+	d := eng.iosRegJitterDelay("ios_reg_step1_min_ms", "ios_reg_step1_max_ms", 3000, 6000, 500, 15000)
+	if d < 3000*time.Millisecond || d > 6000*time.Millisecond {
+		t.Fatalf("default jitter out of bounds: %v", d)
+	}
+
+	// Custom valid range
+	_ = st.SetSetting("ios_reg_step1_min_ms", "2000")
+	_ = st.SetSetting("ios_reg_step1_max_ms", "2500")
+	for i := 0; i < 10; i++ {
+		d = eng.iosRegJitterDelay("ios_reg_step1_min_ms", "ios_reg_step1_max_ms", 3000, 6000, 500, 15000)
+		if d < 2000*time.Millisecond || d > 2500*time.Millisecond {
+			t.Fatalf("custom jitter out of bounds: %v", d)
+		}
+	}
+
+	// Inverted max < min collapses safely to min
+	_ = st.SetSetting("ios_reg_step1_min_ms", "4000")
+	_ = st.SetSetting("ios_reg_step1_max_ms", "1500")
+	d = eng.iosRegJitterDelay("ios_reg_step1_min_ms", "ios_reg_step1_max_ms", 3000, 6000, 500, 15000)
+	if d != 4000*time.Millisecond {
+		t.Fatalf("inverted range expected 4s, got %v", d)
+	}
+
+	// Out-of-range clamping
+	_ = st.SetSetting("ios_reg_step4_min_ms", "50")
+	_ = st.SetSetting("ios_reg_step4_max_ms", "999999")
+	for i := 0; i < 10; i++ {
+		d = eng.iosRegJitterDelay("ios_reg_step4_min_ms", "ios_reg_step4_max_ms", 8000, 14000, 1000, 30000)
+		if d < 1000*time.Millisecond || d > 30000*time.Millisecond {
+			t.Fatalf("clamped jitter out of bounds: %v", d)
+		}
+	}
+}

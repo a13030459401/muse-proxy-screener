@@ -453,9 +453,9 @@ func (s *OVPNSession) DialContext(ctx context.Context, network, addr string) (ne
 		net4 = "udp4"
 	}
 	dCtx := ctx
-	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 15*time.Second {
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 12*time.Second {
 		var cancel context.CancelFunc
-		dCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		dCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 	}
 	return s.tnet.DialContext(dCtx, net4, addr)
@@ -467,7 +467,7 @@ func DialOVPNSession(ctx context.Context, cfg *openvpn.ClientConfig) (*OVPNSessi
 		return nil, errors.New("nil openvpn config")
 	}
 	dialer := &net.Dialer{
-		Timeout:   15 * time.Second,
+		Timeout:   8 * time.Second,
 		KeepAlive: 20 * time.Second,
 	}
 	targetAddr := net.JoinHostPort(cfg.RemoteHost, strconv.Itoa(int(cfg.RemotePort)))
@@ -499,7 +499,7 @@ func DialOVPNSession(ctx context.Context, cfg *openvpn.ClientConfig) (*OVPNSessi
 		return nil, err
 	}
 
-	hsTimeout := 20 * time.Second
+	hsTimeout := 14 * time.Second
 	if dl, ok := ctx.Deadline(); ok {
 		if rem := time.Until(dl); rem < hsTimeout {
 			hsTimeout = rem

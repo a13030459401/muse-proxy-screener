@@ -1233,49 +1233,99 @@ func (h *ImapAccountHub) PollMetaOTP(ctx context.Context, targetEmail string, mi
 				if queryMinUID <= 0 && len(uids) > 30 {
 					uids = uids[:30]
 				}
-				for _, uid := range uids {
+				publishParsedLiteral := func(uid int, raw []byte) {
+					from, to, origTo, subject, body := extractMessageText(raw)
+					fromLow := strings.ToLower(from)
+					var rec *imapRecord
+					if strings.Contains(fromLow, "meta") || strings.Contains(fromLow, "muse") || strings.Contains(fromLow, "facebook") {
+						if len(body) > 32*1024 {
+							body = truncateUTF8Bytes(body, 32*1024)
+						}
+						combinedLow := strings.ToLower(to + "\n" + origTo + "\n" + subject + "\n" + body)
+						rec = &imapRecord{
+							uid:           uid,
+							senderLower:   fromLow,
+							combinedLower: combinedLow,
+							text:          subject + "\n" + body,
+						}
+					}
+					h.mu.Lock()
+					h.seenUIDs[uid] = true
+					if uid > h.maxUID {
+						h.maxUID = uid
+					}
+					if rec != nil {
+						h.records[uid] = *rec
+					}
+					h.notifyLocked()
+					h.mu.Unlock()
+				}
+				for start := 0; start < len(uids) && pollErr == nil; start += maxIMAPFetchBatch {
 					if ctx.Err() != nil {
 						pollErr = ctx.Err()
 						break
 					}
-					_, lits, fErr := cliToPoll.cmd(fmt.Sprintf("UID FETCH %d (BODY.PEEK[])", uid))
-					if fErr != nil {
-						// Transport/framing failure (e.g. EOF, timeout, oversized literal): drop broken socket immediately.
-						cliToPoll.Close()
-						cliToPoll = nil
-						needsSelect = false
-						pollErr = fErr
-						break
+					end := start + maxIMAPFetchBatch
+					if end > len(uids) {
+						end = len(uids)
 					}
-					if len(lits) == 0 {
-						_, lits, fErr = cliToPoll.cmd(fmt.Sprintf("UID FETCH %d (RFC822)", uid))
+					batch := uids[start:end]
+					var missing []int
+					if len(batch) > 1 {
+						items, bErr := cliToPoll.cmdFetchItems(fmt.Sprintf("UID FETCH %s (UID BODY.PEEK[])", joinIntCSV(batch)))
+						if bErr != nil {
+							cliToPoll.Close()
+							cliToPoll = nil
+							needsSelect = false
+							pollErr = bErr
+							break
+						}
+						got := make(map[int]bool, len(items))
+						for _, it := range items {
+							if it.UID > 0 && len(it.Literal) > 0 {
+								got[it.UID] = true
+								fetchedSeen = append(fetchedSeen, it.UID)
+								publishParsedLiteral(it.UID, it.Literal)
+							}
+						}
+						for _, uid := range batch {
+							if !got[uid] {
+								missing = append(missing, uid)
+							}
+						}
+					} else {
+						missing = batch
+					}
+					for _, uid := range missing {
+						if ctx.Err() != nil {
+							pollErr = ctx.Err()
+							break
+						}
+						_, lits, fErr := cliToPoll.cmd(fmt.Sprintf("UID FETCH %d (BODY.PEEK[])", uid))
 						if fErr != nil {
+							// Transport/framing failure (e.g. EOF, timeout, oversized literal): drop broken socket immediately.
 							cliToPoll.Close()
 							cliToPoll = nil
 							needsSelect = false
 							pollErr = fErr
 							break
 						}
+						if len(lits) == 0 {
+							_, lits, fErr = cliToPoll.cmd(fmt.Sprintf("UID FETCH %d (RFC822)", uid))
+							if fErr != nil {
+								cliToPoll.Close()
+								cliToPoll = nil
+								needsSelect = false
+								pollErr = fErr
+								break
+							}
+						}
+						if len(lits) == 0 {
+							continue
+						}
+						fetchedSeen = append(fetchedSeen, uid)
+						publishParsedLiteral(uid, lits[0])
 					}
-					if len(lits) == 0 {
-						continue
-					}
-					fetchedSeen = append(fetchedSeen, uid)
-					from, to, origTo, subject, body := extractMessageText(lits[0])
-					fromLow := strings.ToLower(from)
-					if !strings.Contains(fromLow, "meta") && !strings.Contains(fromLow, "muse") && !strings.Contains(fromLow, "facebook") {
-						continue
-					}
-					if len(body) > 32*1024 {
-						body = truncateUTF8Bytes(body, 32*1024)
-					}
-					combinedLow := strings.ToLower(to + "\n" + origTo + "\n" + subject + "\n" + body)
-					fetchedRecords = append(fetchedRecords, imapRecord{
-						uid:           uid,
-						senderLower:   fromLow,
-						combinedLower: combinedLow,
-						text:          subject + "\n" + body,
-					})
 				}
 			}
 		}
@@ -1364,6 +1414,16 @@ func (h *ImapAccountHub) PollMetaOTP(ctx context.Context, targetEmail string, mi
 		case <-time.After(waitTick):
 		}
 	}
+}
+
+const maxIMAPFetchBatch = 8
+
+func joinIntCSV(nums []int) string {
+	parts := make([]string, len(nums))
+	for i, n := range nums {
+		parts[i] = strconv.Itoa(n)
+	}
+	return strings.Join(parts, ",")
 }
 
 // PollMetaOTPWithOptions polls 163 IMAP inbox via the shared per-account hub, with optional alphanumeric nonce support.
