@@ -50,6 +50,23 @@ func (b *ClientBundle) Close() {
 	}
 }
 
+// RawDialContext returns the DialContext function for an active in-process OpenVPN/SSTP tunnel
+// owned by b, or nil if no in-process tunnel is attached. Closing callers must NOT close b's tunnel.
+func (b *ClientBundle) RawDialContext() func(context.Context, string, string) (net.Conn, error) {
+	if b == nil {
+		return nil
+	}
+	b.closeMu.Lock()
+	defer b.closeMu.Unlock()
+	if b.ovpn != nil {
+		return b.ovpn.DialContext
+	}
+	if b.sstp != nil {
+		return b.sstp.DialContext
+	}
+	return nil
+}
+
 // NewSiblingBundle creates an isolated tls_client session with its own CookieJar,
 // reusing any active in-process SSTP/OpenVPN tunnel owned by b without dialing a duplicate VPN.
 func (b *ClientBundle) NewSiblingBundle(ctx context.Context, proxyURI, profileName string, timeoutSec int) (*ClientBundle, error) {

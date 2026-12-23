@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"sort"
 	"strconv"
@@ -1274,6 +1275,9 @@ type NoiseDialOptions struct {
 	ProxyURI        string
 	OmitSubprotocol bool
 	OmitUserAgent   bool
+	// NetDialContext optionally reuses an already-open tunnel (e.g. ClientBundle.RawDialContext)
+	// so cold VM startup dials a single SSTP/OVPN tunnel instead of two.
+	NetDialContext func(context.Context, string, string) (net.Conn, error)
 }
 
 func buildNoiseWSSURLWithAuth(vmWSURL, vmID, vmAuthToken string) (string, string, error) {
@@ -1381,6 +1385,9 @@ func BuildNoiseDialOptions(mc *StefiMobileClient, vm *VMInfo, proxyURI string) N
 		opts.NotaryToken = vm.NotaryToken
 	}
 	if mc != nil {
+		if mc.Bundle != nil {
+			opts.NetDialContext = mc.Bundle.RawDialContext()
+		}
 		opts.UserAgent = mc.UserAgent
 		if strings.EqualFold(mc.Platform, ClientModeWindows) {
 			opts.AppID = GatewayNodeAppID
@@ -1459,9 +1466,18 @@ func DialNoiseGatewayWithOptions(ctx context.Context, opts NoiseDialOptions) (*N
 		return nil, err
 	}
 	safeTargetURL := redactNoiseURL(targetURL)
-	dialFn, closeProxy, err := mproxy.NewRawDialer(ctx, opts.ProxyURI)
-	if err != nil {
-		return nil, fmt.Errorf("dial proxy: %w", err)
+	var (
+		dialFn     func(context.Context, string, string) (net.Conn, error)
+		closeProxy func()
+	)
+	if opts.NetDialContext != nil {
+		dialFn = opts.NetDialContext
+		closeProxy = func() {}
+	} else {
+		dialFn, closeProxy, err = mproxy.NewRawDialer(ctx, opts.ProxyURI)
+		if err != nil {
+			return nil, fmt.Errorf("dial proxy: %w", err)
+		}
 	}
 
 	dialer := websocket.Dialer{

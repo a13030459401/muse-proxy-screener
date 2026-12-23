@@ -269,3 +269,98 @@ func TestVMListSessionsOnGWParallel(t *testing.T) {
 	}
 	_ = strings.TrimSpace("")
 }
+
+func TestDialNoiseGatewayReusesNetDialContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{noiseSubprotocol},
+		CheckOrigin:  func(r *fhttp.Request) bool { return true },
+	}
+	srv := &fhttp.Server{
+		Handler: fhttp.HandlerFunc(func(w fhttp.ResponseWriter, r *fhttp.Request) {
+			ws, uErr := upgrader.Upgrade(w, r, nil)
+			if uErr != nil {
+				return
+			}
+			defer ws.Close()
+			resp, err := newNoiseXXResponder()
+			if err != nil {
+				return
+			}
+			_, m1, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			if _, err := resp.readMsg1(m1); err != nil {
+				return
+			}
+			m2, err := resp.writeMsg2([]byte("ok"))
+			if err != nil {
+				return
+			}
+			if err := ws.WriteMessage(websocket.BinaryMessage, m2); err != nil {
+				return
+			}
+			_, m3, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			_, _, _, _ = resp.readMsg3(m3)
+			for {
+				if _, _, rErr := ws.ReadMessage(); rErr != nil {
+					return
+				}
+			}
+		}),
+	}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	var customCalls atomic.Int32
+	customDial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		customCalls.Add(1)
+		var d net.Dialer
+		return d.DialContext(ctx, network, ln.Addr().String())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gw, err := DialNoiseGatewayWithOptions(ctx, NoiseDialOptions{
+		VMWSURL:        "ws://127.0.0.1:1/v1/noise",
+		ProxyURI:       "socks5://127.0.0.1:1",
+		NetDialContext: customDial,
+	})
+	if err != nil {
+		t.Fatalf("DialNoiseGatewayWithOptions with NetDialContext failed: %v", err)
+	}
+	if customCalls.Load() != 1 {
+		t.Fatalf("expected NetDialContext to be called once, got %d", customCalls.Load())
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gw.Close failed: %v", err)
+	}
+}
+
+func TestVMConnPoolReapIdleHonorsTTL(t *testing.T) {
+	pool := NewVMConnPool(40*time.Millisecond, 4)
+	pool.dialFn = func(ctx context.Context, eng *Engine, acc *store.AccountRecord, opts VMConnOptions) (*PooledVMConn, error) {
+		return &PooledVMConn{VM: &VMInfo{VMID: "vm-ttl"}}, nil
+	}
+	c, err := pool.GetOrOpen(context.Background(), nil, &store.AccountRecord{ID: 77}, VMConnOptions{Protocol: ClientModeWindows}, false)
+	if err != nil || c == nil {
+		t.Fatalf("GetOrOpen failed: %v", err)
+	}
+	if got := pool.GetExisting(77, ClientModeWindows, false); got != c {
+		t.Fatalf("expected conn present before TTL")
+	}
+	time.Sleep(60 * time.Millisecond)
+	pool.ReapIdle()
+	if got := pool.GetExisting(77, ClientModeWindows, false); got != nil {
+		t.Fatalf("expected conn reaped after TTL, got %+v", got)
+	}
+}
