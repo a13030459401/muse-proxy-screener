@@ -286,7 +286,7 @@ func TestBuildNoiseWSSURLRouting(t *testing.T) {
 	if err != nil || hostFull != "hatch.metaaivm.com" {
 		t.Fatalf("full noise URL error: %q %q %v", gotFull, hostFull, err)
 	}
-	for _, wantPart := range []string{"vm_id=dad8ef07-9250-49f8-a3ff-4aeea838d8c7", "auth_token=tok123", "notary_token=nt456", "app_id=1831149514895559", "app_version=6.36.100.0", "request_id=req-uuid-1"} {
+	for _, wantPart := range []string{"vm_id=dad8ef07-9250-49f8-a3ff-4aeea838d8c7", "auth_token=tok123", "notary_token=nt456", "app_id=1831149514895559", "app_version=7.16.0.0", "request_id=req-uuid-1"} {
 		if !strings.Contains(gotFull, wantPart) {
 			t.Fatalf("expected %q in %q", wantPart, gotFull)
 		}

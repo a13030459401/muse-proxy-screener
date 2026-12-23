@@ -62,24 +62,30 @@ func TestBuildMetaConfigQueriesGroupsAllNativeParams(t *testing.T) {
 	total := 0
 	hasEndo := false
 	hasDesktop := false
+	hasVault := false
+	hasEndoVoice := false
 	for _, item := range q {
 		parts := strings.Split(item, ":")
 		if len(parts) < 2 {
 			t.Fatalf("expected config:param... format, got %q", item)
 		}
 		total += len(parts) - 1
-		if parts[0] == "endo_rollout" {
+		switch parts[0] {
+		case "endo_rollout":
 			hasEndo = true
-		}
-		if parts[0] == "hatch_desktop" {
+		case "hatch_desktop":
 			hasDesktop = true
+		case "hatch_credential_vault":
+			hasVault = true
+		case "endo_voice":
+			hasEndoVoice = true
 		}
 	}
-	if total != len(nativeMetaConfigParams) || total != 127 {
-		t.Fatalf("expected 127 total params (len=%d), got %d", len(nativeMetaConfigParams), total)
+	if total != len(nativeMetaConfigParams) || total != 138 {
+		t.Fatalf("expected 138 total params (len=%d), got %d", len(nativeMetaConfigParams), total)
 	}
-	if !hasEndo || !hasDesktop {
-		t.Fatalf("expected endo_rollout and hatch_desktop groups, got %v", q)
+	if !hasEndo || !hasDesktop || !hasVault || hasEndoVoice {
+		t.Fatalf("unexpected namespaces endo=%v desktop=%v vault=%v endo_voice=%v", hasEndo, hasDesktop, hasVault, hasEndoVoice)
 	}
 }
 
@@ -110,7 +116,7 @@ func TestFetchMetaConfigSendsExactWireRequest(t *testing.T) {
 	if !res.OK || res.StatusCode != 200 || res.ValueCount != 2 {
 		t.Fatalf("unexpected MetaConfig result: %+v", res)
 	}
-	if gotAuth != "Bearer abra-test-token" || gotCT != "application/json" || !strings.HasPrefix(gotUA, "[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;") {
+	if gotAuth != "Bearer abra-test-token" || gotCT != "application/json" || !strings.HasPrefix(gotUA, "[FBAN/EndoForWindows;FBAV/7.16.0.0;FBBV/0;") {
 		t.Fatalf("unexpected headers auth=%q ct=%q ua=%q", gotAuth, gotCT, gotUA)
 	}
 	if gotBody["fetch_type"] != "ASYNC_FULL" {
@@ -559,6 +565,23 @@ func TestWindowsLiveFiddlerCapturedEndpoints(t *testing.T) {
 	if cb["appID"] != WindowsNativeAppID || !strings.HasSuffix(calls["chandra"], "/hatch/chandra") || !strings.HasPrefix(calls["chandra"], "POST ") {
 		t.Fatalf("unexpected Chandra call: %s body=%+v", calls["chandra"], cb)
 	}
+	typed, _ := cb["typed_events"].(map[string]any)
+	logs, _ := typed["interaction_logger"].([]any)
+	if len(logs) == 0 {
+		t.Fatalf("missing chandra interaction_logger: %+v", cb)
+	}
+	ev0, _ := logs[0].(map[string]any)
+	meta, _ := ev0["metadata"].(map[string]any)
+	if meta["embed_surface"] != "full_app" {
+		t.Fatalf("expected chandra metadata.embed_surface=full_app, got %+v", meta)
+	}
+	if _, err := mc.LeaseVM(); err != nil {
+		t.Fatal(err)
+	}
+	lb := bodies["lease_vm"]
+	if ik, _ := lb["idempotency_key"].(string); strings.TrimSpace(ik) == "" || lb["hatchling_vm_type"] != float64(0) {
+		t.Fatalf("unexpected Windows LeaseVM body: %+v", lb)
+	}
 }
 
 func TestWindowsOptimizationsUANormalizationHeaderOrderFastWakeAndOIDCUA(t *testing.T) {
@@ -569,20 +592,21 @@ func TestWindowsOptimizationsUANormalizationHeaderOrderFastWakeAndOIDCUA(t *test
 		"HatchWindows/6.36.100 (Windows NT 10.0; Win64; x64) [FBAN/EndoForWindows;FBAV/6.36.100;FBBV/6.36.100.0;]",
 		"[FBAN/EndoForWindows;FBAV/6.36.100;FBBV/100;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]",
 		"[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/6.36.100.0;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]",
+		"[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]",
 		"[FBAN/EndoForWindows;FBAV/6.31.0.0;FBBV/100;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]",
 	} {
 		got := NormalizeWindowsNativeUserAgent(legacy, "zh-CN", spec)
-		if !strings.HasPrefix(got, "[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;") {
+		if !strings.HasPrefix(got, "[FBAN/EndoForWindows;FBAV/7.16.0.0;FBBV/0;") {
 			t.Fatalf("expected legacy UA %q upgraded, got %q", legacy, got)
 		}
 	}
-	validUA := "[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]"
+	validUA := "[FBAN/EndoForWindows;FBAV/7.16.0.0;FBBV/0;FBDV/PC;FBMD/PC;FBSN/Windows;FBSV/10.0.26300;FBSS/2;FBCR/;FBID/desktop;FBLC/zh_CN;FBOP/0]"
 	if got := NormalizeWindowsNativeUserAgent(validUA, "zh-CN", spec); got != validUA {
 		t.Fatalf("expected valid UA preserved verbatim, got %q", got)
 	}
 	// ExportDeviceProfile normalizes Windows UA only, leaving iOS/Android verbatim
 	winExport := (&StefiMobileClient{Platform: ClientModeWindows, Lang: "zh-CN", windowsOS: spec, UserAgent: "[FBAN/EndoForWindows;FBAV/6.31.0.0;FBBV/100;FBDV/PC;]"}).ExportDeviceProfile()
-	if !strings.HasPrefix(winExport.UserAgent, "[FBAN/EndoForWindows;FBAV/6.36.100.0;FBBV/100;") {
+	if !strings.HasPrefix(winExport.UserAgent, "[FBAN/EndoForWindows;FBAV/7.16.0.0;FBBV/0;") {
 		t.Fatalf("expected Windows ExportDeviceProfile UA normalized, got %q", winExport.UserAgent)
 	}
 	iosUA := "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) HatchForiOS/19.2.0.33.145"

@@ -46,12 +46,12 @@ const (
 	IOSAppVersion  = "19.2.0.33.145"
 	IOSBuildNumber = "1136963031"
 
-	// Aligned with Windows desktop Muse (Muse.Auth.dll v6.36.100.0, EndoForWindows / HatchWindows)
+	// Aligned with Windows desktop Muse (Muse.Auth.dll v7.16.0.0, EndoForWindows / HatchWindows)
 	WindowsAppName      = "EndoForWindows"
 	WindowsProductName  = "HatchWindows"
-	WindowsAppVersion   = "6.36.100.0"
-	WindowsBuildVersion = "6.36.100.0"
-	WindowsBuildNumber  = "100"
+	WindowsAppVersion   = "7.16.0.0"
+	WindowsBuildVersion = "7.16.0.0"
+	WindowsBuildNumber  = "0"
 	WindowsNativeAppID  = "1741031240327962"
 
 	DefaultMobileTOSVersion = "ntm_create_account:default_v1_meta_account_v3+docs_v2"
@@ -1431,7 +1431,7 @@ func (c *StefiMobileClient) SendChandraEvent(eventName, actionTarget, actionType
 					"eventName":      eventName,
 					"actionTarget":   actionTarget,
 					"actionType":     actionType,
-					"metadata":       map[string]any{"surface": surface},
+					"metadata":       map[string]any{"surface": surface, "embed_surface": "full_app"},
 					"timestamp":      nowMs,
 					"client_surface": "windows_embed",
 					"userAgent":      webUA,
@@ -1886,9 +1886,13 @@ func (c *StefiMobileClient) FetchVMs() (map[string]any, error) {
 }
 
 func (c *StefiMobileClient) LeaseVM() (map[string]any, error) {
-	r, err := c.doReq("POST", "/lease_vm", "lease_vm", true, true, map[string]any{
+	body := map[string]any{
 		"hatchling_vm_type": 0,
-	})
+	}
+	if c.Platform == ClientModeWindows {
+		body["idempotency_key"] = uuid.NewString()
+	}
+	r, err := c.doReq("POST", "/lease_vm", "lease_vm", true, true, body)
 	if err != nil {
 		return nil, err
 	}

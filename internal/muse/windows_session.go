@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	// Reversed verbatim from official Windows Muse 6.36.100.0 (Muse.Auth.dll / Muse.Core.dll) & live Fiddler capture.
+	// Reversed verbatim from official Windows Muse 7.16.0.0 (Muse.Auth.dll / Muse.Core.dll) & live Fiddler capture.
 	MetaConfigEndpointURL            = "https://api.meta.ai/metaconfig/metaconfig"
 	MetaConfigSessionlessEndpointURL = "https://meta.graph.meta.com/mobileconfigsessionless"
 	GatewayNodeAppID                 = "1831149514895559"
@@ -28,8 +28,8 @@ const (
 	defaultNodeDwellSec              = 12
 )
 
-// nativeMetaConfigParams matches the exact 127 params across 11 namespaces observed in live
-// Windows Muse 6.36.100.0 POST https://api.meta.ai/metaconfig/metaconfig captures.
+// nativeMetaConfigParams matches the exact 138 params across 11 namespaces for Windows Muse 7.16.0.0
+// (Embed\hatch\metaconfig.json + Muse.Auth.dll + cached metaconfig-switches.json).
 var nativeMetaConfigParams = []string{
 	"endo_rollout:alpha_takeover_download_url",
 	"endo_rollout:alpha_takeover_enabled",
@@ -42,8 +42,10 @@ var nativeMetaConfigParams = []string{
 	"endo_rollout:chrome_extension_upsell_enabled",
 	"endo_rollout:is_internal_build_available",
 	"endo_rollout:native_spaces_enabled",
-	"endo_voice:voice_entrypoint_variant",
 	"hatch_config:hatch_big_boy_models",
+	"hatch_credential_vault:confirm_candidate_device",
+	"hatch_credential_vault:enable_credential_vault_add_card",
+	"hatch_credential_vault:enable_multi_device",
 	"hatch_desktop:attestation_enforce_mode",
 	"hatch_desktop:delete_svm_during_cvm_upgrade",
 	"hatch_desktop:enable_device_approval_binding",
@@ -78,6 +80,7 @@ var nativeMetaConfigParams = []string{
 	"hatch_web:enable_idea_color_icons",
 	"hatch_web:enable_meta_pay_on_hatch",
 	"hatch_web:enable_surveys",
+	"hatch_web:hatch_3p_account_creation",
 	"hatch_web:hatch_alternate_auth_method_credentials",
 	"hatch_web:hatch_browser_cookie_clear",
 	"hatch_web:hatch_channel_messenger_enabled",
@@ -86,6 +89,7 @@ var nativeMetaConfigParams = []string{
 	"hatch_web:hatch_channel_whatsapp_enabled",
 	"hatch_web:hatch_eu_pjs",
 	"hatch_web:hatch_feed_infinite_scroll_enabled_gk",
+	"hatch_web:hatch_india_pjs",
 	"hatch_web:hatch_link_enabled",
 	"hatch_web:hatch_login_provider_support",
 	"hatch_web:hatch_macos_download_link_gating",
@@ -96,11 +100,11 @@ var nativeMetaConfigParams = []string{
 	"hatch_web:hatch_public_rollout_united_kingdom",
 	"hatch_web:hatch_reset_vm",
 	"hatch_web:hatch_scheduled_task_usage",
+	"hatch_web:hatch_sealed_share_link",
 	"hatch_web:hatch_share_link",
 	"hatch_web:hatch_subscription_enabled",
 	"hatch_web:hatch_voice_announcement_body_variant",
 	"hatch_web:hatch_voice_announcement_enabled",
-	"hatch_web:hatch_voice_announcement_flow",
 	"hatch_web:hatch_voice_announcement_variant",
 	"hatch_web:hatch_voice_avatar_switching_enabled",
 	"hatch_web:hatch_voice_design_enabled",
@@ -110,6 +114,7 @@ var nativeMetaConfigParams = []string{
 	"hatch_web:hatch_wallet_preapproved_purchases",
 	"hatch_web:hatch_web_cvm",
 	"hatch_web:hatch_whitehat_cohort",
+	"hatch_web:hatch_windows_download_link_gating",
 	"hatch_web:home_device_help_url",
 	"hatch_web:home_link_claim_enabled",
 	"hatch_web:ios_app_store_uri",
@@ -128,11 +133,16 @@ var nativeMetaConfigParams = []string{
 	"hatch_web:spaces_enabled",
 	"hatch_web:subs_employee_hatch_lower_price",
 	"hatch_web:texting_apple_business_id",
-	"hatch_web:texting_provider",
+	"hatch_web:vesta_protocol_v3_enabled",
+	"hatch_web:vesta_protocol_v3_registration_enabled",
 	"hatch_web:voice_entrypoint_variant",
 	"hatch_web:whatsapp_settings_learn_more_url",
 	"hatch_web_media:editing_lightbox_enabled",
+	"hatch_web_media:hatch_share_link",
 	"hatch_web_media:lightbox_comment_enabled",
+	"hatch_web_media:lightbox_media_extend_enabled",
+	"hatch_web_media:lightbox_media_resize_enabled",
+	"hatch_web_media:lightbox_media_trim_enabled",
 	"hatch_windows:aa_check",
 	"hatch_windows:disable_agent_cursor",
 	"hatch_windows:disable_dictation",
@@ -155,6 +165,7 @@ var nativeMetaConfigParams = []string{
 	"hatch_windows:is_internal_build_available",
 	"hatch_windows:minimum_version",
 	"hatch_windows:node_enabled",
+	"hatch_windows:vm_suspend_contract",
 	"hatch_windows:voyager_dictation_model",
 	"hatch_windows:voyager_dictation_ogg_opus",
 	"mwa_help_and_support:hatch_support_web_april_launch",
@@ -583,7 +594,7 @@ func FetchMetaConfigSessionless(ctx context.Context, mc *StefiMobileClient, clie
 type NodeSessionOptions struct {
 	DwellDuration      time.Duration
 	Platform           string // default "windows"
-	AppVersion         string // default WindowsBuildVersion ("6.36.100.0")
+	AppVersion         string // default WindowsBuildVersion ("7.16.0.0")
 	DisplayName        string // default "Windows PC"
 	AppID              string // optional x-app-id override (default GatewayNodeAppID)
 	PingPath           string // optional ping path override (default "/api/ping"; iOS "/connection/ping")

@@ -27,7 +27,7 @@ const (
 	DefaultTOSVersion = "ntm_create_account:default_v1_meta_account_v3+docs_v2"
 	Chrome131UA           = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	Chrome131SecCHUA      = `"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"`
-	WindowsWebViewUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0 HatchWindows/6.36.100.0"
+	WindowsWebViewUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0 HatchWindows/7.16.0.0"
 	WindowsWebViewSecCHUA = `"Microsoft Edge WebView2";v="159", "Chromium";v="159", "Not/A)Brand";v="8", "Microsoft Edge";v="159"`
 )
 
