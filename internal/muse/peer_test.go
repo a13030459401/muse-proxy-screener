@@ -87,3 +87,47 @@ func TestExtractPeerSummaryFromStatus(t *testing.T) {
 		t.Fatalf("expected empty summary, got %+v", empty)
 	}
 }
+
+func TestIsPeerPairingApproval(t *testing.T) {
+	pairCard := map[string]any{
+		"host":             "peer_pairing",
+		"method":           "peer.pair_from_chat",
+		"policy_subject":   "connector.peer_pairing.peer.pair_from_chat",
+		"requester_source": "peer_pairing",
+	}
+	if !isPeerPairingApproval(pairCard) {
+		t.Fatalf("expected peer.pair_from_chat card to match")
+	}
+	toolCard := map[string]any{
+		"host":           "filesystem",
+		"method":         "fs.delete",
+		"policy_subject": "connector.filesystem.fs.delete",
+	}
+	if isPeerPairingApproval(toolCard) {
+		t.Fatalf("non-peer card must NOT match isPeerPairingApproval")
+	}
+	discCard := map[string]any{
+		"method": "sidechat.update_discretion",
+	}
+	if isPeerPairingApproval(discCard) {
+		t.Fatalf("discretion card must NOT match isPeerPairingApproval")
+	}
+}
+
+func TestActivationExitIPCooldown(t *testing.T) {
+	eng := NewEngine(nil)
+	eng.recordActivationDialFailure(101, "121.181.185.107", "i/o timeout", nil)
+	if !eng.isActivationExitCooling("121.181.185.107") {
+		t.Fatalf("expected exit IP to be cooling")
+	}
+	if eng.isActivationCooling(102) {
+		t.Fatalf("different proxy ID should not be in actCooldownUntil")
+	}
+	if !eng.isActivationExitCooling("121.181.185.107") {
+		t.Fatalf("different protocol row sharing same exit IP must still see exit cooldown")
+	}
+	eng.clearActivationExitFailure("121.181.185.107")
+	if eng.isActivationExitCooling("121.181.185.107") {
+		t.Fatalf("expected exit IP cooldown cleared")
+	}
+}

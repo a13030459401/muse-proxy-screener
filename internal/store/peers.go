@@ -242,6 +242,66 @@ func (s *Store) UpdateAccountPeerRemark(id int64, targetName, targetEmail, note 
 	return s.GetAccountByID(id)
 }
 
+// BackfillAccountPeerMuseID populates missing peer_target_muse_id / muse_peer_links.peer_muse_id
+// without modifying mode, timestamps, remarks, or keepalive state.
+func (s *Store) BackfillAccountPeerMuseID(id int64, museID string) {
+	mid := truncateRunes(strings.TrimSpace(museID), 64)
+	if id <= 0 || mid == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.DB.Exec("UPDATE muse_accounts SET peer_target_muse_id = ?, updated_at = ? WHERE id = ? AND TRIM(COALESCE(peer_target_muse_id,'')) = ''", mid, s.nowStr(), id)
+	_, _ = s.DB.Exec("UPDATE muse_peer_links SET peer_muse_id = ? WHERE controlled_account_id = ? AND TRIM(COALESCE(peer_muse_id,'')) = ''", mid, id)
+}
+
+// UnlinkAccountPeer resets a controlled account's peer binding (e.g. a legacy ghost record),
+// removes its muse_peer_links rows, and recalculates affected controllers' peer_count.
+func (s *Store) UnlinkAccountPeer(id int64) (*AccountRecord, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("invalid account id")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	affected := map[int64]bool{}
+	if rows, err := s.DB.Query("SELECT DISTINCT controller_account_id FROM muse_peer_links WHERE controller_account_id > 0 AND controlled_account_id = ?", id); err == nil {
+		for rows.Next() {
+			var cid int64
+			if rows.Scan(&cid) == nil && cid > 0 {
+				affected[cid] = true
+			}
+		}
+		rows.Close()
+	}
+	var curTarget int64
+	_ = s.DB.QueryRow("SELECT COALESCE(peer_target_account_id,0) FROM muse_accounts WHERE id = ?", id).Scan(&curTarget)
+	if curTarget > 0 {
+		affected[curTarget] = true
+	}
+	_, _ = s.DB.Exec("DELETE FROM muse_peer_links WHERE controlled_account_id = ?", id)
+	now := s.nowStr()
+	if _, err := s.DB.Exec(`UPDATE muse_accounts SET
+		peer_connected = 0,
+		peer_role = CASE WHEN COALESCE(peer_role,'') = 'controller' THEN 'controller' ELSE '' END,
+		peer_target_account_id = 0,
+		peer_target_email = '',
+		peer_target_name = '',
+		peer_target_muse_id = '',
+		peer_connected_at = '',
+		peer_note = '',
+		updated_at = ?
+		WHERE id = ?`, now, id); err != nil {
+		return nil, err
+	}
+	for cid := range affected {
+		var cnt int
+		_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_peer_links WHERE controller_account_id = ? AND status = 'verified'", cid).Scan(&cnt)
+		_, _ = s.DB.Exec("UPDATE muse_accounts SET peer_count = ?, updated_at = ? WHERE id = ?", cnt, now, cid)
+	}
+	s.InvalidateSummaryCache()
+	return s.GetAccountByID(id)
+}
+
 // ListPeerCandidates returns eligible unconnected, unsold, non-controller live accounts with mobile_session.
 func (s *Store) ListPeerCandidates(excludeID int64, limit int) ([]AccountRecord, error) {
 	if limit <= 0 {

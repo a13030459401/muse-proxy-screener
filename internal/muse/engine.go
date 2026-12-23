@@ -31,6 +31,7 @@ type Engine struct {
 	actDailyUsed     map[string]int
 	actLastFirstID   int64
 	actCooldownUntil map[int64]time.Time
+	actExitCooldown  map[string]time.Time
 	actFailStreak    map[int64]int
 	actLastFailAt    map[int64]time.Time
 	actInFlight      map[int64]int
@@ -46,6 +47,7 @@ func NewEngine(st *store.Store) *Engine {
 		actUseCount:      map[int64]int{},
 		actDailyUsed:     map[string]int{},
 		actCooldownUntil: map[int64]time.Time{},
+		actExitCooldown:  map[string]time.Time{},
 		actFailStreak:    map[int64]int{},
 		actLastFailAt:    map[int64]time.Time{},
 		actInFlight:      map[int64]int{},
@@ -76,6 +78,9 @@ func (e *Engine) ensureActivationMapsLocked() {
 	}
 	if e.actCooldownUntil == nil {
 		e.actCooldownUntil = map[int64]time.Time{}
+	}
+	if e.actExitCooldown == nil {
+		e.actExitCooldown = map[string]time.Time{}
 	}
 	if e.actFailStreak == nil {
 		e.actFailStreak = map[int64]int{}
@@ -130,6 +135,9 @@ func (e *Engine) recordActivationDialFailure(proxyID int64, exitIP, reason strin
 		cool = 30 * time.Minute
 	}
 	e.actCooldownUntil[proxyID] = now.Add(cool)
+	if ip := strings.TrimSpace(exitIP); ip != "" {
+		e.actExitCooldown[ip] = now.Add(cool)
+	}
 	e.actRotMu.Unlock()
 	if e.Store != nil {
 		e.Store.RecordProxyRuntimeFailure(proxyID, reason)
@@ -166,6 +174,32 @@ func (e *Engine) isActivationCooling(proxyID int64) bool {
 	return ok && until.After(time.Now())
 }
 
+func (e *Engine) isActivationExitCooling(exitIP string) bool {
+	ip := strings.TrimSpace(exitIP)
+	if ip == "" {
+		return false
+	}
+	e.actRotMu.Lock()
+	defer e.actRotMu.Unlock()
+	if e.actExitCooldown == nil {
+		return false
+	}
+	until, ok := e.actExitCooldown[ip]
+	return ok && until.After(time.Now())
+}
+
+func (e *Engine) clearActivationExitFailure(exitIP string) {
+	ip := strings.TrimSpace(exitIP)
+	if ip == "" {
+		return
+	}
+	e.actRotMu.Lock()
+	if e.actExitCooldown != nil {
+		delete(e.actExitCooldown, ip)
+	}
+	e.actRotMu.Unlock()
+}
+
 // OrderActivationProxies sorts healthy activation_only proxies by fewest uses/failures first,
 // rotates across consecutive calls so concurrent workers spread out, and pushes cooling-down
 // dial-failed proxies to the tail.
@@ -184,6 +218,12 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 		if until, ok := e.actCooldownUntil[p.ID]; ok && until.After(now) {
 			cooling = append(cooling, p)
 			continue
+		}
+		if ip := strings.TrimSpace(p.ExitIP); ip != "" {
+			if until, ok := e.actExitCooldown[ip]; ok && until.After(now) {
+				cooling = append(cooling, p)
+				continue
+			}
 		}
 		healthy = append(healthy, p)
 	}
@@ -234,6 +274,12 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 	})
 	sort.SliceStable(cooling, func(i, j int) bool {
 		ui, uj := e.actCooldownUntil[cooling[i].ID], e.actCooldownUntil[cooling[j].ID]
+		if ui.IsZero() {
+			ui = e.actExitCooldown[strings.TrimSpace(cooling[i].ExitIP)]
+		}
+		if uj.IsZero() {
+			uj = e.actExitCooldown[strings.TrimSpace(cooling[j].ExitIP)]
+		}
 		if !ui.Equal(uj) {
 			return ui.Before(uj)
 		}
@@ -2314,7 +2360,7 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 				if u == "" || tried[u] {
 					continue
 				}
-				if e.isActivationCooling(ap.ID) {
+				if e.isActivationCooling(ap.ID) || e.isActivationExitCooling(ap.ExitIP) {
 					continue
 				}
 				tried[u] = true

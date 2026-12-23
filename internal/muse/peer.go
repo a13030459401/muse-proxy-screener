@@ -553,6 +553,53 @@ func PeerStatusOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string) (m
 	return out, false, nil
 }
 
+// PeerSummaryLiteOnGW fetches only /peers and per-peer /rules (skipping the heavy
+// 575-connector /permissions snapshot) so batch pairing and rule writes finish fast.
+func PeerSummaryLiteOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string) (map[string]any, bool, error) {
+	errs := map[string]string{}
+	code, parsed, raw, err := gwJSON(ctx, gw, NoiseServiceDaemon, "GET", "/peers", nil)
+	if err != nil {
+		if IsRetryableGWError(err) {
+			return nil, true, err
+		}
+		errs["peers"] = err.Error()
+		return map[string]any{"ok": false, "vm_id": vmID, "errors": errs}, false, nil
+	}
+	if code < 200 || code >= 300 {
+		errs["peers"] = fmt.Sprintf("HTTP %d: %s", code, truncStr(raw, 220))
+		return map[string]any{"ok": false, "vm_id": vmID, "errors": errs}, false, nil
+	}
+	peersData := unwrapGWResult(parsed)
+	peerRules := map[string]any{}
+	for _, p := range extractMapSlice(peersData, "peers", "items") {
+		mid := firstMapStr(p, "muse_id", "id")
+		if mid == "" {
+			continue
+		}
+		if rc, rp, rr, re := gwJSON(ctx, gw, NoiseServiceDaemon, "GET", "/peers/"+url.PathEscape(mid)+"/rules", nil); re == nil && rc >= 200 && rc < 300 {
+			peerRules[mid] = unwrapGWResult(rp)
+		} else if re != nil {
+			if IsRetryableGWError(re) {
+				return nil, true, re
+			}
+			peerRules[mid] = map[string]any{"error": re.Error()}
+		} else {
+			peerRules[mid] = map[string]any{"http_status": rc, "body": truncStr(rr, 220)}
+		}
+	}
+	out := map[string]any{
+		"ok":         true,
+		"vm_id":      vmID,
+		"lite":       true,
+		"peers":      peersData,
+		"peer_rules": peerRules,
+	}
+	if len(errs) > 0 {
+		out["errors"] = errs
+	}
+	return out, false, nil
+}
+
 func PeerInviteCreateOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, offeredPreset, label string) (map[string]any, bool, error) {
 	desired := NormalizeTrustPreset(offeredPreset)
 	candidates := []string{desired}
@@ -753,7 +800,34 @@ func PeerJoinOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, inviteInput
 	return out, false, nil
 }
 
+func isPeerPairingApproval(it map[string]any) bool {
+	if it == nil {
+		return false
+	}
+	host := strings.ToLower(firstMapStr(it, "host", "requester_source"))
+	method := strings.ToLower(firstMapStr(it, "method"))
+	subj := strings.ToLower(firstMapStr(it, "policy_subject", "matched_policy"))
+	if method == "peer.pair_from_chat" {
+		return true
+	}
+	if host == "peer_pairing" && strings.Contains(method, "peer.") {
+		return true
+	}
+	if strings.Contains(subj, "peer_pairing.peer.pair_from_chat") || strings.Contains(subj, "peer_pairing:peer.pair_from_chat") {
+		return true
+	}
+	return false
+}
+
 func PeerAuthorizeOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string, autoApprove bool) (map[string]any, bool, error) {
+	return PeerAuthorizeOptsOnGW(ctx, gw, vmID, autoApprove, false)
+}
+
+// PeerAuthorizeOptsOnGW confirms pending peer requests/SAS ceremonies and upgrades connections.
+// When approvePeerConnectOnly is true (and autoApprove is false), it ONLY approves Sentinel
+// `peer_pairing` / `peer.pair_from_chat` cards so a controller stays strictly locked one-way
+// without leaving "Connect with <name>?" approval cards hanging.
+func PeerAuthorizeOptsOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string, autoApprove, approvePeerConnectOnly bool) (map[string]any, bool, error) {
 	errs := []string{}
 	warnings := []string{}
 	confirmed := []map[string]any{}
@@ -875,7 +949,7 @@ func PeerAuthorizeOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string,
 		}
 	}
 
-	if autoApprove {
+	if autoApprove || approvePeerConnectOnly {
 		if ac, ap, ar, ae := gwJSON(ctx, gw, NoiseServiceSentinel, "GET", "/approvals", nil); ae != nil {
 			errs = append(errs, "approvals: "+ae.Error())
 		} else if ac >= 200 && ac < 300 {
@@ -897,6 +971,9 @@ func PeerAuthorizeOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string,
 				seenApp[aid] = true
 				status := strings.ToLower(firstMapStr(it, "status", "state", "decision"))
 				if status != "" && status != "pending" && status != "awaiting" && status != "open" {
+					continue
+				}
+				if !autoApprove && approvePeerConnectOnly && !isPeerPairingApproval(it) {
 					continue
 				}
 				allowedOpts := map[string]bool{}
@@ -1512,8 +1589,24 @@ func PeerSaveRuleOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, targetM
 	}
 
 	var authAfter map[string]any
-	if len(saved) > 0 {
+	if newSavedCount > 0 {
 		authAfter, _, _ = PeerAuthorizeOnGW(ctx, gw, vmID, true)
+	}
+
+	primaryMuseID := ""
+	for _, it := range saved {
+		if mid := firstMapStr(it, "muse_id"); mid != "" {
+			primaryMuseID = mid
+			break
+		}
+	}
+	if primaryMuseID == "" {
+		for mid := range targets {
+			if mid != "" {
+				primaryMuseID = mid
+				break
+			}
+		}
 	}
 
 	out := map[string]any{
@@ -1526,6 +1619,7 @@ func PeerSaveRuleOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID, targetM
 		"target_count":    len(targets),
 		"pending_peers":   pendingCount,
 		"peer_count":      len(targets),
+		"primary_muse_id": primaryMuseID,
 		"auth_after":      authAfter,
 		"errors":          errs,
 	}
