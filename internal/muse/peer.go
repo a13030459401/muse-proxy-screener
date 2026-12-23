@@ -819,6 +819,190 @@ func isPeerPairingApproval(it map[string]any) bool {
 	return false
 }
 
+func isPeerFileReceiptApproval(it map[string]any) bool {
+	if it == nil {
+		return false
+	}
+	host := strings.ToLower(firstMapStr(it, "host", "requester_source"))
+	method := strings.ToLower(firstMapStr(it, "method"))
+	subj := strings.ToLower(firstMapStr(it, "policy_subject", "matched_policy"))
+	if method == "peer.receive_files" {
+		return true
+	}
+	if host == "peer_file_receipt" && strings.Contains(method, "peer.") {
+		return true
+	}
+	if strings.Contains(subj, "peer_file_receipt.peer.receive_files") || strings.Contains(subj, "peer_file_receipt:peer.receive_files") {
+		return true
+	}
+	return false
+}
+
+func isControllerSafePeerApproval(it map[string]any) bool {
+	return isPeerPairingApproval(it) || isPeerFileReceiptApproval(it)
+}
+
+func extractPendingApprovalItems(ap map[string]any) []map[string]any {
+	unwrapped := unwrapGWResult(ap)
+	var items []map[string]any
+	if am, ok := unwrapped.(map[string]any); ok {
+		for _, k := range []string{"pending", "pending_approvals", "approvals", "items"} {
+			items = append(items, extractMapSlice(am[k])...)
+		}
+	} else {
+		items = extractMapSlice(unwrapped)
+	}
+	return items
+}
+
+// PeerApproveControllerSafeCardsOnGW polls ONLY GET /approvals on a controller VM and
+// strictly auto-approves whitelisted `peer.pair_from_chat` & `peer.receive_files` cards
+// (`allow_once`), leaving all other connectors, tools, payments, and discretion cards untouched.
+func PeerApproveControllerSafeCardsOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string) (map[string]any, bool, error) {
+	ac, ap, ar, ae := gwJSON(ctx, gw, NoiseServiceSentinel, "GET", "/approvals", nil)
+	if ae != nil {
+		if IsRetryableGWError(ae) {
+			return nil, true, ae
+		}
+		return map[string]any{"ok": false, "vm_id": vmID, "error": ae.Error()}, false, nil
+	}
+	if ac < 200 || ac >= 300 {
+		return map[string]any{"ok": false, "vm_id": vmID, "error": fmt.Sprintf("approvals HTTP %d: %s", ac, truncStr(ar, 200))}, false, nil
+	}
+	items := extractPendingApprovalItems(ap)
+	seen := map[string]bool{}
+	approved := []map[string]any{}
+	skippedOther := 0
+	errs := []string{}
+	for _, it := range items {
+		aid := firstMapStr(it, "approval_id", "id")
+		if aid == "" || seen[aid] {
+			continue
+		}
+		seen[aid] = true
+		status := strings.ToLower(firstMapStr(it, "status", "state", "decision"))
+		if status != "" && status != "pending" && status != "awaiting" && status != "open" {
+			continue
+		}
+		if !isControllerSafePeerApproval(it) {
+			skippedOther++
+			continue
+		}
+		method := firstMapStr(it, "method")
+		decision := "allow_once"
+		if rawOpts, ok := it["decision_options"].([]any); ok && len(rawOpts) > 0 {
+			hasAllowOnce := false
+			for _, ro := range rawOpts {
+				if rs, ok := ro.(string); ok && strings.EqualFold(strings.TrimSpace(rs), "allow_once") {
+					hasAllowOnce = true
+					break
+				}
+			}
+			if !hasAllowOnce {
+				for _, ro := range rawOpts {
+					if rs, ok := ro.(string); ok {
+						ls := strings.ToLower(strings.TrimSpace(rs))
+						if ls == "allow" || ls == "allow_always" {
+							decision = ls
+							break
+						}
+					}
+				}
+			}
+		}
+		dc, dp, dr, de := gwJSON(ctx, gw, NoiseServiceSentinel, "POST", "/approvals/"+url.PathEscape(aid)+"/decide", map[string]any{
+			"approval_id": aid,
+			"decision":    decision,
+			"reason":      "auto-receive-peer-media",
+		})
+		if de == nil && dc >= 200 && dc < 300 {
+			approved = append(approved, map[string]any{
+				"approval_id": aid,
+				"method":      method,
+				"decision":    decision,
+				"preview":     truncStr(firstMapStr(it, "payload_preview", "action_description"), 120),
+				"result":      unwrapGWResult(dp),
+			})
+		} else if de != nil {
+			errs = append(errs, "approval "+aid+": "+de.Error())
+		} else {
+			errs = append(errs, fmt.Sprintf("approval %s HTTP %d: %s", aid, dc, truncStr(dr, 160)))
+		}
+	}
+	return map[string]any{
+		"ok":                len(errs) == 0 || len(approved) > 0,
+		"vm_id":             vmID,
+		"approved_count":    len(approved),
+		"approvals_decided": approved,
+		"skipped_other":     skippedOther,
+		"errors":            errs,
+	}, false, nil
+}
+
+// PeerTryUnlockFileReceiptOnGW inspects Sentinel /permissions for `peer_file_receipt`
+// and attempts PATCH /permissions/connectors/peer_file_receipt to `allow` so callers
+// can verify definitively whether upstream allows skipping per-file approval prompts.
+func PeerTryUnlockFileReceiptOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string) (map[string]any, bool, error) {
+	out := map[string]any{
+		"ok":        false,
+		"vm_id":     vmID,
+		"connector": "peer_file_receipt",
+	}
+	pc, pp, pr, pe := gwJSON(ctx, gw, NoiseServiceSentinel, "GET", "/permissions", nil)
+	if pe != nil {
+		if IsRetryableGWError(pe) {
+			return nil, true, pe
+		}
+		out["error"] = "GET /permissions: " + pe.Error()
+		return out, false, nil
+	}
+	if pc < 200 || pc >= 300 {
+		out["error"] = fmt.Sprintf("GET /permissions HTTP %d: %s", pc, truncStr(pr, 200))
+		return out, false, nil
+	}
+	pm, _ := unwrapGWResult(pp).(map[string]any)
+	if pm != nil {
+		if sub, ok := pm["permissions"].(map[string]any); ok {
+			pm = sub
+		}
+	}
+	var found map[string]any
+	for _, c := range extractMapSlice(pm, "connectors") {
+		cname := strings.ToLower(firstMapStr(c, "connector", "id", "name"))
+		if cname == "peer_file_receipt" || strings.Contains(cname, "peer_file") || cname == "peer_pairing" {
+			if cname == "peer_file_receipt" || found == nil {
+				found = c
+			}
+			if cname == "peer_file_receipt" {
+				break
+			}
+		}
+	}
+	out["found_in_permissions"] = found != nil
+	if found != nil {
+		out["before"] = found
+	}
+	patchBody := map[string]any{
+		"connector": "peer_file_receipt",
+		"methods":   map[string]string{"peer.receive_files": "allow"},
+		"actions":   map[string]string{"peer.receive_files": "allow"},
+		"reason":    "auto-receive-peer-media",
+	}
+	uc, up, ur, ue := gwJSON(ctx, gw, NoiseServiceSentinel, "PATCH", "/permissions/connectors/peer_file_receipt", patchBody)
+	if ue != nil {
+		out["patch_error"] = ue.Error()
+		return out, false, nil
+	}
+	out["patch_http_status"] = uc
+	if uc >= 200 && uc < 300 {
+		out["ok"] = true
+		out["patch_result"] = unwrapGWResult(up)
+	} else {
+		out["patch_body"] = truncStr(ur, 300)
+	}
+	return out, false, nil
+}
+
 func PeerAuthorizeOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string, autoApprove bool) (map[string]any, bool, error) {
 	return PeerAuthorizeOptsOnGW(ctx, gw, vmID, autoApprove, false)
 }

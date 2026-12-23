@@ -112,6 +112,20 @@ func TestIsPeerPairingApproval(t *testing.T) {
 	if isPeerPairingApproval(discCard) {
 		t.Fatalf("discretion card must NOT match isPeerPairingApproval")
 	}
+	fileCard := map[string]any{
+		"host":           "peer_file_receipt",
+		"method":         "peer.receive_files",
+		"policy_subject": "connector.peer_file_receipt.peer.receive_files",
+	}
+	if !isPeerFileReceiptApproval(fileCard) || !isControllerSafePeerApproval(fileCard) {
+		t.Fatalf("expected peer.receive_files card to match controller safe whitelist")
+	}
+	if !isControllerSafePeerApproval(pairCard) {
+		t.Fatalf("expected peer.pair_from_chat card to match controller safe whitelist")
+	}
+	if isControllerSafePeerApproval(toolCard) || isControllerSafePeerApproval(discCard) {
+		t.Fatalf("unsafe card must NOT match controller safe whitelist")
+	}
 }
 
 func TestActivationExitIPCooldown(t *testing.T) {
