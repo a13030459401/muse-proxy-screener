@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/textproto"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -234,7 +236,44 @@ func FormatHistoryEvents(rawEvents []any) []map[string]any {
 
 func VMListSessionsOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string) (map[string]any, bool, error) {
 	hdrs := []NoiseHeader{{Name: "Accept", Value: "application/json"}}
-	code, _, body, reqErr := gw.DoHTTP(ctx, "GET", "/api/session/list", hdrs, nil)
+	var (
+		wg          sync.WaitGroup
+		code        int
+		body        []byte
+		reqErr      error
+		hasUnread   bool
+		unreadCount int
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		code, _, body, reqErr = gw.DoHTTP(ctx, "GET", "/api/session/list", hdrs, nil)
+	}()
+	go func() {
+		defer wg.Done()
+		if uCode, _, uBody, uErr := gw.DoHTTP(ctx, "GET", "/api/session/has-unread-threads", hdrs, nil); uErr == nil && uCode == 200 {
+			if up, ok := decodePeerJSONOrNil(uBody).(map[string]any); ok {
+				if ur, ok := up["result"].(map[string]any); ok {
+					hasUnread, _ = ur["has_unread_threads"].(bool)
+				}
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if cCode, _, cBody, cErr := gw.DoHTTP(ctx, "GET", "/api/chat/unread-count", hdrs, nil); cErr == nil && cCode == 200 {
+			if cp, ok := decodePeerJSONOrNil(cBody).(map[string]any); ok {
+				if cr, ok := cp["result"].(map[string]any); ok {
+					unreadCount = vmToInt(cr["unread_count"])
+					if unreadCount == 0 {
+						unreadCount = vmToInt(cr["count"])
+					}
+				}
+			}
+		}
+	}()
+	wg.Wait()
+
 	if reqErr != nil {
 		return nil, IsRetryableGWError(reqErr), reqErr
 	}
@@ -263,25 +302,6 @@ func VMListSessionsOnGW(ctx context.Context, gw *NoiseGatewayClient, vmID string
 			primary = m
 		} else {
 			side = append(side, m)
-		}
-	}
-	hasUnread := false
-	unreadCount := 0
-	if uCode, _, uBody, uErr := gw.DoHTTP(ctx, "GET", "/api/session/has-unread-threads", hdrs, nil); uErr == nil && uCode == 200 {
-		if up, ok := decodePeerJSONOrNil(uBody).(map[string]any); ok {
-			if ur, ok := up["result"].(map[string]any); ok {
-				hasUnread, _ = ur["has_unread_threads"].(bool)
-			}
-		}
-	}
-	if cCode, _, cBody, cErr := gw.DoHTTP(ctx, "GET", "/api/chat/unread-count", hdrs, nil); cErr == nil && cCode == 200 {
-		if cp, ok := decodePeerJSONOrNil(cBody).(map[string]any); ok {
-			if cr, ok := cp["result"].(map[string]any); ok {
-				unreadCount = vmToInt(cr["unread_count"])
-				if unreadCount == 0 {
-					unreadCount = vmToInt(cr["count"])
-				}
-			}
 		}
 	}
 	return map[string]any{
@@ -745,6 +765,42 @@ func VMFetchRawHistoryEvents(ctx context.Context, gw *NoiseGatewayClient, sessio
 	return out, nil
 }
 
+// VMSubscribeThreadWakeup opens POST /chat/subscribe on the Noise Daemon service and invokes
+// onWake whenever a non-empty push chunk arrives, letting callers wake up without tight polling.
+func VMSubscribeThreadWakeup(ctx context.Context, gw *NoiseGatewayClient, sessionID string, onHead func(status int), onWake func()) error {
+	if gw == nil {
+		return errors.New("gateway is nil")
+	}
+	payload := map[string]any{}
+	if strings.TrimSpace(sessionID) != "" {
+		payload["kind"] = "thread"
+		payload["session_id"] = strings.TrimSpace(sessionID)
+	}
+	subBody, _ := json.Marshal(payload)
+	subHdrs := []NoiseHeader{
+		{Name: "Accept", Value: "application/x-ndjson, text/event-stream, application/json"},
+		{Name: "Content-Type", Value: "application/json"},
+		{Name: "Accept-Encoding", Value: "identity"},
+	}
+	sc, _, err := gw.DoHTTPStreamWithHead(ctx, NoiseServiceDaemon, "POST", "/chat/subscribe", subHdrs, subBody, func(status int, _ []NoiseHeader) {
+		if onHead != nil {
+			onHead(status)
+		}
+	}, func(chunk []byte) error {
+		if onWake != nil && len(bytes.TrimSpace(chunk)) > 0 {
+			onWake()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if sc < 200 || sc >= 300 {
+		return fmt.Errorf("chat/subscribe HTTP %d", sc)
+	}
+	return nil
+}
+
 func VMAssistantEventsAfterUser(events []map[string]any, userMsgID string) []map[string]any {
 	userIdx := -1
 	for i, ev := range events {
@@ -1109,17 +1165,36 @@ func (e *Engine) OpenAccountVMSession(ctx context.Context, acc *store.AccountRec
 
 // PooledVMConn represents a reusable authenticated Noise VM session for one account.
 type PooledVMConn struct {
-	Key      string
-	Account  int64
-	Protocol string
-	Fallback bool
-	ProxyURI string
-	ExitIP   string
-	MC       *StefiMobileClient
-	VM       *VMInfo
-	GW       *NoiseGatewayClient
-	LastUsed time.Time
-	ReqMu    sync.Mutex
+	Key          string
+	Account      int64
+	Protocol     string
+	Fallback     bool
+	ProxyURI     string
+	ExitIP       string
+	MC           *StefiMobileClient
+	VM           *VMInfo
+	GW           *NoiseGatewayClient
+	LastUsed     time.Time
+	lastUsedUnix atomic.Int64
+	MCMu         sync.Mutex
+	ReqMu        sync.Mutex
+}
+
+func (c *PooledVMConn) Touch() {
+	if c == nil {
+		return
+	}
+	c.lastUsedUnix.Store(time.Now().UnixNano())
+}
+
+func (c *PooledVMConn) LastUsedTime() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	if ns := c.lastUsedUnix.Load(); ns > 0 {
+		return time.Unix(0, ns)
+	}
+	return c.LastUsed
 }
 
 func (c *PooledVMConn) Close() {
@@ -1134,12 +1209,20 @@ func (c *PooledVMConn) Close() {
 	}
 }
 
-// VMConnPool caches up to maxConns live Noise VM connections with idle TTL reaping.
+type vmDialCall struct {
+	done chan struct{}
+	conn *PooledVMConn
+	err  error
+}
+
+// VMConnPool caches up to maxConns live Noise VM connections with idle TTL reaping and per-key singleflight.
 type VMConnPool struct {
 	mu       sync.Mutex
 	conns    map[string]*PooledVMConn
+	inflight map[string]*vmDialCall
 	idleTTL  time.Duration
 	maxConns int
+	dialFn   func(ctx context.Context, eng *Engine, acc *store.AccountRecord, opts VMConnOptions) (*PooledVMConn, error)
 }
 
 func NewVMConnPool(idleTTL time.Duration, maxConns int) *VMConnPool {
@@ -1151,6 +1234,7 @@ func NewVMConnPool(idleTTL time.Duration, maxConns int) *VMConnPool {
 	}
 	return &VMConnPool{
 		conns:    map[string]*PooledVMConn{},
+		inflight: map[string]*vmDialCall{},
 		idleTTL:  idleTTL,
 		maxConns: maxConns,
 	}
@@ -1176,7 +1260,7 @@ func (p *VMConnPool) ReapIdle() {
 	var stale []*PooledVMConn
 	p.mu.Lock()
 	for k, c := range p.conns {
-		if now.Sub(c.LastUsed) > p.idleTTL {
+		if now.Sub(c.LastUsedTime()) > p.idleTTL {
 			stale = append(stale, c)
 			delete(p.conns, k)
 		}
@@ -1185,6 +1269,31 @@ func (p *VMConnPool) ReapIdle() {
 	for _, c := range stale {
 		c.Close()
 	}
+}
+
+// GetExisting returns a live cached connection without dialing, dropping closed gateways if found.
+func (p *VMConnPool) GetExisting(accID int64, proto string, allowFallback bool) *PooledVMConn {
+	if p == nil {
+		return nil
+	}
+	key := vmPoolKey(accID, proto, allowFallback)
+	var stale *PooledVMConn
+	p.mu.Lock()
+	c, ok := p.conns[key]
+	if ok && c != nil {
+		if c.GW != nil && c.GW.IsClosed() {
+			stale = c
+			delete(p.conns, key)
+			c = nil
+		} else {
+			c.Touch()
+		}
+	}
+	p.mu.Unlock()
+	if stale != nil {
+		stale.Close()
+	}
+	return c
 }
 
 func (p *VMConnPool) EvictAccount(accID int64) {
@@ -1244,59 +1353,161 @@ func (p *VMConnPool) GetOrOpen(ctx context.Context, eng *Engine, acc *store.Acco
 		proto = ClientModeWindows
 	}
 	key := vmPoolKey(acc.ID, proto, opts.AllowFallbackProxy)
-	if !forceNew {
+
+	for attempt := 0; attempt < 2; attempt++ {
+		var (
+			stale     *PooledVMConn
+			waitCall  *vmDialCall
+			leadCall  *vmDialCall
+			dialFnRef func(ctx context.Context, eng *Engine, acc *store.AccountRecord, opts VMConnOptions) (*PooledVMConn, error)
+		)
 		p.mu.Lock()
-		if c, ok := p.conns[key]; ok && c != nil {
-			c.LastUsed = time.Now()
-			p.mu.Unlock()
-			return c, nil
+		if p.inflight == nil {
+			p.inflight = map[string]*vmDialCall{}
 		}
-		p.mu.Unlock()
-	} else {
-		p.EvictKey(key)
-	}
-	mc, vmInfo, gw, uri, exitIP, err := eng.OpenAccountVMSession(ctx, acc, opts)
-	if err != nil {
-		return nil, err
-	}
-	conn := &PooledVMConn{
-		Key:      key,
-		Account:  acc.ID,
-		Protocol: proto,
-		Fallback: opts.AllowFallbackProxy,
-		ProxyURI: uri,
-		ExitIP:   exitIP,
-		MC:       mc,
-		VM:       vmInfo,
-		GW:       gw,
-		LastUsed: time.Now(),
-	}
-	var evicted []*PooledVMConn
-	p.mu.Lock()
-	if prev, ok := p.conns[key]; ok && prev != nil {
-		evicted = append(evicted, prev)
-	}
-	for len(p.conns) >= p.maxConns {
-		oldestKey := ""
-		var oldestTime time.Time
-		for k, c := range p.conns {
-			if oldestKey == "" || c.LastUsed.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = c.LastUsed
+		if !forceNew {
+			if c, ok := p.conns[key]; ok && c != nil {
+				if c.GW != nil && c.GW.IsClosed() {
+					stale = c
+					delete(p.conns, key)
+				} else {
+					c.Touch()
+					p.mu.Unlock()
+					return c, nil
+				}
+			}
+			if call, ok := p.inflight[key]; ok {
+				waitCall = call
+				p.mu.Unlock()
+			} else {
+				leadCall = &vmDialCall{done: make(chan struct{})}
+				p.inflight[key] = leadCall
+				dialFnRef = p.dialFn
+				p.mu.Unlock()
+			}
+		} else {
+			if prev, ok := p.conns[key]; ok && prev != nil {
+				stale = prev
+				delete(p.conns, key)
+			}
+			leadCall = &vmDialCall{done: make(chan struct{})}
+			p.inflight[key] = leadCall
+			dialFnRef = p.dialFn
+			p.mu.Unlock()
+		}
+
+		if stale != nil {
+			stale.Close()
+		}
+		if waitCall != nil {
+			select {
+			case <-waitCall.done:
+				if waitCall.err == nil && waitCall.conn != nil {
+					waitCall.conn.Touch()
+					return waitCall.conn, nil
+				}
+				if waitCall.err != nil && errors.Is(waitCall.err, context.Canceled) && ctx.Err() == nil && attempt == 0 {
+					continue
+				}
+				return nil, waitCall.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 		}
-		if oldestKey == "" {
-			break
-		}
-		evicted = append(evicted, p.conns[oldestKey])
-		delete(p.conns, oldestKey)
+
+		var (
+			conn *PooledVMConn
+			err  error
+		)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("vm dial panic: %v", r)
+				}
+				var evicted []*PooledVMConn
+				p.mu.Lock()
+				if cur, ok := p.inflight[key]; ok && cur == leadCall {
+					delete(p.inflight, key)
+				}
+				if err == nil && conn != nil {
+					if prev, ok := p.conns[key]; ok && prev != nil && prev != conn {
+						evicted = append(evicted, prev)
+					} else if !ok {
+						for len(p.conns) >= p.maxConns {
+							oldestKey := ""
+							var oldestTime time.Time
+							for k, c := range p.conns {
+								t := c.LastUsedTime()
+								if oldestKey == "" || t.Before(oldestTime) {
+									oldestKey = k
+									oldestTime = t
+								}
+							}
+							if oldestKey == "" {
+								break
+							}
+							evicted = append(evicted, p.conns[oldestKey])
+							delete(p.conns, oldestKey)
+						}
+					}
+					p.conns[key] = conn
+				}
+				leadCall.conn = conn
+				leadCall.err = err
+				close(leadCall.done)
+				p.mu.Unlock()
+				for _, c := range evicted {
+					c.Close()
+				}
+			}()
+
+			if dialFnRef != nil {
+				conn, err = dialFnRef(ctx, eng, acc, opts)
+				if err == nil && conn != nil {
+					if conn.Key == "" {
+						conn.Key = key
+					}
+					if conn.Account == 0 {
+						conn.Account = acc.ID
+					}
+					if conn.Protocol == "" {
+						conn.Protocol = proto
+					}
+					if conn.LastUsed.IsZero() {
+						conn.LastUsed = time.Now()
+					}
+					conn.Touch()
+				}
+				return
+			}
+			mc, vmInfo, gw, uri, exitIP, openErr := eng.OpenAccountVMSession(ctx, acc, opts)
+			if openErr != nil {
+				err = openErr
+				return
+			}
+			// Detach the pooled mobile client from the opening request's context so subsequent
+			// callers reusing c.MC (e.g. /api/vm/quota) don't fail with context.Canceled.
+			if mc != nil {
+				mc.SetContext(context.Background())
+			}
+			now := time.Now()
+			conn = &PooledVMConn{
+				Key:      key,
+				Account:  acc.ID,
+				Protocol: proto,
+				Fallback: opts.AllowFallbackProxy,
+				ProxyURI: uri,
+				ExitIP:   exitIP,
+				MC:       mc,
+				VM:       vmInfo,
+				GW:       gw,
+				LastUsed: now,
+			}
+			conn.Touch()
+		}()
+		return conn, err
 	}
-	p.conns[key] = conn
-	p.mu.Unlock()
-	for _, c := range evicted {
-		c.Close()
-	}
-	return conn, nil
+	return nil, context.Canceled
 }
 
 // DoWithReconnect runs fn against a pooled VM connection, reconnecting once if the gateway drops.
@@ -1306,7 +1517,7 @@ func (p *VMConnPool) DoWithReconnect(ctx context.Context, eng *Engine, acc *stor
 		return nil, err
 	}
 	c.ReqMu.Lock()
-	c.LastUsed = time.Now()
+	c.Touch()
 	vmID := ""
 	if c.VM != nil {
 		vmID = c.VM.VMID
@@ -1325,7 +1536,7 @@ func (p *VMConnPool) DoWithReconnect(ctx context.Context, eng *Engine, acc *stor
 		return nil, err2
 	}
 	c2.ReqMu.Lock()
-	c2.LastUsed = time.Now()
+	c2.Touch()
 	out2, _, fnErr2 := fn(c2)
 	c2.ReqMu.Unlock()
 	if fnErr2 != nil && out2 == nil {
