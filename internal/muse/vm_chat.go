@@ -1013,6 +1013,32 @@ func (e *Engine) OpenAccountMobileClient(ctx context.Context, acc *store.Account
 	return nil, origSess, "", "", lastErr
 }
 
+func isTransientNoiseWSStatusError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	if !strings.Contains(low, "websocket dial") {
+		return false
+	}
+	return strings.Contains(low, "http 502") || strings.Contains(low, "http 503") || strings.Contains(low, "http 504")
+}
+
+func buildVMNoiseDialOpts(mc *StefiMobileClient, vmInfo *VMInfo, uri string) NoiseDialOptions {
+	dialOpts := BuildNoiseDialOptions(mc, vmInfo, uri)
+	if strings.EqualFold(mc.Platform, ClientModeWindows) {
+		if dialOpts.AppID == "" {
+			dialOpts.AppID = GatewayNodeAppID
+		}
+		if dialOpts.AppVersion == "" {
+			dialOpts.AppVersion = WindowsBuildVersion
+		}
+		dialOpts.OmitSubprotocol = true
+		dialOpts.OmitUserAgent = true
+	}
+	return dialOpts
+}
+
 // OpenAccountVMSession opens an authenticated mobile client + Noise VM gateway using ephemeral Windows mode by default.
 func (e *Engine) OpenAccountVMSession(ctx context.Context, acc *store.AccountRecord, opts VMConnOptions) (*StefiMobileClient, *VMInfo, *NoiseGatewayClient, string, string, error) {
 	mc, origSess, uri, exitIP, err := e.OpenAccountMobileClient(ctx, acc, opts)
@@ -1037,18 +1063,43 @@ func (e *Engine) OpenAccountVMSession(ctx context.Context, acc *store.AccountRec
 	if refreshed || (vmInfo.VMID != "" && strings.TrimSpace(acc.VMID) == "") {
 		e.mergeRefreshedTokensToAccount(acc, origSess, mc, vmInfo.VMID)
 	}
-	dialOpts := BuildNoiseDialOptions(mc, vmInfo, uri)
-	if strings.EqualFold(mc.Platform, ClientModeWindows) {
-		if dialOpts.AppID == "" {
-			dialOpts.AppID = GatewayNodeAppID
+	var gw *NoiseGatewayClient
+	var gwErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			// Cold SUSPENDED VMs can return HTTP 502 on Noise ingress right after wake; wait and refresh VM info.
+			wait := time.Duration(attempt) * 4 * time.Second
+			select {
+			case <-ctx.Done():
+				mc.Close()
+				return nil, nil, nil, uri, exitIP, ctx.Err()
+			case <-time.After(wait):
+			}
+			if vms2, err2 := mc.FetchVMs(); err2 == nil {
+				if inf2 := extractVMInfoFromList(vms2); inf2 != nil && inf2.WSURL != "" && inf2.AuthToken != "" {
+					if inf2.NotaryToken == "" {
+						inf2.NotaryToken = vmInfo.NotaryToken
+					}
+					if inf2.NotaryTokenExpTS == 0 {
+						inf2.NotaryTokenExpTS = vmInfo.NotaryTokenExpTS
+					}
+					vmInfo = inf2
+				}
+			}
 		}
-		if dialOpts.AppVersion == "" {
-			dialOpts.AppVersion = WindowsBuildVersion
+		dialOpts := buildVMNoiseDialOpts(mc, vmInfo, uri)
+		gw, gwErr = DialNoiseGatewayWithOptions(ctx, dialOpts)
+		if gwErr == nil || !isTransientNoiseWSStatusError(gwErr) {
+			break
 		}
-		dialOpts.OmitSubprotocol = true
-		dialOpts.OmitUserAgent = true
+		// On first HTTP 502/503/504, probe checkpoint/status (~1s) before sleeping/retrying dead VMs.
+		if attempt == 0 {
+			if cpDeadErr := probeCheckpointDeadFast(mc); cpDeadErr != nil {
+				gwErr = fmt.Errorf("%w (%v)", cpDeadErr, gwErr)
+				break
+			}
+		}
 	}
-	gw, gwErr := DialNoiseGatewayWithOptions(ctx, dialOpts)
 	if gwErr != nil {
 		mc.Close()
 		return nil, nil, nil, uri, exitIP, gwErr

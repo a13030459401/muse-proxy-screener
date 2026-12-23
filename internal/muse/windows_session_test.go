@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -679,5 +680,115 @@ func TestWindowsOptimizationsUANormalizationHeaderOrderFastWakeAndOIDCUA(t *test
 	defWeb.applyChromeHeaders(dReq, nil)
 	if dReq.Header.Get("user-agent") != Chrome131UA || dReq.Header.Get("sec-ch-ua-platform") != `"macOS"` {
 		t.Fatalf("default Chrome131 headers altered: ua=%q plat=%q", dReq.Header.Get("user-agent"), dReq.Header.Get("sec-ch-ua-platform"))
+	}
+}
+
+func TestNoise502HelpersAndWake409Polling(t *testing.T) {
+	htmlBody := []byte("<!DOCTYPE html><html><head><title>Facebook | Error</title></head><body>boom</body></html>")
+	if got := summarizeNoiseHTTPErrorBody(htmlBody); got != "HTML: Facebook | Error" {
+		t.Fatalf("summarizeNoiseHTTPErrorBody(html) = %q, want %q", got, "HTML: Facebook | Error")
+	}
+	if got := summarizeNoiseHTTPErrorBody([]byte("<html><body>no title</body></html>")); got != "HTML error page" {
+		t.Fatalf("summarizeNoiseHTTPErrorBody(html no title) = %q", got)
+	}
+	plain := strings.Repeat("a", 200)
+	if got := summarizeNoiseHTTPErrorBody([]byte(plain)); len(got) != 163 || !strings.HasSuffix(got, "...") {
+		t.Fatalf("summarizeNoiseHTTPErrorBody(long) unexpected len=%d %q", len(got), got)
+	}
+
+	if !isTransientNoiseWSStatusError(errors.New("websocket dial wss://hatch.metaaivm.com/v1/noise failed (HTTP 502 \"HTML: Facebook | Error\")")) {
+		t.Fatal("expected HTTP 502 websocket dial error to be transient")
+	}
+	if !isTransientNoiseWSStatusError(errors.New("websocket dial wss://hatch.metaaivm.com/v1/noise failed (HTTP 503)")) {
+		t.Fatal("expected HTTP 503 websocket dial error to be transient")
+	}
+	if isTransientNoiseWSStatusError(errors.New("websocket dial wss://hatch.metaaivm.com/v1/noise failed (HTTP 403)")) {
+		t.Fatal("HTTP 403 should not be treated as transient 5xx")
+	}
+	if isTransientNoiseWSStatusError(errors.New("dial ovpn 1.2.3.4:443: i/o timeout")) {
+		t.Fatal("dial ovpn should not be treated as transient WS 5xx")
+	}
+
+	// Windows vm/wake 409 must NOT take the 2s fast-path; it must poll FetchVMs until RUNNING.
+	wakeCalls := 0
+	fetchCalls := 0
+	winMC := &StefiMobileClient{
+		Platform:    ClientModeWindows,
+		AccessToken: "tok",
+		doHTTPFn: func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) {
+			switch step {
+			case "vm/wake":
+				wakeCalls++
+				return &rawResp{StatusCode: 409, Body: []byte(`{}`)}, nil
+			case "fetch_vms":
+				fetchCalls++
+				state := "STARTING"
+				if fetchCalls >= 2 {
+					state = "RUNNING"
+				}
+				return &rawResp{
+					StatusCode: 200,
+					Body:       []byte(`{"vm_list":[{"vm_id":"vm-409","vm_state":"` + state + `","vm_ws_url":"wss://vm-409.metaaivm.com/","vm_auth_token":"tok-409"}]}`),
+				}, nil
+			default:
+				return &rawResp{StatusCode: 200, Body: []byte(`{}`)}, nil
+			}
+		},
+	}
+	preVMs := map[string]any{
+		"vm_list": []any{
+			map[string]any{
+				"vm_id":            "vm-409",
+				"vm_state":         "SUSPENDED",
+				"vm_ws_url":        "wss://vm-409.metaaivm.com/",
+				"vm_auth_token":    "tok-409",
+				"vm_notary_tokens": map[string]any{"/v1/noise": "nt-409"},
+			},
+		},
+	}
+	info, err := ResolveAndWakeVMWithCached(context.Background(), winMC, preVMs)
+	if err != nil || info == nil || !strings.EqualFold(info.VMState, "RUNNING") {
+		t.Fatalf("expected RUNNING VM after 409 polling, got info=%+v err=%v", info, err)
+	}
+	if wakeCalls != 1 || fetchCalls < 2 {
+		t.Fatalf("expected wakeCalls=1 and fetchCalls>=2 on 409, got wake=%d fetch=%d", wakeCalls, fetchCalls)
+	}
+
+	// Windows vm/wake 409 + checkpointRequired must fast-fail in 0 FetchVMs retries.
+	cpFetchCalls := 0
+	cpCalls := 0
+	deadMC := &StefiMobileClient{
+		Platform:    ClientModeWindows,
+		AccessToken: "tok",
+		doHTTPFn: func(method, targetURL, step string, auth, jsonBody bool, body []byte) (*rawResp, error) {
+			switch step {
+			case "vm/wake":
+				return &rawResp{StatusCode: 409, Body: []byte(`{}`)}, nil
+			case "checkpoint/status":
+				cpCalls++
+				return &rawResp{StatusCode: 403, Body: []byte(`{"error":{"type":"checkpointRequired","message":"security checkpoint"}}`)}, nil
+			case "fetch_vms":
+				cpFetchCalls++
+				return &rawResp{StatusCode: 200, Body: []byte(`{"vm_list":[{"vm_id":"vm-dead","vm_state":"SUSPENDED"}]}`)}, nil
+			default:
+				return &rawResp{StatusCode: 200, Body: []byte(`{}`)}, nil
+			}
+		},
+	}
+	deadPreVMs := map[string]any{
+		"vm_list": []any{
+			map[string]any{
+				"vm_id":         "vm-dead",
+				"vm_state":      "SUSPENDED",
+				"vm_ws_url":     "wss://vm-dead.metaaivm.com/",
+				"vm_auth_token": "tok-dead",
+			},
+		},
+	}
+	if _, dErr := ResolveAndWakeVMWithCached(context.Background(), deadMC, deadPreVMs); dErr == nil || !strings.Contains(dErr.Error(), "checkpointRequired") {
+		t.Fatalf("expected fast checkpointRequired failure on 409, got %v", dErr)
+	}
+	if cpCalls != 1 || cpFetchCalls != 0 {
+		t.Fatalf("expected cpCalls=1 and cpFetchCalls=0, got cp=%d fetch=%d", cpCalls, cpFetchCalls)
 	}
 }

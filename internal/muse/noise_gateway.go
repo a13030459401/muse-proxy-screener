@@ -1090,6 +1090,42 @@ func ResolveAndWakeVM(ctx context.Context, mc *StefiMobileClient) (*VMInfo, erro
 	return ResolveAndWakeVMWithCached(ctx, mc, nil)
 }
 
+// probeCheckpointDeadFast queries /hatch/checkpoint/status once and returns an explicit
+// checkpointRequired error when the account is already blocked/dead on Meta's control plane.
+// Transient/network errors return nil so normal polling/retry can proceed.
+func probeCheckpointDeadFast(mc *StefiMobileClient) error {
+	if mc == nil {
+		return nil
+	}
+	cpMap, cpErr := mc.CheckpointStatus()
+	if cpErr != nil {
+		if me, ok := cpErr.(*MuseError); ok {
+			if IsDeadAgeError(me.ErrorType) || IsDeadAgeError(me.Message) {
+				return fmt.Errorf("checkpointRequired: age_verification (%s)", strings.TrimSpace(me.Message))
+			}
+			if me.StatusCode == 403 || IsDeadCheckpointError(me.ErrorType) || IsDeadCheckpointError(me.Message) {
+				msg := strings.TrimSpace(me.Message)
+				if msg == "" {
+					msg = strings.TrimSpace(me.ErrorType)
+				}
+				return fmt.Errorf("checkpointRequired: %s", msg)
+			}
+		}
+		return nil
+	}
+	if len(cpMap) > 0 {
+		if cpHit, cpNote := IsCheckpointed(cpMap); cpHit {
+			return fmt.Errorf("checkpointRequired: %s", strings.TrimSpace(cpNote))
+		}
+		if chk, rsn, ageReq := detectMobileDeadSignals(cpMap, nil, nil); ageReq {
+			return fmt.Errorf("checkpointRequired: age_verification (%s)", strings.TrimSpace(rsn))
+		} else if chk == "checkpointRequired" {
+			return fmt.Errorf("checkpointRequired: %s", strings.TrimSpace(rsn))
+		}
+	}
+	return nil
+}
+
 // ResolveAndWakeVMWithCached reuses an already fetched /fetch_vms payload when supplied,
 // avoiding duplicate FetchVMs roundtrips during returning-client Node keepalive.
 func ResolveAndWakeVMWithCached(ctx context.Context, mc *StefiMobileClient, preVMs map[string]any) (*VMInfo, error) {
@@ -1109,10 +1145,23 @@ func ResolveAndWakeVMWithCached(ctx context.Context, mc *StefiMobileClient, preV
 		return nil, errors.New("fetch_vms returned no vm_id")
 	}
 	if !strings.EqualFold(info.VMState, "RUNNING") {
-		if _, wErr := mc.WakeVM(info.VMID); wErr != nil {
-			return nil, fmt.Errorf("vm/wake %s: %w", info.VMID, wErr)
+		stUp := strings.ToUpper(strings.TrimSpace(info.VMState))
+		alreadyStarting := stUp == "STARTING" || stUp == "WAKING" || stUp == "PROVISIONING" || stUp == "RESUMING"
+		wakeGot409 := false
+		if !alreadyStarting {
+			if _, wErr := mc.WakeVM(info.VMID); wErr != nil {
+				// HTTP 409 means the VM is already waking/transitioning — poll FetchVMs until RUNNING instead of aborting or fast-returning.
+				if !strings.Contains(wErr.Error(), "409") {
+					return nil, fmt.Errorf("vm/wake %s: %w", info.VMID, wErr)
+				}
+				wakeGot409 = true
+				// Fast-fail immediately if the account is already in checkpointRequired instead of polling 40s.
+				if cpDeadErr := probeCheckpointDeadFast(mc); cpDeadErr != nil {
+					return nil, fmt.Errorf("vm/wake %s: %w", info.VMID, cpDeadErr)
+				}
+			}
 		}
-		if strings.EqualFold(mc.Platform, ClientModeWindows) && info.WSURL != "" && info.AuthToken != "" && info.NotaryToken != "" {
+		if !alreadyStarting && !wakeGot409 && strings.EqualFold(mc.Platform, ClientModeWindows) && info.WSURL != "" && info.AuthToken != "" && info.NotaryToken != "" {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -1373,6 +1422,37 @@ func DialNoiseGateway(ctx context.Context, vmWSURL, vmAuthToken, userAgent, prox
 	})
 }
 
+func summarizeNoiseHTTPErrorBody(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.Contains(low, "<!doctype html") || strings.Contains(low, "<html") {
+		if ti := strings.Index(low, "<title"); ti >= 0 {
+			rest := s[ti:]
+			if gt := strings.IndexByte(rest, '>'); gt >= 0 {
+				rest = rest[gt+1:]
+				if et := strings.Index(strings.ToLower(rest), "</title>"); et >= 0 {
+					title := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(rest[:et], "\n", " "), "\r", " "))
+					if title != "" {
+						if len(title) > 80 {
+							title = title[:80]
+						}
+						return "HTML: " + title
+					}
+				}
+			}
+		}
+		return "HTML error page"
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
+}
+
 func DialNoiseGatewayWithOptions(ctx context.Context, opts NoiseDialOptions) (*NoiseGatewayClient, error) {
 	targetURL, host, err := buildNoiseWSSURLWithOptions(opts)
 	if err != nil {
@@ -1412,9 +1492,12 @@ func DialNoiseGatewayWithOptions(ctx context.Context, opts NoiseDialOptions) (*N
 	if err != nil {
 		closeProxy()
 		if resp != nil {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("websocket dial %s failed (HTTP %d %q): %w", safeTargetURL, resp.StatusCode, strings.TrimSpace(string(b)), err)
+			if sum := summarizeNoiseHTTPErrorBody(b); sum != "" {
+				return nil, fmt.Errorf("websocket dial %s failed (HTTP %d %q): %w", safeTargetURL, resp.StatusCode, sum, err)
+			}
+			return nil, fmt.Errorf("websocket dial %s failed (HTTP %d): %w", safeTargetURL, resp.StatusCode, err)
 		}
 		return nil, fmt.Errorf("websocket dial %s failed: %w", safeTargetURL, err)
 	}
