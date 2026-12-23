@@ -460,12 +460,12 @@ func Open(driver, dsn string) (*Store, error) {
 	if driver == "sqlite" {
 		db.SetMaxOpenConns(1)
 	} else {
-		maxOpen := 12
+		maxOpen := 20
 		if envMax, err := strconv.Atoi(strings.TrimSpace(os.Getenv("MUSE_DB_MAX_OPEN"))); err == nil && envMax > 0 && envMax <= 64 {
 			maxOpen = envMax
 		}
 		db.SetMaxOpenConns(maxOpen)
-		db.SetMaxIdleConns(4)
+		db.SetMaxIdleConns(8)
 		db.SetConnMaxIdleTime(60 * time.Second)
 		db.SetConnMaxLifetime(3 * time.Minute)
 	}
@@ -2371,11 +2371,48 @@ func (s *Store) MoveProxyToUnusable(id int64, errStr string) bool {
 			return true
 		}
 	}
-	// If protected (activation_only / blacklisted), only record fail_count & error without touching tier
-	_, _ = s.DB.Exec("UPDATE muse_proxies SET fail_count = fail_count + 1, last_error = ?, updated_at = ? WHERE id = ?",
-		msg, now, id)
+	// If protected (activation_only / blacklisted), preserve lock/tier while recording fail_count and 31m cycle cooldown
+	_, _ = s.DB.Exec("UPDATE muse_proxies SET fail_count = fail_count + 1, last_reg_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+		now, msg, now, id)
 	s.InvalidateSummaryCache()
 	return false
+}
+
+// RecordProxyDriftOrGuardBlock persists cooldown/failure state when a runtime pool guard rejects a proxy.
+// If a non-locked proxy drifted onto a blacklisted/age_verification exit IP, its exit_ip and blocked tier
+// are persisted immediately so subsequent tasks do not re-dial it. Locked activation_only nodes keep their lock.
+func (s *Store) RecordProxyDriftOrGuardBlock(proxyID int64, driftedExitIP, errMsg string) {
+	if proxyID <= 0 {
+		return
+	}
+	now := s.nowStr()
+	msg := truncateRunes(strings.TrimSpace(errMsg), 250)
+	drifted := strings.TrimSpace(driftedExitIP)
+	if drifted != "" && strings.Contains(errMsg, "黑名单/触发年龄验证 IP 运行时拦截") {
+		targetTier := ""
+		if s.GetAgeVerificationIPSet()[drifted] {
+			targetTier = TierAgeVerification
+		} else if s.GetBlacklistedIPSet()[drifted] {
+			targetTier = TierBlacklisted
+		}
+		if targetTier != "" {
+			res, err := s.DB.Exec(
+				`UPDATE muse_proxies SET exit_ip = ?, tier = ?, fail_count = fail_count + 1, last_reg_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND locked_activation = 0 AND tier <> ?`,
+				drifted, targetTier, now, msg, now, proxyID, TierActivationOnly,
+			)
+			if err == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					s.InvalidateSummaryCache()
+					return
+				}
+			}
+		}
+	}
+	_, _ = s.DB.Exec(
+		`UPDATE muse_proxies SET fail_count = fail_count + 1, last_reg_at = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+		now, msg, now, proxyID,
+	)
+	s.InvalidateSummaryCache()
 }
 
 // ---------- Accounts (5-State Classification) ----------

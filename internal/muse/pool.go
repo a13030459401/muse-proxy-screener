@@ -1,6 +1,7 @@
 package muse
 
 import (
+	"net/url"
 	"strings"
 	"sync"
 
@@ -230,6 +231,74 @@ func (p *DynamicProxyPool) EvictExitIP(exitIP string) []EvictedProxy {
 		p.rrIdx = 0
 	}
 	return candidates
+}
+
+// ProxyEndpointKey normalizes a proxy URI down to "<scheme>://<host>:<port>" (stripping credentials/path/query).
+// Returns "" for empty, "direct", or placeholder "ip://" entries.
+func ProxyEndpointKey(rawURI string) string {
+	s := strings.TrimSpace(rawURI)
+	if s == "" || strings.EqualFold(s, "direct") {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	sch := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch sch {
+	case "", "ip":
+		return ""
+	case "openvpn":
+		sch = "ovpn"
+	case "socks5h":
+		sch = "socks5"
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	if host == "" {
+		return ""
+	}
+	return sch + "://" + host
+}
+
+// EvictEndpoint removes every proxy sharing the same normalized scheme://host:port endpoint
+// (even if that empties the pool), preventing duplicate DDNS rows from re-dialing the same server.
+func (p *DynamicProxyPool) EvictEndpoint(rawURI string) []EvictedProxy {
+	target := ProxyEndpointKey(rawURI)
+	if target == "" {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	kept := make([]store.ProxyRecord, 0, len(p.proxies))
+	var evicted []EvictedProxy
+	removedBeforeRR := 0
+	for i, rec := range p.proxies {
+		if ProxyEndpointKey(rec.URI) == target {
+			if !p.evicted[rec.ID] {
+				p.evicted[rec.ID] = true
+				evicted = append(evicted, EvictedProxy{Proxy: rec, ExitIP: strings.TrimSpace(rec.ExitIP)})
+			}
+			if i < p.rrIdx {
+				removedBeforeRR++
+			}
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	if len(evicted) == 0 {
+		return nil
+	}
+	p.proxies = kept
+	p.rrIdx -= removedBeforeRR
+	if p.rrIdx < 0 {
+		p.rrIdx = 0
+	}
+	if len(p.proxies) > 0 {
+		p.rrIdx %= len(p.proxies)
+	} else {
+		p.rrIdx = 0
+	}
+	return evicted
 }
 
 func (p *DynamicProxyPool) Len() int {

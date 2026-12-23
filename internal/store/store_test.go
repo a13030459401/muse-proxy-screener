@@ -739,3 +739,52 @@ func TestIPSetCacheCloneAndInvalidation(t *testing.T) {
 		t.Fatal("expected DeleteProxy to invalidate blacklist cache immediately")
 	}
 }
+
+func TestZombieCooldownAndDDNSDriftRecord(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "drift.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// 1. MoveProxyToUnusable on locked activation_only proxy keeps lock/tier AND stamps last_reg_at cooldown
+	_, _ = st.UpsertProxies([]ProxyRecord{
+		{URI: "sstp://vpn:vpn@act-zombie.opengw.net:995", Protocol: "sstp", ExitIP: "198.51.100.10", Tier: TierActivationOnly, LockedActivation: true},
+	}, true)
+	actRows, _ := st.FindProxiesByExitIP("198.51.100.10")
+	if len(actRows) != 1 {
+		t.Fatalf("expected 1 activation row, got %d", len(actRows))
+	}
+	if moved := st.MoveProxyToUnusable(actRows[0].ID, "dial timeout"); moved {
+		t.Fatal("locked activation_only proxy must NOT move to unusable")
+	}
+	actAfter, _ := st.GetProxyByID(actRows[0].ID)
+	if actAfter.Tier != TierActivationOnly || !actAfter.LockedActivation || actAfter.FailCount != 1 {
+		t.Fatalf("unexpected locked proxy after MoveProxyToUnusable: %+v", actAfter)
+	}
+	if ready, _ := ProxyCycleReady(*actAfter, 31, time.Now()); ready {
+		t.Fatalf("expected dial-failing locked proxy to enter 31m cooldown, last_reg_at=%q", actAfter.LastRegAt)
+	}
+
+	// 2. RecordProxyDriftOrGuardBlock isolates non-locked DDNS row drifted onto blacklisted IP
+	_, _ = st.RecordDeadIP("203.0.113.55", "socks5://bad:1080", "seed_black")
+	_, _ = st.UpsertProxies([]ProxyRecord{
+		{URI: "sstp://vpn:vpn@ddns-drift.opengw.net:1522", Protocol: "sstp", ExitIP: "198.51.100.20", Tier: TierWaitlistOnly},
+	}, true)
+	wlRows, _ := st.FindProxiesByExitIP("198.51.100.20")
+	if len(wlRows) != 1 {
+		t.Fatalf("expected 1 waitlist row, got %d", len(wlRows))
+	}
+	st.RecordProxyDriftOrGuardBlock(wlRows[0].ID, "203.0.113.55", "黑名单/触发年龄验证 IP 运行时拦截：当前出口 IP 203.0.113.55 曾触发死号或年龄验证，已中止注册")
+	wlAfter, _ := st.GetProxyByID(wlRows[0].ID)
+	if wlAfter.ExitIP != "203.0.113.55" || wlAfter.Tier != TierBlacklisted || wlAfter.LastRegAt == "" {
+		t.Fatalf("expected drifted DDNS row isolated with new exit_ip, got %+v", wlAfter)
+	}
+
+	// 3. Locked activation_only row drifted onto blacklisted IP keeps its lock and only gets cooldown + fail_count
+	st.RecordProxyDriftOrGuardBlock(actRows[0].ID, "203.0.113.55", "黑名单/触发年龄验证 IP 运行时拦截：当前出口 IP 203.0.113.55 曾触发死号或年龄验证，已中止注册")
+	actDrift, _ := st.GetProxyByID(actRows[0].ID)
+	if actDrift.Tier != TierActivationOnly || !actDrift.LockedActivation || actDrift.FailCount != 2 {
+		t.Fatalf("expected locked activation proxy to retain lock on drift, got %+v", actDrift)
+	}
+}

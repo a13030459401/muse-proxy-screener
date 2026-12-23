@@ -145,3 +145,32 @@ func TestActivationProxyLeaseAndCooldownCoalesce(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func TestProxyEndpointKeyAndEvictEndpoint(t *testing.T) {
+	if got := ProxyEndpointKey("openvpn://user:pass@VPN1.OpenGW.net:1522?foo=1"); got != "ovpn://vpn1.opengw.net:1522" {
+		t.Fatalf("unexpected openvpn endpoint key: %q", got)
+	}
+	if got := ProxyEndpointKey("socks5h://u:p@Host.Example:1080"); got != "socks5://host.example:1080" {
+		t.Fatalf("unexpected socks5h endpoint key: %q", got)
+	}
+	if got := ProxyEndpointKey("ip://1.2.3.4"); got != "" {
+		t.Fatalf("expected empty key for ip:// placeholder, got %q", got)
+	}
+	if got := ProxyEndpointKey("direct"); got != "" {
+		t.Fatalf("expected empty key for direct, got %q", got)
+	}
+
+	pool := NewDynamicProxyPool([]store.ProxyRecord{
+		{ID: 1, URI: "sstp://u1:p1@vpn291007099.opengw.net:1522", ExitIP: "1.1.1.1"},
+		{ID: 2, URI: "sstp://u2:p2@VPN291007099.opengw.net:1522", ExitIP: "2.2.2.2"},
+		{ID: 3, URI: "sstp://u3:p3@other.opengw.net:995", ExitIP: "3.3.3.3"},
+	}, nil)
+	ev := pool.EvictEndpoint("sstp://vpn:vpn@vpn291007099.opengw.net:1522")
+	if len(ev) != 2 || pool.Len() != 1 {
+		t.Fatalf("expected 2 siblings evicted and 1 remaining, got ev=%d len=%d", len(ev), pool.Len())
+	}
+	ev2 := pool.EvictEndpoint("sstp://other.opengw.net:995")
+	if len(ev2) != 1 || pool.Len() != 0 {
+		t.Fatalf("expected pool emptied when last endpoint evicted, got ev2=%d len=%d", len(ev2), pool.Len())
+	}
+}
