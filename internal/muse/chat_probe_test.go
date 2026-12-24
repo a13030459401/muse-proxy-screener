@@ -44,3 +44,30 @@ func TestChatProbeHelpersAndTimezoneGaps(t *testing.T) {
 		t.Fatalf("headersHTML timezone = %q", got)
 	}
 }
+
+func TestChatProbeWindowsNoiseDialOpts(t *testing.T) {
+	winMC := &StefiMobileClient{Platform: ClientModeWindows, Lang: "zh-CN"}
+	vm := &VMInfo{VMID: "vm-1", WSURL: "wss://hatch.metaaivm.com/v1/noise", AuthToken: "tok"}
+	opts := buildVMNoiseDialOpts(winMC, vm, "")
+	if opts.AppID != GatewayNodeAppID || opts.AppVersion != WindowsBuildVersion || !opts.OmitSubprotocol || !opts.OmitUserAgent {
+		t.Fatalf("unexpected Windows Noise dial opts: %+v", opts)
+	}
+
+	iosMC := &StefiMobileClient{Platform: ClientModeIOS, Lang: "en-US"}
+	iosOpts := buildVMNoiseDialOpts(iosMC, vm, "")
+	if iosOpts.OmitSubprotocol || iosOpts.OmitUserAgent {
+		t.Fatalf("iOS Noise dial opts must not omit subprotocol/UA: %+v", iosOpts)
+	}
+}
+
+func TestParseUIDInt64(t *testing.T) {
+	if got := parseUIDInt64(nil); got != 0 {
+		t.Fatalf("nil mc = %d, want 0", got)
+	}
+	if got := parseUIDInt64(&StefiMobileClient{AbraUserID: "1507098442486527", FRLAccountID: "999"}); got != 1507098442486527 {
+		t.Fatalf("AbraUserID = %d", got)
+	}
+	if got := parseUIDInt64(&StefiMobileClient{AbraUserID: "", FRLAccountID: "1616324451556665"}); got != 1616324451556665 {
+		t.Fatalf("FRLAccountID fallback = %d", got)
+	}
+}

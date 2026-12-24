@@ -27,7 +27,7 @@ func TestWindowsClientModeAndProfile(t *testing.T) {
 	if shortUA := BuildWindowsShortUserAgent(); shortUA != "HatchWindows/7.16.0.0 (Windows NT 10.0; Win64; x64)" {
 		t.Fatalf("unexpected windows short UA: %q", shortUA)
 	}
-	if dp.TLSProfile != "chrome_131" {
+	if dp.TLSProfile != "win_schannel" {
 		t.Fatalf("unexpected windows tls profile: %q", dp.TLSProfile)
 	}
 	if sum := DeviceSummary(&dp); !strings.Contains(sum, "Windows") {

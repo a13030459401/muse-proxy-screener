@@ -90,6 +90,36 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 	ua := oidcUserAgentForClient(c)
 	acceptLang := oidcAcceptLanguage(c)
 	tz := strings.TrimSpace(c.ClientTimezone)
+	isWin := isOIDCWindowsWebView(c)
+
+	winNavOrder := []string{
+		"sec-ch-ua",
+		"sec-ch-ua-mobile",
+		"sec-ch-ua-platform",
+		"upgrade-insecure-requests",
+		"user-agent",
+		"accept",
+		"sec-fetch-site",
+		"sec-fetch-mode",
+		"sec-fetch-user",
+		"sec-fetch-dest",
+		"referer",
+		"accept-encoding",
+		"accept-language",
+		"cookie",
+	}
+	safariNavOrder := []string{
+		"accept",
+		"sec-fetch-site",
+		"accept-encoding",
+		"sec-fetch-mode",
+		"user-agent",
+		"accept-language",
+		"referer",
+		"sec-fetch-dest",
+		"x-hatch-client-timezone",
+		"cookie",
+	}
 
 	// Step 1: GET /api/oidc/start to seed oauth_csrf_token & oauth_pkce_verifier in the jar
 	// and obtain the exact app_id, scope, redirect_uri, state, code_challenge.
@@ -102,16 +132,26 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 		"referer":    {"https://muse.ai/"},
 		"user-agent": {ua},
 	}
-	if isOIDCWindowsWebView(c) {
+	if isWin {
 		req1.Header.Set("sec-ch-ua-platform", `"Windows"`)
 		req1.Header.Set("sec-ch-ua", WindowsWebViewSecCHUA)
 		req1.Header.Set("sec-ch-ua-mobile", "?0")
+		req1.Header.Set("upgrade-insecure-requests", "1")
+		req1.Header.Set("sec-fetch-site", "same-origin")
+		req1.Header.Set("sec-fetch-mode", "navigate")
+		req1.Header.Set("sec-fetch-user", "?1")
+		req1.Header.Set("sec-fetch-dest", "document")
+		req1.Header[fhttp.PHeaderOrderKey] = []string{":method", ":authority", ":scheme", ":path"}
+		req1.Header[fhttp.HeaderOrderKey] = winNavOrder
+	} else {
+		if tz != "" {
+			req1.Header.Set("x-hatch-client-timezone", tz)
+		}
+		req1.Header[fhttp.PHeaderOrderKey] = []string{":method", ":scheme", ":path", ":authority"}
+		req1.Header[fhttp.HeaderOrderKey] = safariNavOrder
 	}
 	if acceptLang != "" {
 		req1.Header.Set("accept-language", acceptLang)
-	}
-	if tz != "" {
-		req1.Header.Set("x-hatch-client-timezone", tz)
 	}
 	resp1, err := c.Bundle.Client.Do(req1)
 	if err != nil {
@@ -178,8 +218,23 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 	if acceptLang != "" {
 		req2.Header.Set("accept-language", acceptLang)
 	}
-	if tz != "" {
+	if !isWin && tz != "" {
 		req2.Header.Set("x-hatch-client-timezone", tz)
+	}
+	if isWin {
+		req2.Header[fhttp.PHeaderOrderKey] = []string{":method", ":authority", ":scheme", ":path"}
+	} else {
+		req2.Header[fhttp.PHeaderOrderKey] = []string{":method", ":scheme", ":path", ":authority"}
+	}
+	req2.Header[fhttp.HeaderOrderKey] = []string{
+		"authorization",
+		"accept",
+		"user-agent",
+		"accept-language",
+		"x-hatch-client-timezone",
+		"accept-encoding",
+		"content-length",
+		"content-type",
 	}
 	resp2, err := c.Bundle.Client.Do(req2)
 	if err != nil {
@@ -230,16 +285,26 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 		"referer":    {"https://muse.ai/"},
 		"user-agent": {ua},
 	}
-	if isOIDCWindowsWebView(c) {
+	if isWin {
 		req3.Header.Set("sec-ch-ua-platform", `"Windows"`)
 		req3.Header.Set("sec-ch-ua", WindowsWebViewSecCHUA)
 		req3.Header.Set("sec-ch-ua-mobile", "?0")
+		req3.Header.Set("upgrade-insecure-requests", "1")
+		req3.Header.Set("sec-fetch-site", "cross-site")
+		req3.Header.Set("sec-fetch-mode", "navigate")
+		req3.Header.Set("sec-fetch-user", "?1")
+		req3.Header.Set("sec-fetch-dest", "document")
+		req3.Header[fhttp.PHeaderOrderKey] = []string{":method", ":authority", ":scheme", ":path"}
+		req3.Header[fhttp.HeaderOrderKey] = winNavOrder
+	} else {
+		if tz != "" {
+			req3.Header.Set("x-hatch-client-timezone", tz)
+		}
+		req3.Header[fhttp.PHeaderOrderKey] = []string{":method", ":scheme", ":path", ":authority"}
+		req3.Header[fhttp.HeaderOrderKey] = safariNavOrder
 	}
 	if acceptLang != "" {
 		req3.Header.Set("accept-language", acceptLang)
-	}
-	if tz != "" {
-		req3.Header.Set("x-hatch-client-timezone", tz)
 	}
 	resp3, err := c.Bundle.Client.Do(req3)
 	if err != nil {

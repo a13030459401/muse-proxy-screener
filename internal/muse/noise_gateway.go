@@ -1272,6 +1272,12 @@ type NoiseDialOptions struct {
 	RequestID       string
 	UserAgent       string
 	Origin          string
+	AcceptLanguage      string
+	AcceptEncoding      string
+	WebSocketExtensions string
+	HeaderOrder         []string
+	NoCache             bool
+	TLSProfile          string
 	ProxyURI        string
 	OmitSubprotocol bool
 	OmitUserAgent   bool
@@ -1395,11 +1401,61 @@ func BuildNoiseDialOptions(mc *StefiMobileClient, vm *VMInfo, proxyURI string) N
 			opts.RequestID = uuid.NewString()
 			opts.OmitSubprotocol = true
 			opts.OmitUserAgent = true
+			opts.TLSProfile = "win_schannel"
+			opts.HeaderOrder = []string{
+				"host",
+				"connection",
+				"upgrade",
+				"sec-websocket-key",
+				"sec-websocket-version",
+			}
 		} else if strings.EqualFold(mc.Platform, ClientModeIOS) {
 			opts.AppID = IOSAppID
 			opts.AppVersion = IOSAppVersion
 			opts.RequestID = uuid.NewString()
+			if prof := strings.TrimSpace(mc.Profile); prof != "" {
+				opts.TLSProfile = prof
+			} else {
+				opts.TLSProfile = "safari260_ios"
+			}
 		}
+	}
+	return opts
+}
+
+// BuildWindowsEmbedNoiseDialOptions builds WebView2 Embed Noise WebSocket dial options
+// matching official Windows 7.16.0.0 SESSION #64 / #67.
+func BuildWindowsEmbedNoiseDialOptions(mc *StefiMobileClient, vm *VMInfo, proxyURI string) NoiseDialOptions {
+	opts := BuildNoiseDialOptions(mc, vm, proxyURI)
+	opts.AppID = GatewayNodeAppID
+	opts.AppVersion = WindowsBuildVersion
+	opts.RequestID = uuid.NewString()
+	opts.OmitSubprotocol = true
+	opts.OmitUserAgent = false
+	opts.UserAgent = WindowsWebViewUA
+	opts.Origin = BaseURL
+	opts.NoCache = true
+	opts.TLSProfile = "chrome_154"
+	opts.AcceptEncoding = "gzip, deflate, br, zstd"
+	opts.WebSocketExtensions = "permessage-deflate; client_max_window_bits"
+	opts.HeaderOrder = []string{
+		"host",
+		"connection",
+		"pragma",
+		"cache-control",
+		"user-agent",
+		"upgrade",
+		"origin",
+		"sec-websocket-version",
+		"accept-encoding",
+		"accept-language",
+		"sec-websocket-key",
+		"sec-websocket-extensions",
+	}
+	if mc != nil && strings.TrimSpace(mc.AcceptLanguage) != "" {
+		opts.AcceptLanguage = strings.TrimSpace(mc.AcceptLanguage)
+	} else {
+		opts.AcceptLanguage = "en-US,en;q=0.9"
 	}
 	return opts
 }
@@ -1488,6 +1544,21 @@ func DialNoiseGatewayWithOptions(ctx context.Context, opts NoiseDialOptions) (*N
 		},
 		HandshakeTimeout: 25 * time.Second,
 	}
+	if strings.HasPrefix(strings.ToLower(targetURL), "wss://") && strings.TrimSpace(opts.TLSProfile) != "" {
+		tlsProf := strings.TrimSpace(opts.TLSProfile)
+		dialer.NetDialTLSContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			rawConn, dErr := dialFn(dCtx, network, addr)
+			if dErr != nil {
+				return nil, dErr
+			}
+			tlsConn, tErr := mproxy.DialUTLS(dCtx, rawConn, host, tlsProf, []string{"http/1.1"})
+			if tErr != nil {
+				_ = rawConn.Close()
+				return nil, tErr
+			}
+			return tlsConn, nil
+		}
+	}
 	if !opts.OmitSubprotocol {
 		dialer.Subprotocols = []string{noiseSubprotocol}
 	}
@@ -1497,11 +1568,33 @@ func DialNoiseGatewayWithOptions(ctx context.Context, opts NoiseDialOptions) (*N
 	if strings.TrimSpace(opts.VMAuthToken) != "" && !strings.Contains(targetURL, "auth_token=") {
 		hdrs.Set("Authorization", "Bearer "+strings.TrimSpace(opts.VMAuthToken))
 	}
-	if !opts.OmitUserAgent && strings.TrimSpace(opts.UserAgent) != "" {
+	if opts.OmitUserAgent {
+		// Suppress fhttp.Request.Write's default "User-Agent: Go-http-client/1.1"
+		// so Windows native #61 matches official 5-header Upgrade verbatim.
+		hdrs["User-Agent"] = []string{""}
+	} else if strings.TrimSpace(opts.UserAgent) != "" {
 		hdrs.Set("User-Agent", strings.TrimSpace(opts.UserAgent))
+	}
+	if opts.NoCache {
+		hdrs.Set("Pragma", "no-cache")
+		hdrs.Set("Cache-Control", "no-cache")
 	}
 	if strings.TrimSpace(opts.Origin) != "" {
 		hdrs.Set("Origin", strings.TrimSpace(opts.Origin))
+	}
+	if strings.TrimSpace(opts.AcceptEncoding) != "" {
+		hdrs.Set("Accept-Encoding", strings.TrimSpace(opts.AcceptEncoding))
+	}
+	if strings.TrimSpace(opts.AcceptLanguage) != "" {
+		hdrs.Set("Accept-Language", strings.TrimSpace(opts.AcceptLanguage))
+	}
+	if ext := strings.TrimSpace(opts.WebSocketExtensions); ext != "" {
+		// Preserve exact RFC/Edge casing ("Sec-WebSocket-Extensions"); hatch.metaaivm.com
+		// ignores permessage-deflate in 101 responses while Edge WebView2 always advertises it.
+		hdrs["Sec-WebSocket-Extensions"] = []string{ext}
+	}
+	if len(opts.HeaderOrder) > 0 {
+		hdrs[fhttp.HeaderOrderKey] = append([]string(nil), opts.HeaderOrder...)
 	}
 
 	ws, resp, err := dialer.DialContext(ctx, targetURL, hdrs)

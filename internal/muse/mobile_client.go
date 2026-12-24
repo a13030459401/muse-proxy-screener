@@ -419,7 +419,7 @@ func NewStefiMobileClient(ctx context.Context, platform, proxyURI, profileName, 
 		case ClientModeIOS:
 			fp = "safari260_ios"
 		case ClientModeWindows:
-			fp = "chrome_131"
+			fp = "win_schannel"
 		default:
 			fp = "chrome131_android"
 		}
@@ -768,6 +768,13 @@ func (c *StefiMobileClient) doReqWithOpts(method, subpath, step string, auth, js
 		for k, v := range hdrs {
 			req.Header.Set(k, v)
 		}
+		// Prevent fhttp from injecting "User-Agent: Go-http-client/1.1" when Windows native endpoints omit UA.
+		if c.Platform == ClientModeWindows {
+			if req.Header.Get("User-Agent") == "" {
+				req.Header["User-Agent"] = []string{""}
+			}
+			req.Header.Set("Accept-Encoding", "gzip, deflate")
+		}
 		c.applyMobileHeaderOrder(req)
 		resp, err := c.Bundle.Client.Do(req)
 		if err != nil {
@@ -782,7 +789,7 @@ func (c *StefiMobileClient) doReqWithOpts(method, subpath, step string, auth, js
 			}
 			return nil, &MuseError{Step: step, Message: fmt.Sprintf("%s 网络异常: %v", step, err)}
 		}
-		rb, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		rb, readErr := readDecodedResponseBody(resp, 4<<20)
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
@@ -1421,31 +1428,61 @@ func (c *StefiMobileClient) SendChandraEvent(eventName, actionTarget, actionType
 		webUA = fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0 %s/%s", WindowsProductName, WindowsBuildVersion)
 	}
 	nowMs := time.Now().UnixMilli()
-	body := map[string]any{
-		"appID":     WindowsNativeAppID,
-		"timestamp": nowMs,
-		"entries":   []any{},
-		"typed_events": map[string]any{
-			"interaction_logger": []map[string]any{
+	type chandraMeta struct {
+		Surface      string `json:"surface"`
+		EmbedSurface string `json:"embed_surface"`
+	}
+	type chandraInteraction struct {
+		EventName     string      `json:"eventName"`
+		ActionTarget  string      `json:"actionTarget"`
+		ActionType    string      `json:"actionType"`
+		Metadata      chandraMeta `json:"metadata"`
+		Timestamp     int64       `json:"timestamp"`
+		ClientSurface string      `json:"client_surface"`
+		UserAgent     string      `json:"userAgent"`
+		URI           string      `json:"uri"`
+		SessionID     string      `json:"session_id"`
+		UserID        int64       `json:"userID"`
+		IPAddress     string      `json:"ipAddress"`
+	}
+	type chandraTypedEvents struct {
+		InteractionLogger []chandraInteraction `json:"interaction_logger"`
+		Impressions       []any                `json:"impressions"`
+		TimeSpent         []any                `json:"time_spent"`
+		QPL               []any                `json:"qpl"`
+		Other             []any                `json:"other"`
+		UPL               []any                `json:"upl"`
+	}
+	body := struct {
+		AppID       string             `json:"appID"`
+		Timestamp   int64              `json:"timestamp"`
+		Entries     []any              `json:"entries"`
+		TypedEvents chandraTypedEvents `json:"typed_events"`
+	}{
+		AppID:     WindowsNativeAppID,
+		Timestamp: nowMs + 19,
+		Entries:   []any{},
+		TypedEvents: chandraTypedEvents{
+			InteractionLogger: []chandraInteraction{
 				{
-					"eventName":      eventName,
-					"actionTarget":   actionTarget,
-					"actionType":     actionType,
-					"metadata":       map[string]any{"surface": surface, "embed_surface": "full_app"},
-					"timestamp":      nowMs,
-					"client_surface": "windows_embed",
-					"userAgent":      webUA,
-					"uri":            "https://muse.ai/",
-					"session_id":     sessionID,
-					"userID":         userID,
-					"ipAddress":      "null",
+					EventName:     eventName,
+					ActionTarget:  actionTarget,
+					ActionType:    actionType,
+					Metadata:      chandraMeta{Surface: surface, EmbedSurface: "full_app"},
+					Timestamp:     nowMs,
+					ClientSurface: "windows_embed",
+					UserAgent:     webUA,
+					URI:           "https://muse.ai/",
+					SessionID:     sessionID,
+					UserID:        userID,
+					IPAddress:     "null",
 				},
 			},
-			"impressions": []any{},
-			"time_spent":  []any{},
-			"qpl":         []any{},
-			"other":       []any{},
-			"upl":         []any{},
+			Impressions: []any{},
+			TimeSpent:   []any{},
+			QPL:         []any{},
+			Other:       []any{},
+			UPL:         []any{},
 		},
 	}
 	var extra map[string]string
@@ -1960,21 +1997,34 @@ func (c *StefiMobileClient) WakeVM(vmID string) (string, error) {
 	if target == "" {
 		return "", nil
 	}
-	body := map[string]any{
-		"vm_id":       target,
-		"retry_count": 0,
-	}
+	var body any
 	var extra map[string]string
 	if c.Platform == ClientModeWindows {
 		sessID := strings.ToUpper(strings.TrimSpace(c.QPLJoinID))
 		if sessID == "" {
 			sessID = strings.ToUpper(uuid.NewString())
 		}
-		body["wake_trigger"] = "native_list_load"
-		body["start_source"] = "request_dispatch"
-		body["client_app_session_id"] = sessID
-		body["app_state"] = "active"
+		body = struct {
+			VMID               string `json:"vm_id"`
+			RetryCount         int    `json:"retry_count"`
+			WakeTrigger        string `json:"wake_trigger"`
+			StartSource        string `json:"start_source"`
+			ClientAppSessionID string `json:"client_app_session_id"`
+			AppState           string `json:"app_state"`
+		}{
+			VMID:               target,
+			RetryCount:         0,
+			WakeTrigger:        "native_list_load",
+			StartSource:        "request_dispatch",
+			ClientAppSessionID: sessID,
+			AppState:           "active",
+		}
 		extra = map[string]string{"User-Agent": "", "Accept-Language": "", "X-Hatch-Client-Timezone": "", "Cookie": ""}
+	} else {
+		body = map[string]any{
+			"vm_id":       target,
+			"retry_count": 0,
+		}
 	}
 	r, err := c.doReqWithOpts("POST", "/vm/wake", "vm/wake", true, true, body, extra, nil)
 	if err != nil {
@@ -2200,7 +2250,7 @@ func DeterministicDeviceProfile(seed, platform, tlsProfile, lang string) DeviceP
 
 	if plat == ClientModeWindows {
 		if fp == "" || strings.Contains(strings.ToLower(fp), "safari") || strings.Contains(strings.ToLower(fp), "android") {
-			fp = "chrome_131"
+			fp = "win_schannel"
 		}
 		w := windowsOSProfiles[int(idx1)%len(windowsOSProfiles)]
 		return DeviceProfile{
@@ -2687,10 +2737,15 @@ func NewStefiMobileClientFromSession(ctx context.Context, sess MobileSession, pr
 			case ClientModeIOS:
 				dp.TLSProfile = "safari260_ios"
 			case ClientModeWindows:
-				dp.TLSProfile = "chrome_131"
+				dp.TLSProfile = "win_schannel"
 			default:
 				dp.TLSProfile = "chrome131_android"
 			}
+		}
+	} else if plat == ClientModeWindows {
+		low := strings.ToLower(strings.TrimSpace(dp.TLSProfile))
+		if low == "chrome_131" || low == "chrome131" {
+			dp.TLSProfile = "win_schannel"
 		}
 	}
 
@@ -2895,6 +2950,8 @@ func (c *StefiMobileClient) CompanionWebClient(ctx context.Context) (*Client, er
 	fp := "chrome131"
 	if c.Platform == ClientModeIOS {
 		fp = c.Profile
+	} else if c.Platform == ClientModeWindows {
+		fp = "chrome_154"
 	}
 	var bundle *mproxy.ClientBundle
 	var err error
@@ -2912,11 +2969,20 @@ func (c *StefiMobileClient) CompanionWebClient(ctx context.Context) (*Client, er
 	}
 	wd := c.ViewportWD
 	dpr := c.ViewportDPR
-	if wd == "" {
-		wd = "390x844"
-	}
-	if dpr == "" {
-		dpr = "3"
+	if c.Platform == ClientModeWindows {
+		if wd == "" || wd == "390x844" {
+			wd = "1180x777"
+		}
+		if dpr == "" || dpr == "3" {
+			dpr = "2"
+		}
+	} else {
+		if wd == "" {
+			wd = "390x844"
+		}
+		if dpr == "" {
+			dpr = "3"
+		}
 	}
 	return &Client{
 		ctx:            ctx,
@@ -2935,16 +3001,21 @@ func (c *StefiMobileClient) CompanionWebClient(ctx context.Context) (*Client, er
 		AccountID:      c.AccountID,
 		FRLAccessToken: c.FRLAccessToken,
 		WindowsWebView: c.Platform == ClientModeWindows,
+		CookieExps:     map[string]int64{},
 	}, nil
 }
 
 func (c *StefiMobileClient) newAccountCenterWebClient(ctx context.Context, sessionCookie string) (*Client, error) {
+	fp := c.Profile
+	if c.Platform == ClientModeWindows {
+		fp = "chrome_154"
+	}
 	var bundle *mproxy.ClientBundle
 	var err error
 	if c.Bundle != nil {
-		bundle, err = c.Bundle.NewSiblingBundle(ctx, c.ProxyURI, c.Profile, c.TimeoutSec)
+		bundle, err = c.Bundle.NewSiblingBundle(ctx, c.ProxyURI, fp, c.TimeoutSec)
 	} else {
-		bundle, err = mproxy.NewHTTPClient(ctx, c.ProxyURI, c.Profile, c.TimeoutSec, true)
+		bundle, err = mproxy.NewHTTPClient(ctx, c.ProxyURI, fp, c.TimeoutSec, true)
 	}
 	if err != nil {
 		return nil, err
@@ -2958,8 +3029,9 @@ func (c *StefiMobileClient) newAccountCenterWebClient(ctx context.Context, sessi
 		aid = strings.TrimSpace(c.AccountID)
 	}
 	wc := &Client{
+		ctx:            ctx,
 		Bundle:         bundle,
-		Profile:        c.Profile,
+		Profile:        fp,
 		Lang:           initLang,
 		AcceptLanguage: c.AcceptLanguage,
 		Region:         c.Region,
@@ -2973,6 +3045,7 @@ func (c *StefiMobileClient) newAccountCenterWebClient(ctx context.Context, sessi
 		AccountID:      aid,
 		FRLAccessToken: c.FRLAccessToken,
 		WindowsWebView: c.Platform == ClientModeWindows,
+		CookieExps:     map[string]int64{},
 	}
 	ApplyAccountsCenterCookie(wc, sessionCookie)
 	return wc, nil
@@ -3089,15 +3162,61 @@ func (c *StefiMobileClient) OnboardingStatuses(locale string) (map[string]any, e
 	return parseJSONMap(r.Body), nil
 }
 
+// OnboardingStatusesBare calls bare GET /hatch/onboarding_statuses (no query string)
+// matching official Windows 7.16.0.0 SESSION #46.
+func (c *StefiMobileClient) OnboardingStatusesBare() (map[string]any, error) {
+	var extra map[string]string
+	if c.Platform == ClientModeWindows {
+		extra = map[string]string{"User-Agent": "", "Accept-Language": "", "X-Hatch-Client-Timezone": "", "Cookie": ""}
+	}
+	r, err := c.doReqWithOpts("GET", "/onboarding_statuses", "onboarding_statuses", true, false, nil, extra, nil)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != 200 {
+		return nil, c.makeErr("onboarding_statuses", r)
+	}
+	return parseJSONMap(r.Body), nil
+}
+
+// OnboardingStatusesLocaleOnly calls GET /hatch/onboarding_statuses?locale=<loc>
+// matching official Windows 7.16.0.0 SESSION #54.
+func (c *StefiMobileClient) OnboardingStatusesLocaleOnly(locale string) (map[string]any, error) {
+	loc := strings.TrimSpace(locale)
+	if loc == "" {
+		loc = localeUnderscore(c.Lang)
+	}
+	var extra map[string]string
+	if c.Platform == ClientModeWindows {
+		extra = map[string]string{"User-Agent": "", "Accept-Language": "", "X-Hatch-Client-Timezone": "", "Cookie": ""}
+	}
+	r, err := c.doReqWithOpts("GET", "/onboarding_statuses?locale="+url.QueryEscape(loc), "onboarding_statuses", true, false, nil, extra, nil)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != 200 {
+		return nil, c.makeErr("onboarding_statuses", r)
+	}
+	return parseJSONMap(r.Body), nil
+}
+
 // ExchangeProtonToken calls POST https://api.meta.ai/proton/login using frl_access_token
 // matching Windows Muse.Auth.dll AbraTokenExchanger.
 func (c *StefiMobileClient) ExchangeProtonToken() (map[string]any, error) {
+	return c.exchangeProtonTokenWithURL("https://api.meta.ai/proton/login")
+}
+
+func (c *StefiMobileClient) exchangeProtonTokenWithURL(endpoint string) (map[string]any, error) {
 	frl := strings.TrimSpace(c.FRLAccessToken)
 	if frl == "" {
 		return nil, &MuseError{Step: "proton/login", Message: "缺少 frl_access_token"}
 	}
 	payload, _ := json.Marshal(map[string]string{"frl_access_token": frl})
-	req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, "https://api.meta.ai/proton/login", bytes.NewReader(payload))
+	reqCtx := c.ctx
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -3106,15 +3225,22 @@ func (c *StefiMobileClient) ExchangeProtonToken() (map[string]any, error) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if c.Platform == ClientModeWindows {
+		req.Header.Set("Accept-Encoding", "gzip, deflate")
+	}
 	if ua := strings.TrimSpace(c.UserAgent); ua != "" {
 		req.Header.Set("User-Agent", ua)
+	} else if c.Platform == ClientModeWindows {
+		// Suppress fhttp default "User-Agent: Go-http-client/1.1" on Windows native requests.
+		req.Header["User-Agent"] = []string{""}
 	}
+	c.applyMobileHeaderOrder(req)
 	resp, err := c.Bundle.Client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	raw, _ := readDecodedResponseBody(resp, 512*1024)
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
 		return nil, &MuseError{Step: "proton/login", StatusCode: resp.StatusCode, Message: fmt.Sprintf("proton/login HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))}
 	}

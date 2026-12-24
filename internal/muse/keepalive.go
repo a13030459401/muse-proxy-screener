@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	mproxy "muse-go/internal/proxy"
 	"muse-go/internal/store"
 )
@@ -74,6 +75,8 @@ type KeepaliveResult struct {
 	NodeRegistered bool   `json:"node_registered,omitempty"`
 	Presence       string `json:"presence,omitempty"`
 	MetaConfigOK   bool   `json:"metaconfig_ok,omitempty"`
+	ChandraOK      bool   `json:"chandra_ok,omitempty"`
+	EmbedWebOK     bool   `json:"embed_web_ok,omitempty"`
 	TokenRefreshed bool   `json:"token_refreshed,omitempty"`
 	WebRenewed     bool   `json:"web_renewed,omitempty"`
 	FailStreak     int    `json:"fail_streak"`
@@ -499,16 +502,54 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				runWinNode := (effProto == ClientModeWindows && wsSessionMode != "off") ||
 					(effProto == ClientModeIOS && (wsSessionMode == "both" || wsSessionMode == "all"))
 
-				// Windows 6.36.100.0 cold-start sequence aligned with live Fiddler captures (SUSPENDED & RUNNING):
-				// MetaConfig(127) -> MetaConfigLite -> verify_oauth_token -> onboarding_statuses -> checkpoint/status -> fetch_vms?notary_token=true -> (vm/wake if SUSPENDED) -> /v1/noise.
+				// Windows 7.16.0.0 cold-start sequence aligned with live Fiddler capture:
+				// #22 mobileconfigsessionless -> #32 onboarding_statuses(locale) -> #33 MetaConfigLite -> #34 MetaConfig(138)
+				// -> #39 checkpoint/status -> #41 /api/auth/check -> #42 verify_oauth_token -> #44/#45 fetch_vms/wake
+				// -> #46 onboarding_statuses(bare) -> #52 chandra -> #61 /v1/noise -> #57/#58/#69/#72/#80 embed.
 				// iOS and Android keepalive sequences are untouched.
 				var (
 					winMetaCfgPreFetched bool
 					winMetaCfgRes        *MetaConfigResult
 					winMetaCfgLiteRes    *MetaConfigResult
+					embedSessionID       string
+					embedPageLoadMs      int64
+					chandraOK            bool
+					embedWebOK           bool
+					winEarlyWC           *Client
+					preAuthCheckDone     bool
+					preAuthCheckStatus   int
+					webAccessTok         string
 				)
+				closeEarlyWC := func() {
+					if winEarlyWC != nil {
+						winEarlyWC.Close()
+						winEarlyWC = nil
+					}
+				}
 				if effProto == ClientModeWindows {
+					embedSessionID = uuid.NewString()
+					embedPageLoadMs = time.Now().UnixMilli()
 					if runWinNode && metaCfgEnabled {
+						sessionlessTok := DefaultWindowsSessionlessClientToken
+						if e != nil && e.Store != nil {
+							if custom := strings.TrimSpace(e.Store.GetSettingDefault("windows_sessionless_client_token", "")); custom != "" {
+								sessionlessTok = custom
+							}
+						}
+						if slRes := FetchMetaConfigSessionless(ctx, mc, sessionlessTok, ""); slRes != nil && !slRes.OK && logFn != nil {
+							e.log(logFn, "[MetaConfig-Sessionless] 跳过/失败 (%s, %dms)", slRes.ErrorDetail, slRes.DurationMs)
+						}
+					}
+					if strings.TrimSpace(mc.AccessToken) != "" {
+						if _, oErr := mc.OnboardingStatuses(localeUnderscore(mc.Lang)); oErr != nil && logFn != nil {
+							e.log(logFn, "[%s] [onboarding_statuses] 跳过/失败: %v", modeTag, oErr)
+						}
+					}
+					if runWinNode && metaCfgEnabled {
+						winMetaCfgLiteRes = FetchMetaConfigLite(ctx, mc, "")
+						if logFn != nil && !winMetaCfgLiteRes.OK {
+							e.log(logFn, "[MetaConfig-Lite] 跳过/失败 (%s, %dms)", winMetaCfgLiteRes.ErrorDetail, winMetaCfgLiteRes.DurationMs)
+						}
 						winMetaCfgRes = FetchMetaConfig(ctx, mc, "")
 						if logFn != nil {
 							if winMetaCfgRes.OK {
@@ -517,19 +558,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 								e.log(logFn, "[MetaConfig] 跳过/失败 (%s, %dms)", winMetaCfgRes.ErrorDetail, winMetaCfgRes.DurationMs)
 							}
 						}
-						winMetaCfgLiteRes = FetchMetaConfigLite(ctx, mc, "")
-						if logFn != nil && !winMetaCfgLiteRes.OK {
-							e.log(logFn, "[MetaConfig-Lite] 跳过/失败 (%s, %dms)", winMetaCfgLiteRes.ErrorDetail, winMetaCfgLiteRes.DurationMs)
-						}
 						winMetaCfgPreFetched = true
-					}
-					if strings.TrimSpace(mc.AccessToken) != "" {
-						if _, vErr := mc.VerifyOAuthToken(""); vErr != nil && logFn != nil {
-							e.log(logFn, "[%s] [verify_oauth_token] 跳过/失败: %v", modeTag, vErr)
-						}
-						if _, oErr := mc.OnboardingStatuses(localeUnderscore(mc.Lang)); oErr != nil && logFn != nil {
-							e.log(logFn, "[%s] [onboarding_statuses] 跳过/失败: %v", modeTag, oErr)
-						}
 					}
 				}
 
@@ -646,6 +675,30 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 					}, nil
 				}
 
+				// Windows 7.16.0.0 SESSION #41 -> #42: run /api/auth/check before verify_oauth_token
+				// and pass the returned web access_token into verify_oauth_token.
+				if effProto == ClientModeWindows {
+					if hasWeb && HasWebSessionCookies(acc.Cookies) {
+						if earlyWC, wcErr := mc.CompanionWebClient(ctx); wcErr == nil {
+							winEarlyWC = earlyWC
+							winEarlyWC.LoadCookiesHeader(acc.Cookies)
+							acStatus, acMap, acErr := winEarlyWC.AuthCheck()
+							preAuthCheckDone = true
+							preAuthCheckStatus = acStatus
+							if acErr == nil && acStatus == 200 && acMap != nil {
+								if s, ok := acMap["access_token"].(string); ok {
+									webAccessTok = strings.TrimSpace(s)
+								}
+							}
+						}
+					}
+					if webAccessTok != "" || strings.TrimSpace(mc.AccessToken) != "" {
+						if _, vErr := mc.VerifyOAuthToken(webAccessTok); vErr != nil && logFn != nil {
+							e.log(logFn, "[%s] [verify_oauth_token] 跳过/失败: %v", modeTag, vErr)
+						}
+					}
+				}
+
 				// Layer 2: VM Lease/Wake (48h TTL -> wake when VMID missing or >=12h since last VM wake) + DBLProvision
 				// Single FetchVMs call reused by ConnectAndRunWindowsNodeSession to avoid duplicate roundtrips.
 				cstLoc := time.FixedZone("CST", 8*3600)
@@ -688,12 +741,36 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				if strings.TrimSpace(mc.DBLAccountCUID) == "" || strings.TrimSpace(mc.DBLNonce) == "" {
 					_, _ = mc.DBLProvision()
 				}
+				// Windows 7.16.0.0 SESSION #46: bare GET /hatch/onboarding_statuses after fetch_vms/wake.
+				if effProto == ClientModeWindows && strings.TrimSpace(mc.AccessToken) != "" {
+					if _, oErr := mc.OnboardingStatusesBare(); oErr != nil && logFn != nil {
+						e.log(logFn, "[%s] [onboarding_statuses(bare)] 跳过/失败: %v", modeTag, oErr)
+					}
+				}
 				syncKA(mc)
 
-				// Layer 2.5: Official Windows 6.36.100.0 returning-client lifecycle
-				// (MetaConfig + Noise Gateway /chat/subscribe + /client/register-capabilities + /api/ping + dwell)
+				// Layer 2.5: Official Windows 7.16.0.0 returning-client lifecycle
+				// (Chandra hatch_page_load + MetaConfig + Noise Gateway /chat/subscribe + /client/register-capabilities + /api/ping + embed warmup + dwell)
 				var nodeRes *NodeSessionResult
 				if runWinNode {
+					if effProto == ClientModeWindows && strings.TrimSpace(mc.AccessToken) != "" {
+						uidInt, _ := strconv.ParseInt(strings.TrimSpace(mc.AbraUserID), 10, 64)
+						if uidInt == 0 {
+							uidInt, _ = strconv.ParseInt(strings.TrimSpace(mc.FRLAccountID), 10, 64)
+						}
+						if _, cErr := mc.SendChandraEvent("hatch_page_load", "app_root", "page_load", "app_load", WindowsWebViewUA, embedSessionID, uidInt); cErr == nil {
+							chandraOK = true
+							if logFn != nil {
+								e.log(logFn, "[%s] [chandra] hatch_page_load 上报成功", modeTag)
+							}
+						} else if logFn != nil {
+							e.log(logFn, "[%s] [chandra] 跳过/失败: %v", modeTag, cErr)
+						}
+						// Windows 7.16.0.0 SESSION #54: locale-only onboarding_statuses before Noise connect.
+						if _, oErr := mc.OnboardingStatusesLocaleOnly(localeUnderscore(mc.Lang)); oErr != nil && logFn != nil {
+							e.log(logFn, "[%s] [onboarding_statuses(locale)] 跳过/失败: %v", modeTag, oErr)
+						}
+					}
 					var nodeOpts NodeSessionOptions
 					if effProto == ClientModeIOS {
 						model := "iPhone"
@@ -708,6 +785,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 							AppVersion:       WindowsBuildVersion,
 							DisplayName:      "Windows PC",
 							SendRuntimeState: true,
+							WarmEmbedSession: true,
 							SkipMetaConfig:   !metaCfgEnabled || winMetaCfgPreFetched,
 							LogFn:            logFn,
 						}
@@ -736,6 +814,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 						if nodeRes != nil && nodeRes.Error != "" {
 							nodeErr = nodeRes.Error
 						}
+						closeEarlyWC()
 						mc.Close()
 						fallbackFrom = effProto
 						e.log(logFn, "[保活回退] #%d %s %s Node会话未完成 (%s)，同原IP回退 %s 重试...", acc.ID, acc.Email, modeTag, nodeErr, strings.ToUpper(attemptProtos[attemptIdx+1]))
@@ -752,16 +831,27 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				sessExpCheck := expsCheck["hatch_sess"]
 				otExpCheck := expsCheck["__Host-hatch_one_tap"]
 				needOIDC := !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != ""
+				forceWinEmbedWeb := effProto == ClientModeWindows && runWinNode && (hasWeb || strings.TrimSpace(mc.FRLAccessToken) != "")
 				needWebRenew := hasWeb && (!HasWebSessionCookies(acc.Cookies) ||
 					sessExpCheck == 0 ||
 					sessExpCheck-nowUnixCheck < webSessRenewWindowSec ||
 					(HasOneTapCookie(acc.Cookies) && otExpCheck > 0 && otExpCheck-nowUnixCheck < webOneTapRenewWindowSec) ||
 					strings.TrimSpace(acc.VMID) == "" ||
 					(needVMWake && !vmWokenThisRun))
-				if needWebRenew || needOIDC {
-					if wc, wcErr := mc.CompanionWebClient(ctx); wcErr == nil {
+				if needWebRenew || needOIDC || forceWinEmbedWeb {
+					var (
+						wc    *Client
+						wcErr error
+					)
+					if winEarlyWC != nil {
+						wc = winEarlyWC
+						winEarlyWC = nil
+					} else {
+						wc, wcErr = mc.CompanionWebClient(ctx)
+					}
+					if wcErr == nil && wc != nil {
 						exps := expsCheck
-						if hasWeb {
+						if hasWeb && !forceWinEmbedWeb {
 							if strings.TrimSpace(acc.Cookies) != "" {
 								wc.LoadCookiesHeader(acc.Cookies)
 							}
@@ -814,9 +904,11 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 							}
 							if oErr == nil && HasWebSessionCookies(oidcHdr) {
 								exps = mergeCookieExpiryMaps(exps, oidcExps)
-								if sc, sm, _ := wc.SessionStatus(); sc == 200 && sm != nil && acc.VMID == "" {
-									if vid := extractVMID(sm); vid != "" {
-										acc.VMID = vid
+								if !forceWinEmbedWeb {
+									if sc, sm, _ := wc.SessionStatus(); sc == 200 && sm != nil && acc.VMID == "" {
+										if vid := extractVMID(sm); vid != "" {
+											acc.VMID = vid
+										}
 									}
 								}
 								if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
@@ -833,9 +925,39 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 								e.log(logFn, "[%s] [保活][OIDC] 自动免密换取 hatch_sess 跳过/失败: %v", modeTag, oErr)
 							}
 						}
+						if forceWinEmbedWeb && HasWebSessionCookies(acc.Cookies) {
+							wc.LoadCookiesHeader(acc.Cookies)
+							var embedMetrics []EmbedRPCMetric
+							if nodeRes != nil {
+								embedMetrics = nodeRes.EmbedRPCMetrics
+							}
+							bootRes := wc.RunWindowsEmbedBootstrapWithOptions(embedSessionID, acc.VMID, embedPageLoadMs, embedMetrics, preAuthCheckDone)
+							if bootRes != nil {
+								if preAuthCheckDone && bootRes.AuthCheckStatus == 0 {
+									bootRes.AuthCheckStatus = preAuthCheckStatus
+								}
+								if acc.VMID == "" && bootRes.VMID != "" {
+									acc.VMID = bootRes.VMID
+								}
+								if bootRes.SessionStatus == 200 || bootRes.AuthCheckStatus == 200 || bootRes.StatefulSharingOK {
+									webRenewed = true
+								}
+								embedWebOK = bootRes.AuthCheckStatus == 200 || bootRes.FalcoPostedOK || bootRes.StatefulSharingOK
+								if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
+									acc.Cookies = freshHdr
+									exps = mergeCookieExpiryMaps(exps, freshExps)
+								}
+								if ej := ExportCookiesExpJSON(exps); ej != "" {
+									acc.CookiesExpJSON = ej
+								}
+								e.log(logFn, "[%s] [Embed] auth_check=%d session=%d falco=%v sharing=%v pending=%v ip=%v",
+									modeTag, bootRes.AuthCheckStatus, bootRes.SessionStatus, bootRes.FalcoPostedOK, bootRes.StatefulSharingOK, bootRes.PeerInvitesPendingOK, bootRes.ClientIPOK)
+							}
+						}
 						wc.Close()
 					}
 				}
+				closeEarlyWC()
 
 				mc.Close()
 				if acc.ActivationIP != "" && strings.EqualFold(strings.TrimSpace(ipInfo.IP), strings.TrimSpace(acc.ActivationIP)) && uri != strings.TrimSpace(acc.ActivationProxy) {
@@ -868,6 +990,8 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 					ExitIP:         ipInfo.IP,
 					ProxyURI:       mproxy.MaskProxyDisplay(uri),
 					VMID:           acc.VMID,
+					ChandraOK:      chandraOK,
+					EmbedWebOK:     embedWebOK,
 					TokenRefreshed: tokenRefreshed,
 					WebRenewed:     webRenewed,
 					FailStreak:     0,
@@ -883,8 +1007,8 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 						kaRes.MetaConfigOK = nodeRes.MetaConfig.OK
 					}
 					if nodeRes.OK {
-						note = fmt.Sprintf("%s+NODE保活成功 #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v%s, vm=%s)",
-							modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, fbSuffix, acc.VMID)
+						note = fmt.Sprintf("%s+NODE保活成功 #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v, chandra=%v, embed=%v%s, vm=%s)",
+							modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, chandraOK, embedWebOK, fbSuffix, acc.VMID)
 					} else {
 						nErr := strings.TrimSpace(nodeRes.Error)
 						if len(nErr) > 80 {
@@ -893,8 +1017,8 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 						if nErr == "" {
 							nErr = "node_incomplete"
 						}
-						note = fmt.Sprintf("%s保活成功(NODE未连:%s) #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v%s, vm=%s)",
-							modeTag, nErr, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, fbSuffix, acc.VMID)
+						note = fmt.Sprintf("%s保活成功(NODE未连:%s) #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v, chandra=%v, embed=%v%s, vm=%s)",
+							modeTag, nErr, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, chandraOK, embedWebOK, fbSuffix, acc.VMID)
 					}
 					kaRes.Detail = note
 				}

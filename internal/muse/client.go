@@ -126,6 +126,40 @@ type Client struct {
 	TimeoutSec         int
 	CookieExps         map[string]int64
 	WindowsWebView     bool
+	apiBaseURL         string
+}
+
+func (c *Client) baseURL() string {
+	if c != nil && strings.TrimSpace(c.apiBaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(c.apiBaseURL), "/")
+	}
+	return BaseURL
+}
+
+// FalcoConfig captures the session configuration returned by GET https://muse.ai/api/falco.
+type FalcoConfig struct {
+	AppID     string         `json:"appId"`
+	User      map[string]any `json:"user"`
+	MachineID string         `json:"machineId"`
+}
+
+// EmbedRPCMetric records one Noise gateway RPC timing sample reported via POST /api/falco.
+type EmbedRPCMetric struct {
+	Method     string
+	DurationNs int64
+	OriginMs   int64
+}
+
+// WindowsEmbedBootstrapResult summarizes the best-effort Windows 7.16.0.0 Embed WebView2 bootstrap calls.
+type WindowsEmbedBootstrapResult struct {
+	AuthCheckStatus      int    `json:"auth_check_status,omitempty"`
+	SessionStatus        int    `json:"session_status,omitempty"`
+	FalcoConfigOK        bool   `json:"falco_config_ok,omitempty"`
+	StatefulSharingOK    bool   `json:"stateful_sharing_ok,omitempty"`
+	PeerInvitesPendingOK bool   `json:"peer_invites_pending_ok,omitempty"`
+	ClientIPOK           bool   `json:"client_ip_ok,omitempty"`
+	FalcoPostedOK        bool   `json:"falco_posted_ok,omitempty"`
+	VMID                 string `json:"vm_id,omitempty"`
 }
 
 func FormatAcceptLanguage(lang string) string {
@@ -313,6 +347,8 @@ func (c *Client) applyChromeHeaders(req *http.Request, extra map[string]string) 
 		for k, v := range extra {
 			req.Header.Set(k, v)
 		}
+		// Verified on official Windows 7.16.0.0 capture: WebView2 Embed requests do not send X-Hatch-Client-Timezone.
+		req.Header.Del("x-hatch-client-timezone")
 		req.Header[http.PHeaderOrderKey] = []string{":method", ":authority", ":scheme", ":path"}
 		req.Header[http.HeaderOrderKey] = []string{
 			"content-length",
@@ -1379,7 +1415,14 @@ func (c *Client) SaveAccount(referer string) (*rawResp, error) {
 }
 
 func (c *Client) AuthCheck() (int, map[string]any, error) {
-	r, err := c.doReq("POST", BaseURL+"/api/auth/check", "auth/check", c.headersGET(map[string]string{"origin": BaseURL}), nil, true)
+	base := c.baseURL()
+	extra := map[string]string{"origin": base}
+	if c.WindowsWebView {
+		extra["pragma"] = "no-cache"
+		extra["cache-control"] = "no-cache"
+		extra["referer"] = base + "/"
+	}
+	r, err := c.doReq("POST", base+"/api/auth/check", "auth/check", c.headersGET(extra), nil, true)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1704,8 +1747,9 @@ func parseRedeemResponse(statusCode int, body []byte) (bool, string) {
 
 // SessionStatus queries https://muse.ai/api/session (renewing 48h hatch_vml cookie & returning workspace vm_id/vm_state).
 func (c *Client) SessionStatus() (int, map[string]any, error) {
-	r, err := c.doReq("GET", BaseURL+"/api/session", "session", c.headersGET(map[string]string{
-		"referer": BaseURL + "/thread/new",
+	base := c.baseURL()
+	r, err := c.doReq("GET", base+"/api/session", "session", c.headersGET(map[string]string{
+		"referer": base + "/thread/new",
 	}), nil, false)
 	if err != nil {
 		return 0, nil, err
@@ -1911,7 +1955,309 @@ func (c *Client) SendFalco(sessionID string, events []map[string]any, userKind s
 		"machineId": "not_set",
 		"events":    events,
 	})
-	_, _ = c.doReq("POST", BaseURL+"/api/falco", "falco", c.headersJSON(), raw, true)
+	_, _ = c.doReq("POST", c.baseURL()+"/api/falco", "falco", c.headersJSON(), raw, true)
+}
+
+func (c *Client) windowsEmbedCORSHeaders(withOrigin, withNoCache bool) map[string]string {
+	base := c.baseURL()
+	h := map[string]string{
+		"accept":         "*/*",
+		"referer":        base + "/",
+		"sec-fetch-site": "same-origin",
+		"sec-fetch-mode": "cors",
+		"sec-fetch-dest": "empty",
+	}
+	if withNoCache {
+		h["pragma"] = "no-cache"
+		h["cache-control"] = "no-cache"
+	}
+	if withOrigin {
+		h["origin"] = base
+	}
+	return h
+}
+
+// FetchFalcoConfig sends GET /api/falco matching Windows Muse 7.16.0.0 WebView2 Embed SESSION #57.
+func (c *Client) FetchFalcoConfig() (*FalcoConfig, error) {
+	r, err := c.doReq("GET", c.baseURL()+"/api/falco", "falco/config", c.headersGET(c.windowsEmbedCORSHeaders(false, true)), nil, false)
+	if err != nil {
+		return nil, err
+	}
+	if r.StatusCode < 200 || r.StatusCode >= 300 {
+		return nil, c.makeErr("falco/config", r)
+	}
+	var cfg FalcoConfig
+	if err := json.Unmarshal(r.Body, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// StatefulSharingEmpty sends empty-body POST /api/hatch/stateful-sharing matching Windows 7.16.0.0 SESSION #58.
+func (c *Client) StatefulSharingEmpty() error {
+	r, err := c.doReq("POST", c.baseURL()+"/api/hatch/stateful-sharing", "stateful-sharing", c.headersGET(c.windowsEmbedCORSHeaders(true, true)), nil, false)
+	if err != nil {
+		return err
+	}
+	if r.StatusCode < 200 || r.StatusCode >= 300 {
+		return c.makeErr("stateful-sharing", r)
+	}
+	return nil
+}
+
+// PeerInvitesPending sends empty-body POST /api/hatch/peer-invites/pending matching Windows 7.16.0.0 SESSION #69.
+func (c *Client) PeerInvitesPending() error {
+	r, err := c.doReq("POST", c.baseURL()+"/api/hatch/peer-invites/pending", "peer-invites/pending", c.headersGET(c.windowsEmbedCORSHeaders(true, true)), nil, false)
+	if err != nil {
+		return err
+	}
+	if r.StatusCode < 200 || r.StatusCode >= 300 {
+		return c.makeErr("peer-invites/pending", r)
+	}
+	return nil
+}
+
+// FetchClientIP sends GET /api/client-ip matching Windows 7.16.0.0 SESSION #80.
+func (c *Client) FetchClientIP() (string, error) {
+	r, err := c.doReq("GET", c.baseURL()+"/api/client-ip", "client-ip", c.headersGET(c.windowsEmbedCORSHeaders(false, false)), nil, false)
+	if err != nil {
+		return "", err
+	}
+	if r.StatusCode < 200 || r.StatusCode >= 300 {
+		return "", c.makeErr("client-ip", r)
+	}
+	m := parseJSONMap(r.Body)
+	if ip, _ := m["ip"].(string); strings.TrimSpace(ip) != "" {
+		return strings.TrimSpace(ip), nil
+	}
+	return "", nil
+}
+
+// SendWindowsEmbedFalco posts HatchQuickLogModule perf telemetry to POST /api/falco matching Windows 7.16.0.0 SESSION #72.
+func (c *Client) SendWindowsEmbedFalco(cfg *FalcoConfig, embedSessionID, vmID string, pageLoadMs int64, metrics []EmbedRPCMetric) error {
+	appID := "1830643830932821"
+	machineID := "not_set"
+	var user map[string]any
+	if cfg != nil {
+		if strings.TrimSpace(cfg.AppID) != "" {
+			appID = strings.TrimSpace(cfg.AppID)
+		}
+		if strings.TrimSpace(cfg.MachineID) != "" {
+			machineID = strings.TrimSpace(cfg.MachineID)
+		}
+		user = cfg.User
+	}
+	if len(user) == 0 {
+		return fmt.Errorf("missing falco user config")
+	}
+	if strings.TrimSpace(embedSessionID) == "" {
+		embedSessionID = uuid.NewString()
+	}
+	nowMs := time.Now().UnixMilli()
+	if pageLoadMs <= 0 {
+		pageLoadMs = nowMs - 1500
+	}
+	if len(metrics) == 0 {
+		metrics = []EmbedRPCMetric{
+			{Method: "client.register_capabilities", DurationNs: 190000000, OriginMs: nowMs - 650},
+			{Method: "vm.health", DurationNs: 210000000, OriginMs: nowMs - 520},
+			{Method: "sessions.list", DurationNs: 235000000, OriginMs: nowMs - 480},
+			{Method: "peers.status", DurationNs: 225000000, OriginMs: nowMs - 440},
+			{Method: "chat.themes", DurationNs: 258000000, OriginMs: nowMs - 258},
+			{Method: "identity", DurationNs: 245000000, OriginMs: nowMs - 245},
+		}
+	}
+	vmHost := ""
+	if strings.TrimSpace(vmID) != "" {
+		vmHost = strings.TrimSpace(vmID) + ".metaaivm.com"
+	}
+	type falcoAnnotations struct {
+		JoinID              string `json:"join_id"`
+		QPLJoinSourceClock  string `json:"qpl_join__source_clock"`
+		TracePolicy         string `json:"trace_policy"`
+		Method              string `json:"method"`
+		Transport           string `json:"transport"`
+		TraceType           string `json:"traceType"`
+		SessionID           string `json:"session_id"`
+		VMID                string `json:"vm_id"`
+		VMHostname          string `json:"vm_hostname"`
+		ClientSurface       string `json:"client_surface"`
+		SourceAppID         string `json:"source_app_id"`
+		SourceAppVersion    string `json:"source_app_version"`
+		SourceAppBuild      string `json:"source_app_build"`
+	}
+	type falcoAnnotationsInt struct {
+		QPLJoinAbsoluteTimeOriginMs int64 `json:"qpl_join__absolute_time_origin_ms"`
+		PageLoadTs                  int64 `json:"page_load_ts"`
+	}
+	type falcoAnnotationsBool struct {
+		QPLJoinSourceIsPrimary bool `json:"qpl_join__source_is_primary"`
+		IsCVM                  bool `json:"is_cvm"`
+	}
+	type falcoPayload struct {
+		MarkerID        int                  `json:"marker_id"`
+		ActionID        int                  `json:"action_id"`
+		SampleRate      int                  `json:"sample_rate"`
+		DurationNs      int64                `json:"duration_ns"`
+		Annotations     falcoAnnotations     `json:"annotations"`
+		AnnotationsInt  falcoAnnotationsInt  `json:"annotations_int"`
+		AnnotationsBool falcoAnnotationsBool `json:"annotations_bool"`
+		QuicklogModule  string               `json:"quicklog_module"`
+		QuicklogEvent   string               `json:"quicklog_event"`
+		QuicklogAction  string               `json:"quicklog_action"`
+		InstanceID      int                  `json:"instance_id"`
+	}
+	type falcoEventItem struct {
+		Event    string `json:"event"`
+		TimeInMs int64  `json:"timeInMs"`
+		Payload  string `json:"payload"`
+		Rate     int    `json:"rate"`
+	}
+	events := make([]falcoEventItem, 0, len(metrics))
+	for i, mt := range metrics {
+		durNs := mt.DurationNs
+		if durNs <= 0 {
+			durNs = 220000000
+		}
+		origMs := mt.OriginMs
+		if origMs <= 0 {
+			origMs = nowMs - (durNs / 1e6)
+		}
+		payloadObj := falcoPayload{
+			MarkerID:   607390076,
+			ActionID:   2,
+			SampleRate: 1,
+			DurationNs: durNs,
+			Annotations: falcoAnnotations{
+				JoinID:             uuid.NewString(),
+				QPLJoinSourceClock: "unreliable",
+				TracePolicy:        "hatch.gateway.request",
+				Method:             mt.Method,
+				Transport:          "noise",
+				TraceType:          "INTERACTION",
+				SessionID:          embedSessionID,
+				VMID:               strings.TrimSpace(vmID),
+				VMHostname:         vmHost,
+				ClientSurface:      "windows_embed",
+				SourceAppID:        WindowsNativeAppID,
+				SourceAppVersion:   WindowsBuildVersion,
+				SourceAppBuild:     WindowsBuildVersion,
+			},
+			AnnotationsInt: falcoAnnotationsInt{
+				QPLJoinAbsoluteTimeOriginMs: origMs,
+				PageLoadTs:                  pageLoadMs,
+			},
+			AnnotationsBool: falcoAnnotationsBool{
+				QPLJoinSourceIsPrimary: true,
+				IsCVM:                  false,
+			},
+			QuicklogModule: "HatchQuickLogModule",
+			QuicklogEvent:  "INTERACTION",
+			QuicklogAction: "SUCCESS",
+			InstanceID:     i + 1,
+		}
+		pb, _ := json.Marshal(payloadObj)
+		eventTimeMs := origMs + (durNs / 1e6)
+		if eventTimeMs <= 0 {
+			eventTimeMs = nowMs
+		}
+		events = append(events, falcoEventItem{
+			Event:    "perf",
+			TimeInMs: eventTimeMs,
+			Payload:  string(pb),
+			Rate:     1,
+		})
+	}
+	var orderedUser any = user
+	if len(user) == 3 {
+		k, okK := user["kind"]
+		id, okID := user["identifier"]
+		cl, okCL := user["claims"]
+		if okK && okID && okCL {
+			orderedUser = struct {
+				Kind       any `json:"kind"`
+				Identifier any `json:"identifier"`
+				Claims     any `json:"claims"`
+			}{
+				Kind:       k,
+				Identifier: id,
+				Claims:     cl,
+			}
+		}
+	}
+	raw, err := json.Marshal(struct {
+		AppID     string           `json:"appId"`
+		SessionID string           `json:"sessionId"`
+		User      any              `json:"user"`
+		MachineID string           `json:"machineId"`
+		Events    []falcoEventItem `json:"events"`
+	}{
+		AppID:     appID,
+		SessionID: uuid.NewString(),
+		User:      orderedUser,
+		MachineID: machineID,
+		Events:    events,
+	})
+	if err != nil {
+		return err
+	}
+	r, err := c.doReq("POST", c.baseURL()+"/api/falco", "falco", c.headersJSON(c.windowsEmbedCORSHeaders(true, false)), raw, false)
+	if err != nil {
+		return err
+	}
+	if r.StatusCode < 200 || r.StatusCode >= 300 {
+		return c.makeErr("falco", r)
+	}
+	return nil
+}
+
+// RunWindowsEmbedBootstrap executes the best-effort Windows 7.16.0.0 WebView2 Embed startup sequence:
+// POST /api/auth/check -> [GET /api/session when vmID is empty] -> GET /api/falco -> POST /api/hatch/stateful-sharing
+// -> POST /api/hatch/peer-invites/pending -> GET /api/client-ip -> POST /api/falco.
+func (c *Client) RunWindowsEmbedBootstrap(embedSessionID, vmID string, pageLoadMs int64, metrics []EmbedRPCMetric) *WindowsEmbedBootstrapResult {
+	return c.RunWindowsEmbedBootstrapWithOptions(embedSessionID, vmID, pageLoadMs, metrics, false)
+}
+
+// RunWindowsEmbedBootstrapWithOptions matches RunWindowsEmbedBootstrap and allows skipping POST /api/auth/check
+// when SESSION #41 was already executed earlier in the Windows cold-start sequence. GET /api/session is only
+// sent as a fallback when vmID is not already known.
+func (c *Client) RunWindowsEmbedBootstrapWithOptions(embedSessionID, vmID string, pageLoadMs int64, metrics []EmbedRPCMetric, skipAuthCheck bool) *WindowsEmbedBootstrapResult {
+	res := &WindowsEmbedBootstrapResult{VMID: strings.TrimSpace(vmID)}
+	if c == nil {
+		return res
+	}
+	if !skipAuthCheck {
+		if ac, _, err := c.AuthCheck(); err == nil {
+			res.AuthCheckStatus = ac
+		}
+	}
+	if res.VMID == "" {
+		if sc, sm, err := c.SessionStatus(); err == nil {
+			res.SessionStatus = sc
+			if sm != nil {
+				res.VMID = extractVMID(sm)
+			}
+		}
+	}
+	cfg, fErr := c.FetchFalcoConfig()
+	if fErr == nil && cfg != nil {
+		res.FalcoConfigOK = true
+	}
+	if c.StatefulSharingEmpty() == nil {
+		res.StatefulSharingOK = true
+	}
+	if c.PeerInvitesPending() == nil {
+		res.PeerInvitesPendingOK = true
+	}
+	if ip, err := c.FetchClientIP(); err == nil && ip != "" {
+		res.ClientIPOK = true
+	}
+	if cfg != nil && len(cfg.User) > 0 {
+		if c.SendWindowsEmbedFalco(cfg, embedSessionID, res.VMID, pageLoadMs, metrics) == nil {
+			res.FalcoPostedOK = true
+		}
+	}
+	return res
 }
 
 // RandomDOB returns a random adult birth date YYYY-MM-DD (1978..2004).

@@ -170,3 +170,68 @@ func TestExchangeHatchSessViaOIDCMatchesIOSProfileAndAcceptLanguage(t *testing.T
 		}
 	}
 }
+
+func TestExchangeHatchSessViaOIDCWindowsWebViewHeadersAndOrder(t *testing.T) {
+	type hdrSnap struct {
+		UA, SecCH, TZ, FetchMode, FetchDest, UpgradeIR string
+	}
+	seen := map[string]hdrSnap{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen[r.URL.Path] = hdrSnap{
+			UA:        r.Header.Get("User-Agent"),
+			SecCH:     r.Header.Get("Sec-Ch-Ua"),
+			TZ:        r.Header.Get("X-Hatch-Client-Timezone"),
+			FetchMode: r.Header.Get("Sec-Fetch-Mode"),
+			FetchDest: r.Header.Get("Sec-Fetch-Dest"),
+			UpgradeIR: r.Header.Get("Upgrade-Insecure-Requests"),
+		}
+		switch r.URL.Path {
+		case "/api/oidc/start":
+			http.SetCookie(w, &http.Cookie{Name: "oauth_csrf_token", Value: "c", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "oauth_pkce_verifier", Value: "v", Path: "/"})
+			http.Redirect(w, r, "https://auth.meta.com/oidc?app_id=1302642031697155&state=s1&code_challenge=ch1", http.StatusTemporaryRedirect)
+		case "/oidc_callback_uri/":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"uri": "https://auth.muse.ai/oidc/muse/?code=ok1"})
+		case "/oidc/callback":
+			http.SetCookie(w, &http.Cookie{Name: "hatch_sess", Value: "win_sess_1", Path: "/"})
+			http.Redirect(w, r, "/access", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(context.Background(), "", "chrome_154", "zh-CN", 10)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer c.Close()
+	c.WindowsWebView = true
+	c.AcceptLanguage = "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7"
+	c.ClientTimezone = "Asia/Shanghai"
+
+	hdr, _, authErr, err := c.exchangeHatchSessViaOIDCWithURLs(
+		context.Background(),
+		"FRL_WIN_TOK",
+		srv.URL+"/api/oidc/start",
+		srv.URL+"/oidc_callback_uri/",
+		srv.URL+"/oidc/callback",
+	)
+	if err != nil || authErr || !strings.Contains(hdr, "hatch_sess=win_sess_1") {
+		t.Fatalf("unexpected result: hdr=%q authErr=%v err=%v", hdr, authErr, err)
+	}
+	for _, p := range []string{"/api/oidc/start", "/oidc_callback_uri/", "/oidc/callback"} {
+		got := seen[p]
+		if got.TZ != "" {
+			t.Fatalf("%s Windows WebView OIDC must omit X-Hatch-Client-Timezone, got %q", p, got.TZ)
+		}
+		if got.UA != WindowsWebViewUA {
+			t.Fatalf("%s UA mismatch: %q", p, got.UA)
+		}
+	}
+	for _, p := range []string{"/api/oidc/start", "/oidc/callback"} {
+		got := seen[p]
+		if got.SecCH != WindowsWebViewSecCHUA || got.FetchMode != "navigate" || got.FetchDest != "document" || got.UpgradeIR != "1" {
+			t.Fatalf("%s unexpected Windows navigation headers: %+v", p, got)
+		}
+	}
+}

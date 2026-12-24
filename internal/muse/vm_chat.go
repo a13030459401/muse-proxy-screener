@@ -1174,14 +1174,73 @@ func (e *Engine) OpenAccountVMSession(ctx context.Context, acc *store.AccountRec
 	if refreshed || (vmInfo.VMID != "" && strings.TrimSpace(acc.VMID) == "") {
 		e.mergeRefreshedTokensToAccount(acc, origSess, mc, vmInfo.VMID)
 	}
+
+	isWin := strings.EqualFold(mc.Platform, ClientModeWindows)
+	embedSessionID := ""
+	embedPageLoadMs := int64(0)
+	var (
+		chandraDone chan struct{}
+		webCancel   context.CancelFunc
+		webDone     chan struct{}
+	)
+	if isWin {
+		embedSessionID = uuid.NewString()
+		embedPageLoadMs = time.Now().UnixMilli()
+		if strings.TrimSpace(mc.AccessToken) != "" {
+			chandraDone = make(chan struct{})
+			uidInt := parseUIDInt64(mc)
+			go func() {
+				defer close(chandraDone)
+				_, _ = mc.SendChandraEvent("hatch_page_load", "app_root", "page_load", "app_load", WindowsWebViewUA, embedSessionID, uidInt)
+			}()
+		}
+		if HasWebSessionCookies(acc.Cookies) {
+			webCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+			if wc, wcErr := mc.CompanionWebClient(webCtx); wcErr == nil && wc != nil {
+				webCancel = cancel
+				webDone = make(chan struct{})
+				ckCopy := acc.Cookies
+				vmIDCopy := vmInfo.VMID
+				go func() {
+					defer close(webDone)
+					defer cancel()
+					defer wc.Close()
+					wc.LoadCookiesHeader(ckCopy)
+					_ = wc.RunWindowsEmbedBootstrap(embedSessionID, vmIDCopy, embedPageLoadMs, nil)
+				}()
+			} else {
+				cancel()
+			}
+		}
+	}
+	waitChandra := func() {
+		if chandraDone != nil {
+			<-chandraDone
+			chandraDone = nil
+		}
+	}
+	cancelWeb := func() {
+		if webCancel != nil {
+			webCancel()
+			webCancel = nil
+		}
+		if webDone != nil {
+			<-webDone
+			webDone = nil
+		}
+	}
+
 	var gw *NoiseGatewayClient
 	var gwErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
+			// Ensure Chandra goroutine is done before calling mc.FetchVMs() (race-free).
+			waitChandra()
 			// Cold SUSPENDED VMs can return HTTP 502 on Noise ingress right after wake; wait and refresh VM info.
 			wait := time.Duration(attempt) * 4 * time.Second
 			select {
 			case <-ctx.Done():
+				cancelWeb()
 				mc.Close()
 				return nil, nil, nil, uri, exitIP, ctx.Err()
 			case <-time.After(wait):
@@ -1205,15 +1264,21 @@ func (e *Engine) OpenAccountVMSession(ctx context.Context, acc *store.AccountRec
 		}
 		// On first HTTP 502/503/504, probe checkpoint/status (~1s) before sleeping/retrying dead VMs.
 		if attempt == 0 {
+			waitChandra()
 			if cpDeadErr := probeCheckpointDeadFast(mc); cpDeadErr != nil {
 				gwErr = fmt.Errorf("%w (%v)", cpDeadErr, gwErr)
 				break
 			}
 		}
 	}
+	waitChandra()
 	if gwErr != nil {
+		cancelWeb()
 		mc.Close()
 		return nil, nil, nil, uri, exitIP, gwErr
+	}
+	if isWin {
+		_, _ = sendNoisePresencePing(ctx, gw, mc, vmInfo)
 	}
 	return mc, vmInfo, gw, uri, exitIP, nil
 }

@@ -229,20 +229,43 @@ func (e *Engine) ChatProbeAccount(ctx context.Context, accID int64, opts ChatPro
 			}
 		}
 
-		// 3) Check Web hatch_sess via GET /api/session if available
+		// 3) Check Web hatch_sess (full Windows 7.16.0.0 Embed bootstrap when WindowsWebView, else GET /api/session)
+		embedSessionID := uuid.NewString()
+		embedPageLoadMs := time.Now().UnixMilli()
 		if hasWeb {
 			if wc == nil && mc != nil {
 				wc, _ = mc.CompanionWebClient(ctx)
 			}
 			if wc != nil {
 				wc.LoadCookiesHeader(acc.Cookies)
-				sc, sm, sErr := wc.SessionStatus()
-				res.SessionStatus = sc
-				sessOK := sErr == nil && sc == 200 && sm != nil
-				res.SessionOK = &sessOK
-				if acc.VMID == "" && sm != nil {
-					if vid := extractVMID(sm); vid != "" {
-						acc.VMID = vid
+				var sc int
+				if wc.WindowsWebView {
+					bootRes := wc.RunWindowsEmbedBootstrap(embedSessionID, acc.VMID, embedPageLoadMs, nil)
+					sc = bootRes.SessionStatus
+					res.SessionStatus = sc
+					sessOK := sc == 200
+					res.SessionOK = &sessOK
+					if acc.VMID == "" && bootRes.VMID != "" {
+						acc.VMID = bootRes.VMID
+					}
+					if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
+						acc.Cookies = freshHdr
+						merged := mergeCookieExpiryMaps(ParseCookiesExpJSON(acc.CookiesExpJSON), freshExps)
+						if ej := ExportCookiesExpJSON(merged); ej != "" {
+							acc.CookiesExpJSON = ej
+						}
+					}
+				} else {
+					var sm map[string]any
+					var sErr error
+					sc, sm, sErr = wc.SessionStatus()
+					res.SessionStatus = sc
+					sessOK := sErr == nil && sc == 200 && sm != nil
+					res.SessionOK = &sessOK
+					if acc.VMID == "" && sm != nil {
+						if vid := extractVMID(sm); vid != "" {
+							acc.VMID = vid
+						}
 					}
 				}
 				if sc == 401 && mc == nil {
@@ -281,10 +304,17 @@ func (e *Engine) ChatProbeAccount(ctx context.Context, accID int64, opts ChatPro
 			_, _ = e.Store.UpsertAccount(acc)
 		}
 
-		gw, gwErr := DialNoiseGatewayWithOptions(ctx, BuildNoiseDialOptions(mc, vmInfo, uri))
+		if strings.EqualFold(mc.Platform, ClientModeWindows) && strings.TrimSpace(mc.AccessToken) != "" {
+			_, _ = mc.SendChandraEvent("hatch_page_load", "app_root", "page_load", "app_load", WindowsWebViewUA, embedSessionID, parseUIDInt64(mc))
+		}
+
+		gw, gwErr := DialNoiseGatewayWithOptions(ctx, buildVMNoiseDialOpts(mc, vmInfo, uri))
 		if gwErr != nil {
 			cleanup()
 			return finish("warn", fmt.Sprintf("Noise VM 网关建连失败（未标死号）: %v", gwErr))
+		}
+		if strings.EqualFold(mc.Platform, ClientModeWindows) {
+			_, _ = sendNoisePresencePing(ctx, gw, mc, vmInfo)
 		}
 
 		// Mode B probe: GET /api/server/status (zero quota)

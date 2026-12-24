@@ -109,10 +109,20 @@ func (b *ClientBundle) NewSiblingBundle(ctx context.Context, proxyURI, profileNa
 
 func SelectProfile(name string) profiles.ClientProfile {
 	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "win_schannel", "windows_schannel", "schannel":
+		return WindowsSChannelProfile
 	case "chrome133", "chrome_133":
 		return profiles.Chrome_133
 	case "chrome144", "chrome_144":
 		return profiles.Chrome_144
+	case "chrome146", "chrome_146":
+		return profiles.Chrome_146
+	case "chrome150", "chrome_150":
+		return profiles.Chrome_150
+	case "chrome152", "chrome_152":
+		return profiles.Chrome_152
+	case "chrome154", "chrome_154", "edge159", "edge_159":
+		return profiles.Chrome_154
 	case "chrome124", "chrome_124":
 		return profiles.Chrome_124
 	case "chrome120", "chrome_120":

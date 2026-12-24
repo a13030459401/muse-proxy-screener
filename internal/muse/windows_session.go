@@ -2,6 +2,9 @@ package muse
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +13,9 @@ import (
 	"io"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -20,12 +25,13 @@ import (
 
 const (
 	// Reversed verbatim from official Windows Muse 7.16.0.0 (Muse.Auth.dll / Muse.Core.dll) & live Fiddler capture.
-	MetaConfigEndpointURL            = "https://api.meta.ai/metaconfig/metaconfig"
-	MetaConfigSessionlessEndpointURL = "https://meta.graph.meta.com/mobileconfigsessionless"
-	GatewayNodeAppID                 = "1831149514895559"
-	IOSAppID                         = "1408214714122653"
-	nodeServiceDaemon                = uint32(0) // Meta.TigonNoise.TnService.Daemon = 0
-	defaultNodeDwellSec              = 12
+	MetaConfigEndpointURL                = "https://api.meta.ai/metaconfig/metaconfig"
+	MetaConfigSessionlessEndpointURL     = "https://meta.graph.meta.com/mobileconfigsessionless"
+	DefaultWindowsSessionlessClientToken = "e827924734efc15cd3a921d19fe489f0"
+	GatewayNodeAppID                     = "1831149514895559"
+	IOSAppID                             = "1408214714122653"
+	nodeServiceDaemon                    = uint32(0) // Meta.TigonNoise.TnService.Daemon = 0
+	defaultNodeDwellSec                  = 12
 )
 
 // nativeMetaConfigParams matches the exact 138 params across 11 namespaces for Windows Muse 7.16.0.0
@@ -339,6 +345,42 @@ func applyWindowsMetaConfigHeaderOrder(req *http.Request) {
 	}
 }
 
+// readDecodedResponseBody reads up to limit bytes and decompresses gzip (magic 0x1f 0x8b)
+// or deflate (zlib RFC 1950 then raw deflate fallback) payloads when Accept-Encoding is set explicitly.
+func readDecodedResponseBody(resp *http.Response, limit int64) ([]byte, error) {
+	if resp == nil || resp.Body == nil {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		gr, gErr := gzip.NewReader(bytes.NewReader(raw))
+		if gErr == nil {
+			defer gr.Close()
+			if dec, dErr := io.ReadAll(io.LimitReader(gr, limit)); dErr == nil {
+				return dec, nil
+			}
+		}
+		return raw, nil
+	}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Encoding")), "deflate") && len(raw) > 0 {
+		if zr, zErr := zlib.NewReader(bytes.NewReader(raw)); zErr == nil {
+			defer zr.Close()
+			if dec, dErr := io.ReadAll(io.LimitReader(zr, limit)); dErr == nil {
+				return dec, nil
+			}
+		}
+		fr := flate.NewReader(bytes.NewReader(raw))
+		defer fr.Close()
+		if dec, dErr := io.ReadAll(io.LimitReader(fr, limit)); dErr == nil {
+			return dec, nil
+		}
+	}
+	return raw, nil
+}
+
 // FetchMetaConfig sends POST https://api.meta.ai/metaconfig/metaconfig over the client's exact proxy & TLS profile.
 func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverride string) *MetaConfigResult {
 	t0 := time.Now()
@@ -354,10 +396,14 @@ func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverrid
 	}
 	queries := BuildMetaConfigQueries()
 	res.QueryCount = len(queries)
-	bodyBytes, err := json.Marshal(map[string]any{
-		"fetch_type": "ASYNC_FULL",
-		"queries":    queries,
-		"unit_type":  2,
+	bodyBytes, err := json.Marshal(struct {
+		FetchType string   `json:"fetch_type"`
+		Queries   []string `json:"queries"`
+		UnitType  int      `json:"unit_type"`
+	}{
+		FetchType: "ASYNC_FULL",
+		Queries:   queries,
+		UnitType:  2,
 	})
 	if err != nil {
 		res.ErrorDetail = err.Error()
@@ -379,6 +425,7 @@ func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverrid
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
 	var ua string
 	if mc.Platform == ClientModeWindows || strings.TrimSpace(mc.Platform) == "" {
 		ua = NormalizeWindowsNativeUserAgent(mc.UserAgent, mc.Lang, mc.windowsOS)
@@ -399,7 +446,7 @@ func FetchMetaConfig(ctx context.Context, mc *StefiMobileClient, endpointOverrid
 	}
 	defer resp.Body.Close()
 	res.StatusCode = resp.StatusCode
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	raw, _ := readDecodedResponseBody(resp, 512*1024)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(raw))
 		if len(msg) > 300 {
@@ -440,10 +487,14 @@ func FetchMetaConfigLite(ctx context.Context, mc *StefiMobileClient, endpointOve
 		res.ErrorDetail = "abra_token_missing"
 		return res
 	}
-	bodyBytes, err := json.Marshal(map[string]any{
-		"queries":    []string{"hatch_web:hatch_activation:hatch_agreement_url:hatch_use_ccv_redirect"},
-		"fetch_type": "ASYNC_FULL",
-		"unit_type":  2,
+	bodyBytes, err := json.Marshal(struct {
+		Queries   []string `json:"queries"`
+		FetchType string   `json:"fetch_type"`
+		UnitType  int      `json:"unit_type"`
+	}{
+		Queries:   []string{"hatch_web:hatch_activation:hatch_agreement_url:hatch_use_ccv_redirect"},
+		FetchType: "ASYNC_FULL",
+		UnitType:  2,
 	})
 	if err != nil {
 		res.ErrorDetail = err.Error()
@@ -465,6 +516,7 @@ func FetchMetaConfigLite(ctx context.Context, mc *StefiMobileClient, endpointOve
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-API-Version", "1.0.0")
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
 	req.Header.Set("User-Agent", BuildWindowsShortUserAgent())
 	applyWindowsMetaConfigHeaderOrder(req)
 	resp, err := mc.Bundle.Client.Do(req)
@@ -475,7 +527,7 @@ func FetchMetaConfigLite(ctx context.Context, mc *StefiMobileClient, endpointOve
 	}
 	defer resp.Body.Close()
 	res.StatusCode = resp.StatusCode
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	raw, _ := readDecodedResponseBody(resp, 256*1024)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(raw))
 		if len(msg) > 300 {
@@ -523,12 +575,9 @@ func FetchMetaConfigSessionless(ctx context.Context, mc *StefiMobileClient, clie
 	if devID == "" {
 		devID = strings.ToUpper(uuid.NewString())
 	}
-	form := url.Values{}
-	form.Set("queries", string(qBytes))
-	form.Set("device_id", devID)
-	form.Set("unit_type", "1")
-	form.Set("api_version", "9")
-	form.Set("fetch_type", "ASYNC_FULL")
+	formBody := "queries=" + url.QueryEscape(string(qBytes)) +
+		"&device_id=" + url.QueryEscape(devID) +
+		"&unit_type=1&api_version=9&fetch_type=ASYNC_FULL"
 
 	target := strings.TrimSpace(endpointOverride)
 	if target == "" {
@@ -538,13 +587,14 @@ func FetchMetaConfigSessionless(ctx context.Context, mc *StefiMobileClient, clie
 	if reqCtx == nil {
 		reqCtx = context.Background()
 	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, strings.NewReader(formBody))
 	if err != nil {
 		res.ErrorDetail = err.Error()
 		return res
 	}
 	req.Header.Set("Authorization", fmt.Sprintf("OAuth FRL|%s|%s", WindowsNativeAppID, ct))
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	var ua string
 	if mc.Platform == ClientModeWindows || strings.TrimSpace(mc.Platform) == "" {
@@ -565,7 +615,7 @@ func FetchMetaConfigSessionless(ctx context.Context, mc *StefiMobileClient, clie
 	}
 	defer resp.Body.Close()
 	res.StatusCode = resp.StatusCode
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	raw, _ := readDecodedResponseBody(resp, 512*1024)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(raw))
 		if len(msg) > 300 {
@@ -600,8 +650,10 @@ type NodeSessionOptions struct {
 	PingPath           string // optional ping path override (default "/api/ping"; iOS "/connection/ping")
 	RuntimeStatePath   string // optional runtime-state path override (default "/client/runtime-state"; iOS "/api/client/runtime-state")
 	IncludeNoiseConnID bool   // optional x-noise-connection-id header for iOS gray testing
-	SendRuntimeState   bool   // default true
-	SkipMetaConfig     bool
+	SendRuntimeState    bool                                                     // default true
+	WarmEmbedSession    bool                                                     // query read-only Embed RPCs over dedicated #64 WS (fallback #61)
+	EmbedGatewayFactory func(context.Context) (*NoiseGatewayClient, error)       // optional factory for #64 WebView2 Noise WS
+	SkipMetaConfig      bool
 	MetaConfigURL      string         // test override
 	GatewayAuthToken   string         // optional bearer token for Node RPC headers
 	PreFetchedVMs      map[string]any // optional cached /fetch_vms payload to avoid duplicate fetch
@@ -648,6 +700,8 @@ type NodeSessionResult struct {
 	RuntimeStateResp   string            `json:"runtime_state_response,omitempty"`
 	MetaConfig         *MetaConfigResult `json:"metaconfig,omitempty"`
 	MetaConfigLite     *MetaConfigResult `json:"metaconfig_lite,omitempty"`
+	EmbedNoiseOK       bool              `json:"embed_noise_ok,omitempty"`
+	EmbedRPCMetrics    []EmbedRPCMetric  `json:"-"`
 	DwellMs            int64             `json:"dwell_ms"`
 	TotalMs            int64             `json:"total_ms"`
 	Error              string            `json:"error,omitempty"`
@@ -836,10 +890,12 @@ func RunWindowsNodeSession(ctx context.Context, gw *NoiseGatewayClient, nodeID s
 	}
 
 	// 2. Register node capabilities
+	regStart := time.Now()
 	regPayload := buildRegisterCapabilitiesPayload(nodeID, opts.Platform, opts.DisplayName, opts.AppVersion)
 	regCtx, regCancel := context.WithTimeout(ctx, 12*time.Second)
 	regCode, _, regBody, regErr := gw.DoHTTPWithService(regCtx, nodeServiceDaemon, "POST", "/client/register-capabilities", rpcHdrs, regPayload)
 	regCancel()
+	regDur := time.Since(regStart)
 	res.RegisterStatus = regCode
 	if regErr != nil {
 		logf("[Node] register-capabilities error: %v", regErr)
@@ -850,6 +906,13 @@ func RunWindowsNodeSession(ctx context.Context, gw *NoiseGatewayClient, nodeID s
 			res.Registered = true
 			res.DaemonCapabilities = extractStringSlice(parsed["capabilities"])
 			res.RejectedIDs = extractStringSlice(parsed["rejected_ids"])
+			if opts.WarmEmbedSession {
+				res.EmbedRPCMetrics = append(res.EmbedRPCMetrics, EmbedRPCMetric{
+					Method:     "client.register_capabilities",
+					DurationNs: regDur.Nanoseconds(),
+					OriginMs:   regStart.UnixMilli(),
+				})
+			}
 			logf("[Node] registered %s (HTTP %d, daemon_caps=%d)", nodeID, regCode, len(res.DaemonCapabilities))
 		} else {
 			res.Error = "register_rejected: " + errMsg
@@ -916,6 +979,30 @@ func RunWindowsNodeSession(ctx context.Context, gw *NoiseGatewayClient, nodeID s
 		} else {
 			logf("[Node] runtime-state app_visibility=foreground HTTP %d resp=%s", rsCode, rsStr)
 		}
+	}
+
+	// 4.5. Optional Embed session warmup over dedicated #64 WebView2 Noise WS (fallback to #61).
+	if opts.WarmEmbedSession && ctx.Err() == nil {
+		var warmed []EmbedRPCMetric
+		usedDedicated := false
+		if opts.EmbedGatewayFactory != nil {
+			dCtx, dCancel := context.WithTimeout(ctx, 8*time.Second)
+			embedGW, dErr := opts.EmbedGatewayFactory(dCtx)
+			dCancel()
+			if dErr == nil && embedGW != nil {
+				usedDedicated = true
+				res.EmbedNoiseOK = true
+				logf("[Node] #64 WebView2 embed noise connected")
+				warmed = runWindowsEmbedNoiseWarmup(ctx, embedGW, logf)
+				_ = embedGW.Close()
+			} else if dErr != nil {
+				logf("[Node] #64 WebView2 embed noise dial skipped/fallback: %v", dErr)
+			}
+		}
+		if !usedDedicated {
+			warmed = runWindowsEmbedNoiseWarmup(ctx, gw, logf)
+		}
+		res.EmbedRPCMetrics = append(res.EmbedRPCMetrics, warmed...)
 	}
 
 	// 5. Human-like brief dwell before closing stream + WS
@@ -995,6 +1082,9 @@ func ConnectAndRunWindowsNodeSession(ctx context.Context, mc *StefiMobileClient,
 		}
 		dialOpts.OmitSubprotocol = true
 		dialOpts.OmitUserAgent = true
+		if strings.TrimSpace(dialOpts.TLSProfile) == "" {
+			dialOpts.TLSProfile = "win_schannel"
+		}
 	}
 	gw, gwErr := DialNoiseGatewayWithOptions(ctx, dialOpts)
 	if gwErr != nil {
@@ -1006,10 +1096,106 @@ func ConnectAndRunWindowsNodeSession(ctx context.Context, mc *StefiMobileClient,
 	if opts.GatewayAuthToken == "" {
 		opts.GatewayAuthToken = vmInfo.AuthToken
 	}
+	if opts.WarmEmbedSession && opts.EmbedGatewayFactory == nil && (strings.EqualFold(opts.Platform, ClientModeWindows) || strings.TrimSpace(opts.Platform) == "") {
+		opts.EmbedGatewayFactory = func(dCtx context.Context) (*NoiseGatewayClient, error) {
+			return DialNoiseGatewayWithOptions(dCtx, BuildWindowsEmbedNoiseDialOptions(mc, vmInfo, proxyURI))
+		}
+	}
 	nodeRes := RunWindowsNodeSession(ctx, gw, nodeID, opts)
 	nodeRes.VMID = vmInfo.VMID
 	nodeRes.MetaConfig = res.MetaConfig
 	nodeRes.MetaConfigLite = res.MetaConfigLite
 	nodeRes.TotalMs = time.Since(t0).Milliseconds()
 	return nodeRes
+}
+
+func runWindowsEmbedNoiseWarmup(ctx context.Context, gw *NoiseGatewayClient, logf func(string, ...any)) []EmbedRPCMetric {
+	if gw == nil || ctx.Err() != nil {
+		return nil
+	}
+	endpoints := []struct {
+		path   string
+		method string
+	}{
+		{"/api/server/status", "vm.health"},
+		{"/api/session/list", "sessions.list"},
+		{"/api/session/has-unread-threads", "sessions.has_unread_threads"},
+		{"/api/chat/unread-count", "chat.unread_count"},
+		{"/peers/status", "peers.status"},
+		{"/peers/connections", "peers.connections"},
+		{"/peers/inbox", "peers.inbox"},
+	}
+	embedHdrs := []NoiseHeader{{Name: "accept", Value: "application/json"}}
+	results := make([]*EmbedRPCMetric, len(endpoints))
+	var wg sync.WaitGroup
+	for i, ep := range endpoints {
+		wg.Add(1)
+		go func(idx int, path, method string) {
+			defer wg.Done()
+			if ctx.Err() != nil {
+				return
+			}
+			tStart := time.Now()
+			wCtx, wCancel := context.WithTimeout(ctx, 6*time.Second)
+			sc, _, _, wErr := gw.DoHTTPWithService(wCtx, nodeServiceDaemon, "GET", path, embedHdrs, nil)
+			wCancel()
+			dur := time.Since(tStart)
+			if wErr == nil && sc >= 200 && sc < 300 {
+				results[idx] = &EmbedRPCMetric{
+					Method:     method,
+					DurationNs: dur.Nanoseconds(),
+					OriginMs:   tStart.UnixMilli(),
+				}
+				if logf != nil {
+					logf("[Node] embed warmup %s HTTP %d (%dms)", method, sc, dur.Milliseconds())
+				}
+			} else if wErr != nil && logf != nil {
+				logf("[Node] embed warmup %s error: %v", method, wErr)
+			}
+		}(i, ep.path, ep.method)
+	}
+	wg.Wait()
+	out := make([]EmbedRPCMetric, 0, len(endpoints))
+	for _, m := range results {
+		if m != nil {
+			out = append(out, *m)
+		}
+	}
+	return out
+}
+
+func parseUIDInt64(mc *StefiMobileClient) int64 {
+	if mc == nil {
+		return 0
+	}
+	if uid, err := strconv.ParseInt(strings.TrimSpace(mc.AbraUserID), 10, 64); err == nil && uid != 0 {
+		return uid
+	}
+	if uid, err := strconv.ParseInt(strings.TrimSpace(mc.FRLAccountID), 10, 64); err == nil && uid != 0 {
+		return uid
+	}
+	return 0
+}
+
+func sendNoisePresencePing(ctx context.Context, gw *NoiseGatewayClient, mc *StefiMobileClient, vmInfo *VMInfo) (int, error) {
+	if gw == nil {
+		return 0, nil
+	}
+	pingPath := "/api/ping"
+	appID := GatewayNodeAppID
+	noiseConnID := ""
+	if mc != nil && strings.EqualFold(mc.Platform, ClientModeIOS) {
+		pingPath = "/connection/ping"
+		appID = IOSAppID
+		noiseConnID = uuid.NewString()
+	}
+	authTok := ""
+	if vmInfo != nil {
+		authTok = vmInfo.AuthToken
+	}
+	hdrs := nodeRPCHeaders(authTok, appID, noiseConnID)
+	pCtx, pCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer pCancel()
+	code, _, _, err := gw.DoHTTPWithService(pCtx, nodeServiceDaemon, "POST", pingPath, hdrs, []byte(`{"presence":"active"}`))
+	return code, err
 }

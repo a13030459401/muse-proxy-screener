@@ -402,3 +402,10 @@ func TestVMTransitionalAssistantDetection(t *testing.T) {
 		t.Fatalf("expected pending work=false when assistant message is last")
 	}
 }
+
+func TestSendNoisePresencePingNilSafe(t *testing.T) {
+	code, err := sendNoisePresencePing(context.Background(), nil, &StefiMobileClient{Platform: ClientModeWindows}, nil)
+	if err != nil || code != 0 {
+		t.Fatalf("expected (0, nil) for nil gateway, got (%d, %v)", code, err)
+	}
+}

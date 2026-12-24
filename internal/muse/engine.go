@@ -1869,8 +1869,17 @@ func (e *Engine) registerMobileOnce(
 	dob := RandomDOB()
 	e.log(opt.LogFn, "[%s] 目标邮箱=%s 姓名=%s %s (%s %s) 生日=%s", modeTag, email, lastName, firstName, lastPinyin, firstPinyin, dob)
 
-	// Step 1: Start Stefi session (+ Windows consent / saved_accounts / iOS onboarding prefetch & warmup)
+	// Step 1: Start Stefi session (+ Windows #22 sessionless metaconfig / consent / saved_accounts / iOS onboarding prefetch & warmup)
 	if mode == ClientModeWindows {
+		sessionlessTok := DefaultWindowsSessionlessClientToken
+		if e.Store != nil {
+			if custom := strings.TrimSpace(e.Store.GetSettingDefault("windows_sessionless_client_token", "")); custom != "" {
+				sessionlessTok = custom
+			}
+		}
+		if slRes := FetchMetaConfigSessionless(ctx, c, sessionlessTok, ""); slRes != nil && !slRes.OK {
+			e.log(opt.LogFn, "[%s] [MetaConfig-Sessionless] 跳过/失败 (%s, %dms)", modeTag, slRes.ErrorDetail, slRes.DurationMs)
+		}
 		_, _ = c.CookieConsentStatus()
 	}
 	if _, err := c.Start(""); err != nil {
@@ -2079,6 +2088,14 @@ func (e *Engine) registerMobileOnce(
 	// Step 5: Native post-registration sequence
 	if mode == ClientModeWindows {
 		_, _ = c.OnboardingStatuses(localeUnderscore(c.Lang))
+		if e.Store == nil || e.Store.GetSettingDefault("keepalive_metaconfig_enabled", "true") != "false" {
+			if liteRes := FetchMetaConfigLite(ctx, c, ""); liteRes != nil && !liteRes.OK {
+				e.log(opt.LogFn, "[%s] [MetaConfig-Lite] 跳过/失败 (%s, %dms)", modeTag, liteRes.ErrorDetail, liteRes.DurationMs)
+			}
+			if mcRes := FetchMetaConfig(ctx, c, ""); mcRes != nil && !mcRes.OK {
+				e.log(opt.LogFn, "[%s] [MetaConfig] 跳过/失败 (%s, %dms)", modeTag, mcRes.ErrorDetail, mcRes.DurationMs)
+			}
+		}
 		_, _ = c.SaveAccount()
 		if strings.TrimSpace(c.DBLAccountCUID) == "" || strings.TrimSpace(c.DBLNonce) == "" {
 			_, _ = c.DBLProvision()
@@ -2938,7 +2955,127 @@ func (e *Engine) completeLiveMobileAccount(ctx context.Context, c *StefiMobileCl
 			}
 		}
 	}
+	if c.Platform == ClientModeWindows && strings.TrimSpace(c.AccessToken) != "" {
+		e.runWindowsPostRegisterHandshake(ctx, c, activeClient, acc, opt.LogFn, modeTag)
+	}
 	saveProgress()
+}
+
+func (e *Engine) runWindowsPostRegisterHandshake(ctx context.Context, mc *StefiMobileClient, existingWC *Client, acc *store.AccountRecord, logFn func(string), modeTag string) {
+	e.runWindowsPostRegisterHandshakeWithOpts(ctx, mc, existingWC, acc, nil, logFn, modeTag)
+}
+
+func (e *Engine) runWindowsPostRegisterHandshakeWithOpts(
+	ctx context.Context,
+	mc *StefiMobileClient,
+	existingWC *Client,
+	acc *store.AccountRecord,
+	nodeOptsOverride *NodeSessionOptions,
+	logFn func(string),
+	modeTag string,
+) {
+	if mc == nil || acc == nil || strings.TrimSpace(mc.AccessToken) == "" {
+		return
+	}
+	hCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	nodeID := ResolveOrCreateNodeID(acc, mc)
+	embedSessionID := uuid.NewString()
+	embedPageLoadMs := time.Now().UnixMilli()
+
+	wc := existingWC
+	createdWC := false
+	hasWeb := HasWebSessionCookies(acc.Cookies)
+	if hasWeb {
+		if wc == nil {
+			if tmpWC, err := mc.CompanionWebClient(hCtx); err == nil {
+				wc = tmpWC
+				createdWC = true
+			}
+		}
+		if wc != nil {
+			wc.LoadCookiesHeader(acc.Cookies)
+		}
+	}
+	if createdWC && wc != nil {
+		defer wc.Close()
+	}
+
+	preAuthCheckDone := false
+	preAuthCheckStatus := 0
+	webAccessTok := ""
+	if wc != nil && hasWeb {
+		if acSt, acMap, acErr := wc.AuthCheck(); acErr == nil {
+			preAuthCheckDone = true
+			preAuthCheckStatus = acSt
+			if t, _ := acMap["access_token"].(string); strings.TrimSpace(t) != "" {
+				webAccessTok = strings.TrimSpace(t)
+			}
+		}
+	}
+	if webAccessTok == "" {
+		webAccessTok = strings.TrimSpace(mc.AccessToken)
+	}
+	_, _ = mc.VerifyOAuthToken(webAccessTok)
+	_, _ = mc.OnboardingStatusesBare()
+	chandraOK := false
+	if _, cErr := mc.SendChandraEvent("hatch_page_load", "app_root", "page_load", "app_load", WindowsWebViewUA, embedSessionID, parseUIDInt64(mc)); cErr == nil {
+		chandraOK = true
+	}
+	_, _ = mc.OnboardingStatusesLocaleOnly(localeUnderscore(mc.Lang))
+
+	nodeOpts := NodeSessionOptions{
+		DwellDuration:    1500 * time.Millisecond,
+		Platform:         ClientModeWindows,
+		AppVersion:       WindowsBuildVersion,
+		DisplayName:      "Windows PC",
+		SendRuntimeState: true,
+		WarmEmbedSession: true,
+		SkipMetaConfig:   true,
+		LogFn:            logFn,
+	}
+	if nodeOptsOverride != nil {
+		nodeOpts = *nodeOptsOverride
+	}
+	nodeRes := ConnectAndRunWindowsNodeSession(hCtx, mc, acc, mc.ProxyURI, nodeOpts)
+	if nodeRes != nil && nodeRes.VMID != "" && acc.VMID == "" {
+		acc.VMID = nodeRes.VMID
+	}
+
+	falcoOK := false
+	if wc != nil && hasWeb {
+		var embedMetrics []EmbedRPCMetric
+		if nodeRes != nil {
+			embedMetrics = nodeRes.EmbedRPCMetrics
+		}
+		bootRes := wc.RunWindowsEmbedBootstrapWithOptions(embedSessionID, acc.VMID, embedPageLoadMs, embedMetrics, preAuthCheckDone)
+		if bootRes != nil {
+			if preAuthCheckDone && bootRes.AuthCheckStatus == 0 {
+				bootRes.AuthCheckStatus = preAuthCheckStatus
+			}
+			if acc.VMID == "" && bootRes.VMID != "" {
+				acc.VMID = bootRes.VMID
+			}
+			falcoOK = bootRes.FalcoPostedOK
+			if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
+				acc.Cookies = freshHdr
+				existingExps := ParseCookiesExpJSON(acc.CookiesExpJSON)
+				merged := mergeCookieExpiryMaps(existingExps, freshExps)
+				if ej := ExportCookiesExpJSON(merged); ej != "" {
+					acc.CookiesExpJSON = ej
+				}
+			}
+		}
+	}
+
+	wsOK, regOK, embedWSOK := false, false, false
+	if nodeRes != nil {
+		wsOK = nodeRes.WSOK
+		regOK = nodeRes.Registered
+		embedWSOK = nodeRes.EmbedNoiseOK
+	}
+	e.log(logFn, "[%s] [首次上线握手] node=%s ws=%v reg=%v embed_ws=%v chandra=%v falco=%v", modeTag, nodeID, wsOK, regOK, embedWSOK, chandraOK, falcoOK)
 }
 
 func (e *Engine) completeLiveAccount(ctx context.Context, c *Client, acc *store.AccountRecord, opt RegisterOptions) {
