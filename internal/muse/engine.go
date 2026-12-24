@@ -30,9 +30,10 @@ type Engine struct {
 	actUseCount      map[int64]int
 	actDailyUsed     map[string]int
 	actLastFirstID   int64
-	actCooldownUntil map[int64]time.Time
-	actExitCooldown  map[string]time.Time
-	actFailStreak    map[int64]int
+	actCooldownUntil    map[int64]time.Time
+	actExitCooldown     map[string]time.Time
+	actEndpointCooldown map[string]time.Time
+	actFailStreak       map[int64]int
 	actLastFailAt    map[int64]time.Time
 	actInFlight      map[int64]int
 	actRRCursor      uint64
@@ -46,9 +47,10 @@ func NewEngine(st *store.Store) *Engine {
 		Store:            st,
 		actUseCount:      map[int64]int{},
 		actDailyUsed:     map[string]int{},
-		actCooldownUntil: map[int64]time.Time{},
-		actExitCooldown:  map[string]time.Time{},
-		actFailStreak:    map[int64]int{},
+		actCooldownUntil:    map[int64]time.Time{},
+		actExitCooldown:     map[string]time.Time{},
+		actEndpointCooldown: map[string]time.Time{},
+		actFailStreak:       map[int64]int{},
 		actLastFailAt:    map[int64]time.Time{},
 		actInFlight:      map[int64]int{},
 	}
@@ -82,6 +84,9 @@ func (e *Engine) ensureActivationMapsLocked() {
 	if e.actExitCooldown == nil {
 		e.actExitCooldown = map[string]time.Time{}
 	}
+	if e.actEndpointCooldown == nil {
+		e.actEndpointCooldown = map[string]time.Time{}
+	}
 	if e.actFailStreak == nil {
 		e.actFailStreak = map[int64]int{}
 	}
@@ -112,7 +117,26 @@ func (e *Engine) acquireActivationProxy(proxyID int64) func() {
 	}
 }
 
+func actProxyFailBucket(failCount int) int {
+	switch {
+	case failCount <= 0:
+		return 0
+	case failCount <= 2:
+		return 1
+	case failCount <= 5:
+		return 2
+	case failCount <= 15:
+		return 3
+	default:
+		return 4
+	}
+}
+
 func (e *Engine) recordActivationDialFailure(proxyID int64, exitIP, reason string, logFn func(string)) {
+	e.recordActivationDialFailureWithURI(proxyID, exitIP, "", reason, logFn)
+}
+
+func (e *Engine) recordActivationDialFailureWithURI(proxyID int64, exitIP, uri, reason string, logFn func(string)) {
 	if proxyID <= 0 {
 		return
 	}
@@ -137,6 +161,9 @@ func (e *Engine) recordActivationDialFailure(proxyID int64, exitIP, reason strin
 	e.actCooldownUntil[proxyID] = now.Add(cool)
 	if ip := strings.TrimSpace(exitIP); ip != "" {
 		e.actExitCooldown[ip] = now.Add(cool)
+	}
+	if ep := ProxyEndpointKey(uri); ep != "" {
+		e.actEndpointCooldown[ep] = now.Add(cool)
 	}
 	e.actRotMu.Unlock()
 	if e.Store != nil {
@@ -188,6 +215,20 @@ func (e *Engine) isActivationExitCooling(exitIP string) bool {
 	return ok && until.After(time.Now())
 }
 
+func (e *Engine) isActivationEndpointCooling(uri string) bool {
+	ep := ProxyEndpointKey(uri)
+	if ep == "" {
+		return false
+	}
+	e.actRotMu.Lock()
+	defer e.actRotMu.Unlock()
+	if e.actEndpointCooldown == nil {
+		return false
+	}
+	until, ok := e.actEndpointCooldown[ep]
+	return ok && until.After(time.Now())
+}
+
 func (e *Engine) clearActivationExitFailure(exitIP string) {
 	ip := strings.TrimSpace(exitIP)
 	if ip == "" {
@@ -225,6 +266,12 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 				continue
 			}
 		}
+		if ep := ProxyEndpointKey(p.URI); ep != "" {
+			if until, ok := e.actEndpointCooldown[ep]; ok && until.After(now) {
+				cooling = append(cooling, p)
+				continue
+			}
+		}
 		healthy = append(healthy, p)
 	}
 
@@ -255,6 +302,11 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 		if bi != bj {
 			return bi < bj
 		}
+		// Health-first bucket prevents high-fail zombies from ranking above working nodes.
+		fi, fj := actProxyFailBucket(healthy[i].FailCount), actProxyFailBucket(healthy[j].FailCount)
+		if fi != fj {
+			return fi < fj
+		}
 		ei, ej := hasErrRank(healthy[i]), hasErrRank(healthy[j])
 		if ei != ej {
 			return ei < ej
@@ -277,8 +329,14 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 		if ui.IsZero() {
 			ui = e.actExitCooldown[strings.TrimSpace(cooling[i].ExitIP)]
 		}
+		if ui.IsZero() {
+			ui = e.actEndpointCooldown[ProxyEndpointKey(cooling[i].URI)]
+		}
 		if uj.IsZero() {
 			uj = e.actExitCooldown[strings.TrimSpace(cooling[j].ExitIP)]
+		}
+		if uj.IsZero() {
+			uj = e.actEndpointCooldown[ProxyEndpointKey(cooling[j].URI)]
 		}
 		if !ui.Equal(uj) {
 			return ui.Before(uj)
@@ -288,9 +346,10 @@ func (e *Engine) OrderActivationProxies(list []store.ProxyRecord) []store.ProxyR
 
 	tieEnd := 1
 	if len(healthy) > 1 {
+		baseBucket := actProxyFailBucket(healthy[0].FailCount)
 		baseErr := hasErrRank(healthy[0])
 		baseScore := scoreOf(healthy[0])
-		for tieEnd < len(healthy) && hasErrRank(healthy[tieEnd]) == baseErr && scoreOf(healthy[tieEnd]) == baseScore && healthy[tieEnd].FailCount == healthy[0].FailCount {
+		for tieEnd < len(healthy) && actProxyFailBucket(healthy[tieEnd].FailCount) == baseBucket && hasErrRank(healthy[tieEnd]) == baseErr && scoreOf(healthy[tieEnd]) == baseScore && healthy[tieEnd].FailCount == healthy[0].FailCount {
 			tieEnd++
 		}
 		if tieEnd > 1 {
@@ -438,7 +497,8 @@ func (e *Engine) FilterActivationProxies(list []store.ProxyRecord, targetCountry
 				skippedQuota++
 				continue
 			}
-		} else if maxDailyAct > 0 && e.effectiveProxyDailyActRem(p, maxDailyAct, today) <= 0 {
+		}
+		if maxDailyAct > 0 && e.effectiveProxyDailyActRem(p, maxDailyAct, today) <= 0 {
 			skippedQuota++
 			continue
 		}
@@ -498,7 +558,8 @@ func (e *Engine) FilterActivationProxiesWithFallback(list []store.ProxyRecord, t
 			if ready, _ := store.ProxyCycleReady(p, cycleMin, now); !ready {
 				continue
 			}
-		} else if maxDailyAct > 0 && e.effectiveProxyDailyActRem(p, maxDailyAct, today) <= 0 {
+		}
+		if maxDailyAct > 0 && e.effectiveProxyDailyActRem(p, maxDailyAct, today) <= 0 {
 			continue
 		}
 		cc := strings.ToUpper(strings.TrimSpace(p.CountryCode))
@@ -890,7 +951,7 @@ func (e *Engine) tryReserveActivationSlot(p store.ProxyRecord, maxDailyAct int) 
 			return false
 		}
 	}
-	if maxDailyAct > 0 && cycleMin <= 0 {
+	if maxDailyAct > 0 {
 		dbUsed := 0
 		if strings.TrimSpace(p.DailyActDate) == today {
 			dbUsed = p.DailyActCount
@@ -2383,6 +2444,10 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 			}
 			sess := baseClient.ExportSession()
 			tried := map[string]bool{strings.TrimSpace(ev.ProxyURI): true}
+			triedEndpoint := map[string]bool{}
+			if ep := ProxyEndpointKey(ev.ProxyURI); ep != "" {
+				triedEndpoint[ep] = true
+			}
 			const maxActivationDialFails = 8
 			dialFails := 0
 			for idx, ap := range actProxies {
@@ -2393,13 +2458,20 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 				if u == "" || tried[u] {
 					continue
 				}
+				ep := ProxyEndpointKey(u)
+				if ep != "" && (triedEndpoint[ep] || e.isActivationEndpointCooling(u)) {
+					continue
+				}
 				if e.isActivationCooling(ap.ID) || e.isActivationExitCooling(ap.ExitIP) {
 					continue
 				}
 				tried[u] = true
+				if ep != "" {
+					triedEndpoint[ep] = true
+				}
 				alt, err := NewStefiMobileClientFromSession(ctx, sess, u, baseClient.Profile, baseClient.Lang, 35)
 				if err != nil {
-					e.recordActivationDialFailure(ap.ID, ap.ExitIP, err.Error(), logFn)
+					e.recordActivationDialFailureWithURI(ap.ID, ap.ExitIP, u, err.Error(), logFn)
 					dialFails++
 					if dialFails >= maxActivationDialFails {
 						e.log(logFn, "[%s] [激活IP刷新] 连续 %d 个激活节点连接失败，提前结束本轮尝试", modeTag, dialFails)
@@ -2414,7 +2486,7 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 					if ipErr != nil {
 						msg = ipErr.Error()
 					}
-					e.recordActivationDialFailure(ap.ID, ap.ExitIP, msg, logFn)
+					e.recordActivationDialFailureWithURI(ap.ID, ap.ExitIP, u, msg, logFn)
 					dialFails++
 					if dialFails >= maxActivationDialFails {
 						e.log(logFn, "[%s] [激活IP刷新] 连续 %d 个激活节点探活失败，提前结束本轮尝试", modeTag, dialFails)

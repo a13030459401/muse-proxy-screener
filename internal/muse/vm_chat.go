@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -25,9 +26,63 @@ import (
 )
 
 var (
-	vmUUIDRe     = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	vmSafeFileRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	vmUUIDRe               = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	vmSafeFileRe           = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	vmTransitionalAckRe    = regexp.MustCompile(`(?i)(我先(?:看看|查|读取|看下|核对|确认|帮|处理)|开始(?:生成|编辑|修改|制作|渲染|处理|合成)|正在(?:为你|为您|帮你|帮您)?(?:生成|编辑|修改|制作|渲染|处理|查询|查看|搜索|读取)|(?:已?收到|好的|没问题|明白)[^。！？!\n]{0,20}(?:我来|这就|马上|现在|接下来|为你|帮你|为您|帮您)|稍等|请稍候|已提交|排队中|let me (?:check|look|search|read|verify|generate|create)|\bchecking\b|looking (?:into|up)|started generating|generating (?:your|the) (?:image|video|clip|picture)|working on it|one moment|hang on|please wait)`)
+	vmTransitionalRejectRe = regexp.MustCompile(`(?i)(失败|无法|不能|额度|已耗尽|\bfailed\b|\bcannot\b|\bunable\b|\bquota\b|limit reached)`)
 )
+
+// VMIsTransitionalAssistantText detects short Muse ack/progress messages that are typically
+// followed shortly by a second assistant message or media output.
+func VMIsTransitionalAssistantText(text string) bool {
+	s := strings.TrimSpace(text)
+	if s == "" || utf8.RuneCountInString(s) > 260 {
+		return false
+	}
+	if vmTransitionalRejectRe.MatchString(s) {
+		return false
+	}
+	return vmTransitionalAckRe.MatchString(s)
+}
+
+// VMHasPendingNonAssistantWork returns true if events after the latest assistant message
+// indicate ongoing tool/thinking/run work that may still emit a follow-up assistant turn.
+func VMHasPendingNonAssistantWork(events []map[string]any, userMsgID string) bool {
+	userIdx := -1
+	for i, ev := range events {
+		if mid, _ := ev["message_id"].(string); mid == userMsgID {
+			userIdx = i
+		}
+	}
+	if userIdx < 0 {
+		return false
+	}
+	lastAsstIdx := -1
+	for i := userIdx + 1; i < len(events); i++ {
+		if name, _ := events[i]["event_name"].(string); name == "message.assistant" {
+			lastAsstIdx = i
+		}
+	}
+	if lastAsstIdx < 0 {
+		return false
+	}
+	for i := lastAsstIdx + 1; i < len(events); i++ {
+		ev := events[i]
+		name := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", ev["event_name"])))
+		if name != "" && name != "<nil>" && name != "message.assistant" {
+			return true
+		}
+		if p, ok := ev["payload"].(map[string]any); ok {
+			if st, ok := p["status"].(string); ok {
+				switch strings.ToLower(strings.TrimSpace(st)) {
+				case "running", "in_progress", "pending", "streaming", "queued":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 func vmRandomHex(n int) string {
 	b := make([]byte, n)
@@ -1539,6 +1594,38 @@ func (p *VMConnPool) DoWithReconnect(ctx context.Context, eng *Engine, acc *stor
 	c2.Touch()
 	out2, _, fnErr2 := fn(c2)
 	c2.ReqMu.Unlock()
+	if fnErr2 != nil && out2 == nil {
+		return nil, fnErr2
+	}
+	return out2, nil
+}
+
+// DoConcurrentWithReconnect runs fn without holding c.ReqMu (safe for multiplexed Noise streams)
+// and reconnects once if the gateway drops.
+func (p *VMConnPool) DoConcurrentWithReconnect(ctx context.Context, eng *Engine, acc *store.AccountRecord, opts VMConnOptions, fn func(c *PooledVMConn) (map[string]any, bool, error)) (map[string]any, error) {
+	c, err := p.GetOrOpen(ctx, eng, acc, opts, false)
+	if err != nil {
+		return nil, err
+	}
+	c.Touch()
+	vmID := ""
+	if c.VM != nil {
+		vmID = c.VM.VMID
+	}
+	out, retry, fnErr := fn(c)
+	if !retry {
+		if fnErr != nil && out == nil {
+			return map[string]any{"ok": false, "vm_id": vmID, "error": fnErr.Error()}, fnErr
+		}
+		return out, nil
+	}
+	p.EvictKey(c.Key)
+	c2, err2 := p.GetOrOpen(ctx, eng, acc, opts, true)
+	if err2 != nil {
+		return nil, err2
+	}
+	c2.Touch()
+	out2, _, fnErr2 := fn(c2)
 	if fnErr2 != nil && out2 == nil {
 		return nil, fnErr2
 	}

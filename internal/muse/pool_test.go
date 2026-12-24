@@ -1,7 +1,9 @@
 package muse
 
 import (
+	"path/filepath"
 	"testing"
+	"time"
 
 	"muse-go/internal/store"
 )
@@ -172,5 +174,66 @@ func TestProxyEndpointKeyAndEvictEndpoint(t *testing.T) {
 	ev2 := pool.EvictEndpoint("sstp://other.opengw.net:995")
 	if len(ev2) != 1 || pool.Len() != 0 {
 		t.Fatalf("expected pool emptied when last endpoint evicted, got ev2=%d len=%d", len(ev2), pool.Len())
+	}
+}
+
+func TestOrderActivationProxiesHealthBucketsSinkZombies(t *testing.T) {
+	eng := NewEngine(nil)
+	proxies := []store.ProxyRecord{
+		{ID: 1, URI: "sstp://zombie:995", ExitIP: "10.0.0.1", Tier: store.TierActivationOnly, FailCount: 29, RegSuccessCount: 1},
+		{ID: 2, URI: "sstp://working:995", ExitIP: "10.0.0.2", Tier: store.TierActivationOnly, FailCount: 3, RegSuccessCount: 15},
+		{ID: 3, URI: "sstp://clean:995", ExitIP: "10.0.0.3", Tier: store.TierActivationOnly, FailCount: 0, RegSuccessCount: 2},
+	}
+	ordered := eng.OrderActivationProxies(proxies)
+	if len(ordered) != 3 || ordered[0].ID != 3 || ordered[1].ID != 2 || ordered[2].ID != 1 {
+		t.Fatalf("expected [clean #3, working #2, zombie #1], got [%d, %d, %d]", ordered[0].ID, ordered[1].ID, ordered[2].ID)
+	}
+
+	// Endpoint cooldown cools sibling DDNS row sharing the same host:port.
+	eng.recordActivationDialFailureWithURI(10, "1.1.1.1", "sstp://u1:p1@vpn123.opengw.net:995", "timeout", nil)
+	if !eng.isActivationEndpointCooling("sstp://u2:p2@VPN123.opengw.net:995") {
+		t.Fatalf("expected sibling DDNS endpoint cooled")
+	}
+}
+
+func TestFilterAndReserveActivationEnforcesCycleAndDailyCap(t *testing.T) {
+	st, err := store.Open("sqlite", filepath.Join(t.TempDir(), "act_dual_cap.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	_ = st.SetSetting("ip_cycle_cooldown_min", "31")
+	today := time.Now().Format("2006-01-02")
+	oldTS := time.Now().Add(-2 * time.Hour).Format("2006-01-02 15:04:05")
+	capped := store.ProxyRecord{
+		ID:            101,
+		URI:           "socks5://capped:1080",
+		ExitIP:        "198.51.100.111",
+		CountryCode:   "KR",
+		Tier:          store.TierActivationOnly,
+		DailyActCount: 5,
+		DailyActDate:  today,
+		LastActAt:     oldTS,
+	}
+	ready := store.ProxyRecord{
+		ID:            102,
+		URI:           "socks5://ready:1080",
+		ExitIP:        "198.51.100.112",
+		CountryCode:   "KR",
+		Tier:          store.TierActivationOnly,
+		DailyActCount: 2,
+		DailyActDate:  today,
+		LastActAt:     oldTS,
+	}
+	eng := NewEngine(st)
+	ordered, _, skipQ := eng.FilterActivationProxies([]store.ProxyRecord{capped, ready}, "KR", true, 5, today)
+	if len(ordered) != 1 || ordered[0].ID != 102 || skipQ != 1 {
+		t.Fatalf("expected only ready #102 (capped #101 skipped despite 2h cooldown), got len=%d skipQ=%d list=%+v", len(ordered), skipQ, ordered)
+	}
+	if eng.tryReserveActivationSlot(capped, 5) {
+		t.Fatalf("expected tryReserveActivationSlot to reject capped proxy #101 when cycleMin=31 and maxDailyAct=5")
+	}
+	if !eng.tryReserveActivationSlot(ready, 5) {
+		t.Fatalf("expected tryReserveActivationSlot to accept ready proxy #102")
 	}
 }

@@ -364,3 +364,41 @@ func TestVMConnPoolReapIdleHonorsTTL(t *testing.T) {
 		t.Fatalf("expected conn reaped after TTL, got %+v", got)
 	}
 }
+
+func TestVMTransitionalAssistantDetection(t *testing.T) {
+	for _, yes := range []string{
+		"你好呀，我先看看有没有需要记住的上下文",
+		"好的，我来帮你生成图片，请稍候。",
+		"Let me check that for you.",
+		"Started generating your video!",
+	} {
+		if !VMIsTransitionalAssistantText(yes) {
+			t.Fatalf("expected transitional=true for %q", yes)
+		}
+	}
+	for _, no := range []string{
+		"",
+		"你好呀 👋 今天想聊点什么？",
+		"生成失败：额度已耗尽，请明天再试。",
+		"Let me check — sorry, failed because quota is exhausted.",
+	} {
+		if VMIsTransitionalAssistantText(no) {
+			t.Fatalf("expected transitional=false for %q", no)
+		}
+	}
+	evsPending := []map[string]any{
+		{"message_id": "u1", "event_name": "message.user"},
+		{"message_id": "a1", "event_name": "message.assistant", "payload": map[string]any{"status": "completed"}},
+		{"message_id": "t1", "event_name": "tool.call", "payload": map[string]any{"status": "running"}},
+	}
+	if !VMHasPendingNonAssistantWork(evsPending, "u1") {
+		t.Fatalf("expected pending work=true when tool.call follows assistant message")
+	}
+	evsDone := []map[string]any{
+		{"message_id": "u1", "event_name": "message.user"},
+		{"message_id": "a1", "event_name": "message.assistant", "payload": map[string]any{"status": "completed"}},
+	}
+	if VMHasPendingNonAssistantWork(evsDone, "u1") {
+		t.Fatalf("expected pending work=false when assistant message is last")
+	}
+}
