@@ -131,3 +131,45 @@ func TestPeerLinksAndAutoProtection(t *testing.T) {
 		t.Fatalf("expected controller peer_count=0 after deleting sub1, got %d", ctrlFinal.PeerCount)
 	}
 }
+
+func TestV1658DeadAccountSyncsPeerLinksAndReconcile(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "peers_dead.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	ctrlID, _ := st.UpsertAccount(&AccountRecord{Email: "c_dead@example.com", Status: "live", PeerRole: "controller"})
+	_, _ = st.SetAccountPeerRole(ctrlID, "controller", 100)
+	s1ID, _ := st.UpsertAccount(&AccountRecord{Email: "s1_dead@example.com", Status: "live"})
+	s2ID, _ := st.UpsertAccount(&AccountRecord{Email: "s2_dead@example.com", Status: "live"})
+	_, _ = st.RecordAccountPeerConnection(s1ID, ctrlID, "c_dead@example.com", "Ctrl", "m-c", "frag1", "controlled", "")
+	_, _ = st.RecordAccountPeerConnection(s2ID, ctrlID, "c_dead@example.com", "Ctrl", "m-c", "frag2", "controlled", "")
+
+	// Marking s1 dead via UpsertAccount must immediately mark its peer link dead and update peer_count=1.
+	s1, _ := st.GetAccountByID(s1ID)
+	s1.Status = "dead_checkpoint"
+	if _, err := st.UpsertAccount(s1); err != nil {
+		t.Fatalf("UpsertAccount dead: %v", err)
+	}
+	var st1 string
+	_ = st.DB.QueryRow("SELECT status FROM muse_peer_links WHERE controlled_account_id = ?", s1ID).Scan(&st1)
+	if st1 != "dead" {
+		t.Fatalf("expected s1 link status=dead, got %q", st1)
+	}
+	ctrl1, _ := st.GetAccountByID(ctrlID)
+	if ctrl1.PeerCount != 1 {
+		t.Fatalf("expected controller peer_count=1 after s1 died, got %d", ctrl1.PeerCount)
+	}
+
+	// Simulate historical stale verified link for dead s2 and verify ReconcileDeadPeerLinks fixes it.
+	_, _ = st.DB.Exec("UPDATE muse_accounts SET status = 'dead_age_verification' WHERE id = ?", s2ID)
+	updated, err := st.ReconcileDeadPeerLinks()
+	if err != nil || updated != 1 {
+		t.Fatalf("ReconcileDeadPeerLinks got updated=%d err=%v, want 1", updated, err)
+	}
+	ctrl2, _ := st.GetAccountByID(ctrlID)
+	if ctrl2.PeerCount != 0 {
+		t.Fatalf("expected controller peer_count=0 after reconcile, got %d", ctrl2.PeerCount)
+	}
+}

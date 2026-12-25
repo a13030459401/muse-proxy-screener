@@ -494,6 +494,10 @@ func Open(driver, dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := st.ReconcileDeadPeerLinks(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := st.migrateV160DefaultsAndKeepalive(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -2178,6 +2182,25 @@ func (s *Store) IncrementProxyDailyReg(proxyID int64, exitIP, today string) (int
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if proxyID > 0 {
+		ip := strings.TrimSpace(exitIP)
+		if ip == "" {
+			_ = s.DB.QueryRow(`SELECT COALESCE(exit_ip,'') FROM muse_proxies WHERE id = ?`, proxyID).Scan(&ip)
+			ip = strings.TrimSpace(ip)
+		}
+		if ip != "" {
+			_, err := s.DB.Exec(`UPDATE muse_proxies
+				SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_count ELSE 1 END,
+				    daily_reg_date = CASE WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_date ELSE ? END,
+				    last_reg_at = ?,
+				    updated_at = ?
+				WHERE id = ? OR exit_ip = ?`, today, today, today, today, now, now, proxyID, ip)
+			if err != nil {
+				return 0, err
+			}
+			var cnt int
+			_ = s.DB.QueryRow(`SELECT COALESCE(MAX(daily_reg_count),0) FROM muse_proxies WHERE id = ? OR exit_ip = ?`, proxyID, ip).Scan(&cnt)
+			return cnt, nil
+		}
 		_, err := s.DB.Exec(`UPDATE muse_proxies
 			SET daily_reg_count = CASE WHEN COALESCE(daily_reg_date,'') = ? THEN daily_reg_count + 1 WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_count ELSE 1 END,
 			    daily_reg_date = CASE WHEN COALESCE(daily_reg_date,'') > ? THEN daily_reg_date ELSE ? END,
@@ -2237,6 +2260,25 @@ func (s *Store) IncrementProxyDailyAct(proxyID int64, exitIP, today string) (int
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if proxyID > 0 {
+		ip := strings.TrimSpace(exitIP)
+		if ip == "" {
+			_ = s.DB.QueryRow(`SELECT COALESCE(exit_ip,'') FROM muse_proxies WHERE id = ?`, proxyID).Scan(&ip)
+			ip = strings.TrimSpace(ip)
+		}
+		if ip != "" {
+			_, err := s.DB.Exec(`UPDATE muse_proxies
+				SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_count ELSE 1 END,
+				    daily_act_date = CASE WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_date ELSE ? END,
+				    last_act_at = ?,
+				    updated_at = ?
+				WHERE id = ? OR exit_ip = ?`, today, today, today, today, now, now, proxyID, ip)
+			if err != nil {
+				return 0, err
+			}
+			var cnt int
+			_ = s.DB.QueryRow(`SELECT COALESCE(MAX(daily_act_count),0) FROM muse_proxies WHERE id = ? OR exit_ip = ?`, proxyID, ip).Scan(&cnt)
+			return cnt, nil
+		}
 		_, err := s.DB.Exec(`UPDATE muse_proxies
 			SET daily_act_count = CASE WHEN COALESCE(daily_act_date,'') = ? THEN daily_act_count + 1 WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_count ELSE 1 END,
 			    daily_act_date = CASE WHEN COALESCE(daily_act_date,'') > ? THEN daily_act_date ELSE ? END,
@@ -2405,6 +2447,29 @@ func (s *Store) RecordProxyDriftOrGuardBlock(proxyID int64, driftedExitIP, errMs
 					s.InvalidateSummaryCache()
 					return
 				}
+			}
+		}
+	}
+	if strings.Contains(errMsg, "脏代理预检拦截") {
+		var (
+			res sql.Result
+			err error
+		)
+		if drifted != "" {
+			res, err = s.DB.Exec(
+				`UPDATE muse_proxies SET exit_ip = ?, tier = ?, fail_count = fail_count + 1, last_reg_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND locked_activation = 0 AND tier <> ?`,
+				drifted, TierUnusable, now, msg, now, proxyID, TierActivationOnly,
+			)
+		} else {
+			res, err = s.DB.Exec(
+				`UPDATE muse_proxies SET tier = ?, fail_count = fail_count + 1, last_reg_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND locked_activation = 0 AND tier <> ?`,
+				TierUnusable, now, msg, now, proxyID, TierActivationOnly,
+			)
+		}
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				s.InvalidateSummaryCache()
+				return
 			}
 		}
 	}
@@ -2681,6 +2746,9 @@ func (s *Store) UpsertAccount(a *AccountRecord) (int64, error) {
 	a.ID = existID
 	a.KeepaliveEnabled = nextKAEnabled == 1
 	a.KeepaliveStatus = nextKAStatus
+	if err == nil && (a.Status == "dead_checkpoint" || a.Status == "dead_age_verification") {
+		s.syncDeadAccountPeerLinksLocked(existID)
+	}
 	s.InvalidateSummaryCache()
 	return existID, err
 }

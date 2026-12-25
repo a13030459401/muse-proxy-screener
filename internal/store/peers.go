@@ -46,6 +46,74 @@ func (s *Store) cleanupPeerLinksForDeletedLocked(ids []int64) {
 	}
 }
 
+func (s *Store) syncDeadAccountPeerLinksLocked(accID int64) {
+	if accID <= 0 {
+		return
+	}
+	affected := map[int64]bool{}
+	if rows, err := s.DB.Query("SELECT DISTINCT controller_account_id FROM muse_peer_links WHERE controller_account_id > 0 AND controlled_account_id = ? AND status <> 'dead'", accID); err == nil {
+		for rows.Next() {
+			var cid int64
+			if rows.Scan(&cid) == nil && cid > 0 {
+				affected[cid] = true
+			}
+		}
+		rows.Close()
+	}
+	res, err := s.DB.Exec("UPDATE muse_peer_links SET status = 'dead' WHERE controlled_account_id = ? AND status <> 'dead'", accID)
+	if err != nil {
+		return
+	}
+	now := s.nowStr()
+	if n, _ := res.RowsAffected(); n == 0 && len(affected) == 0 {
+		return
+	}
+	for cid := range affected {
+		var cnt int
+		_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_peer_links WHERE controller_account_id = ? AND status = 'verified'", cid).Scan(&cnt)
+		_, _ = s.DB.Exec("UPDATE muse_accounts SET peer_count = ?, updated_at = ? WHERE id = ?", cnt, now, cid)
+	}
+}
+
+// ReconcileDeadPeerLinks marks peer links pointing to dead controlled accounts as status='dead'
+// and recalculates affected controllers' peer_count. Safe to run idempotently on startup.
+func (s *Store) ReconcileDeadPeerLinks() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	affected := map[int64]bool{}
+	if rows, err := s.DB.Query(`SELECT DISTINCT controller_account_id
+		FROM muse_peer_links
+		WHERE controller_account_id > 0
+		  AND status <> 'dead'
+		  AND controlled_account_id IN (SELECT id FROM muse_accounts WHERE status IN ('dead_checkpoint','dead_age_verification'))`); err == nil {
+		for rows.Next() {
+			var cid int64
+			if rows.Scan(&cid) == nil && cid > 0 {
+				affected[cid] = true
+			}
+		}
+		rows.Close()
+	}
+	res, err := s.DB.Exec(`UPDATE muse_peer_links
+		SET status = 'dead'
+		WHERE status <> 'dead'
+		  AND controlled_account_id IN (SELECT id FROM muse_accounts WHERE status IN ('dead_checkpoint','dead_age_verification'))`)
+	if err != nil {
+		return 0, err
+	}
+	now := s.nowStr()
+	updated, _ := res.RowsAffected()
+	for cid := range affected {
+		var cnt int
+		_ = s.DB.QueryRow("SELECT COUNT(1) FROM muse_peer_links WHERE controller_account_id = ? AND status = 'verified'", cid).Scan(&cnt)
+		_, _ = s.DB.Exec("UPDATE muse_accounts SET peer_count = ?, updated_at = ? WHERE id = ?", cnt, now, cid)
+	}
+	if updated > 0 || len(affected) > 0 {
+		s.InvalidateSummaryCache()
+	}
+	return updated, nil
+}
+
 // SetAccountPeerRole assigns "", "controlled", or "controller" role to an account.
 // Setting "controller" automatically disables auto-keepalive (manual operations still allowed).
 func (s *Store) SetAccountPeerRole(id int64, role string, maxLimit int) (*AccountRecord, error) {

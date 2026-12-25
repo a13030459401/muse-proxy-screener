@@ -73,11 +73,29 @@ func (b *ClientBundle) NewSiblingBundle(ctx context.Context, proxyURI, profileNa
 	if timeoutSec <= 0 {
 		timeoutSec = 45
 	}
-	profName := strings.TrimSpace(profileName)
-	if profName == "" && b != nil {
-		profName = b.Profile
+	var (
+		profName  = strings.TrimSpace(profileName)
+		bProxy    string
+		ovpnDial  func(context.Context, string, string) (net.Conn, error)
+		sstpDial  func(context.Context, string, string) (net.Conn, error)
+		hasTunnel bool
+	)
+	if b != nil {
+		b.closeMu.Lock()
+		if profName == "" {
+			profName = b.Profile
+		}
+		bProxy = b.Proxy
+		if b.ovpn != nil {
+			ovpnDial = b.ovpn.DialContext
+			hasTunnel = true
+		} else if b.sstp != nil {
+			sstpDial = b.sstp.DialContext
+			hasTunnel = true
+		}
+		b.closeMu.Unlock()
 	}
-	if b != nil && (b.sstp != nil || b.ovpn != nil) {
+	if hasTunnel {
 		jar := tls_client.NewCookieJar()
 		opts := []tls_client.HttpClientOption{
 			tls_client.WithTimeoutSeconds(timeoutSec),
@@ -85,10 +103,10 @@ func (b *ClientBundle) NewSiblingBundle(ctx context.Context, proxyURI, profileNa
 			tls_client.WithCookieJar(jar),
 			tls_client.WithDisableHttp3(),
 		}
-		if b.ovpn != nil {
-			opts = append(opts, tls_client.WithDialContext(b.ovpn.DialContext))
-		} else if b.sstp != nil {
-			opts = append(opts, tls_client.WithDialContext(b.sstp.DialContext))
+		if ovpnDial != nil {
+			opts = append(opts, tls_client.WithDialContext(ovpnDial))
+		} else if sstpDial != nil {
+			opts = append(opts, tls_client.WithDialContext(sstpDial))
 		}
 		cli, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), opts...)
 		if err != nil {
@@ -97,12 +115,12 @@ func (b *ClientBundle) NewSiblingBundle(ctx context.Context, proxyURI, profileNa
 		return &ClientBundle{
 			Client:  cli,
 			Jar:     jar,
-			Proxy:   b.Proxy,
+			Proxy:   bProxy,
 			Profile: profName,
 		}, nil
 	}
-	if proxyURI == "" && b != nil {
-		proxyURI = b.Proxy
+	if proxyURI == "" {
+		proxyURI = bProxy
 	}
 	return NewHTTPClient(ctx, proxyURI, profName, timeoutSec, true)
 }

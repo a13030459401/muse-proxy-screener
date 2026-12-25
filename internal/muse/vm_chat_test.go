@@ -409,3 +409,36 @@ func TestSendNoisePresencePingNilSafe(t *testing.T) {
 		t.Fatalf("expected (0, nil) for nil gateway, got (%d, %v)", code, err)
 	}
 }
+
+func TestVMConnPoolInUseProtectsReapAndLRU(t *testing.T) {
+	pool := NewVMConnPool(20*time.Millisecond, 1)
+	c1 := &PooledVMConn{Key: "1|windows|0", Account: 1, Protocol: ClientModeWindows}
+	c1.Acquire()
+	c1.lastUsedUnix.Store(time.Now().Add(-5 * time.Second).UnixNano())
+	pool.conns[c1.Key] = c1
+
+	pool.ReapIdle()
+	if _, ok := pool.conns[c1.Key]; !ok {
+		t.Fatalf("expected in-use connection spared by ReapIdle")
+	}
+
+	c2 := &PooledVMConn{Key: "2|windows|0", Account: 2, Protocol: ClientModeWindows}
+	c2.Touch()
+	pool.dialFn = func(ctx context.Context, eng *Engine, acc *store.AccountRecord, opts VMConnOptions) (*PooledVMConn, error) {
+		return c2, nil
+	}
+	got, err := pool.GetOrOpen(context.Background(), nil, &store.AccountRecord{ID: 2}, VMConnOptions{Protocol: ClientModeWindows}, false)
+	if err != nil || got != c2 {
+		t.Fatalf("expected c2 opened, got %v err=%v", got, err)
+	}
+	if _, ok := pool.conns[c1.Key]; !ok {
+		t.Fatalf("expected in-use c1 spared by LRU eviction")
+	}
+
+	c1.Release()
+	c1.lastUsedUnix.Store(time.Now().Add(-5 * time.Second).UnixNano())
+	pool.ReapIdle()
+	if _, ok := pool.conns[c1.Key]; ok {
+		t.Fatalf("expected released stale c1 reaped by ReapIdle")
+	}
+}

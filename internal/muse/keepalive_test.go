@@ -2,6 +2,9 @@ package muse
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -384,4 +387,96 @@ func boundNoProxyAccount(t *testing.T, st *store.Store) int64 {
 		t.Fatalf("UpsertAccount: %v", err)
 	}
 	return id
+}
+
+func TestV1658NodeErrSummaryAndLeaseVMFallback(t *testing.T) {
+	rawErr := "dial_gateway: websocket dial wss://hatch.metaaivm.com/v1/noise?app_id=1831149514895559&vm_id=abc&auth_token=supersecret&notary_token=xyz: HTTP 502 Bad Gateway"
+	got := summarizeKeepaliveNodeErr(rawErr)
+	if strings.Contains(got, "supersecret") || !strings.Contains(got, "HTTP 502 Bad Gateway") {
+		t.Fatalf("unexpected summarized node err: %q", got)
+	}
+
+	leasedCalls := 0
+	fetchCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/hatch/fetch_vms", "/fetch_vms":
+			fetchCalls++
+			if fetchCalls == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"vms": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"vms": []any{map[string]any{
+					"vm_id":         "vm-leased-1234",
+					"vm_state":      "RUNNING",
+					"vm_ws_url":     "wss://hatch.metaaivm.com/v1/noise",
+					"vm_auth_token": "tok-1",
+				}},
+			})
+		case "/hatch/lease_vm", "/lease_vm":
+			leasedCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"vm_id": "vm-leased-1234", "vm_state": "RUNNING"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	mc, err := NewStefiMobileClientFromSession(context.Background(), MobileSession{
+		Platform:        ClientModeWindows,
+		BaseURL:         srv.URL,
+		AbraAccessToken: "ABRA_TEST",
+	}, "", "", "auto", 10)
+	if err != nil {
+		t.Fatalf("NewStefiMobileClientFromSession: %v", err)
+	}
+	defer mc.Close()
+
+	info, err := ResolveAndWakeVMWithCached(context.Background(), mc, nil)
+	if err != nil || info == nil || info.VMID != "vm-leased-1234" || leasedCalls != 1 || fetchCalls < 2 {
+		t.Fatalf("expected LeaseVM fallback success, info=%+v leasedCalls=%d fetchCalls=%d err=%v", info, leasedCalls, fetchCalls, err)
+	}
+}
+
+func TestV1658WindowsEmbedAuthCheckProbeSemantics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/check":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "access_token": "web_ok"})
+		case "/api/session":
+			t.Errorf("unexpected GET /api/session when vmID is already known")
+		case "/api/falco":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		}
+	}))
+	defer srv.Close()
+
+	wc, err := NewClient(context.Background(), "", "chrome_154", "auto", 10)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer wc.Close()
+	wc.WindowsWebView = true
+	wc.apiBaseURL = srv.URL
+
+	bootRes := wc.RunWindowsEmbedBootstrap("sid-1", "vm-known-1", time.Now().UnixMilli(), nil)
+	if bootRes.SessionStatus != 0 || bootRes.AuthCheckStatus != 200 {
+		t.Fatalf("unexpected bootRes: %+v", bootRes)
+	}
+	sc := bootRes.SessionStatus
+	if sc == 0 && bootRes.AuthCheckStatus > 0 {
+		sc = bootRes.AuthCheckStatus
+	}
+	sessOK := bootRes.SessionStatus == 200 || bootRes.AuthCheckStatus == 200
+	if sc != 200 || !sessOK {
+		t.Fatalf("expected sc=200 sessOK=true for known-VM Windows probe, got sc=%d sessOK=%v", sc, sessOK)
+	}
 }

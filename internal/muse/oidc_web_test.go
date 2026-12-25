@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExchangeHatchSessViaOIDCWithMockServer(t *testing.T) {
@@ -233,5 +234,71 @@ func TestExchangeHatchSessViaOIDCWindowsWebViewHeadersAndOrder(t *testing.T) {
 		if got.SecCH != WindowsWebViewSecCHUA || got.FetchMode != "navigate" || got.FetchDest != "document" || got.UpgradeIR != "1" {
 			t.Fatalf("%s unexpected Windows navigation headers: %+v", p, got)
 		}
+	}
+}
+
+func TestExchangeHatchSessViaOIDCHarvestsSetCookieExpiryAndHasVML(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/oidc/start":
+			w.Header().Add("Set-Cookie", "oauth_csrf_token=csrf_exp; Path=/; Max-Age=600")
+			w.Header().Add("Set-Cookie", "oauth_pkce_verifier=ver_exp; Path=/; Max-Age=600")
+			q := url.Values{
+				"app_id":                {"1302642031697155"},
+				"scope":                 {"openid+linking"},
+				"response_type":         {"code"},
+				"redirect_uri":          {"https://auth.muse.ai/oidc/muse/"},
+				"state":                 {"state_exp"},
+				"code_challenge":        {"chal_exp"},
+				"code_challenge_method": {"S256"},
+			}
+			http.Redirect(w, r, "https://auth.meta.com/oidc?"+q.Encode(), http.StatusTemporaryRedirect)
+		case "/oidc_callback_uri/":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"uri": "https://auth.muse.ai/oidc/muse/?code=code_exp&state=inner",
+			})
+		case "/oidc/callback":
+			w.Header().Add("Set-Cookie", "hatch_sess=sess_exp_1; Path=/; Max-Age=2592000; HttpOnly")
+			w.Header().Add("Set-Cookie", "datr=datr_exp_1; Path=/; Max-Age=86400")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(context.Background(), "", "chrome_154", "auto", 10)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer c.Close()
+
+	hdr, exps, authErr, err := c.exchangeHatchSessViaOIDCWithURLs(
+		context.Background(),
+		"FRL_EXP_TOK",
+		srv.URL+"/api/oidc/start",
+		srv.URL+"/oidc_callback_uri/",
+		srv.URL+"/oidc/callback",
+	)
+	if err != nil || authErr || !strings.Contains(hdr, "hatch_sess=sess_exp_1") {
+		t.Fatalf("unexpected oidc result: hdr=%q authErr=%v err=%v", hdr, authErr, err)
+	}
+	nowUnix := time.Now().Unix()
+	if exps["hatch_sess"] < nowUnix+2500000 {
+		t.Fatalf("expected hatch_sess expiry harvested from Max-Age, got %+v (now=%d)", exps, nowUnix)
+	}
+	if exps["oauth_csrf_token"] <= nowUnix {
+		t.Fatalf("expected resp1 oauth_csrf_token expiry harvested, got %+v", exps)
+	}
+	if HasVMLCookie(hdr) {
+		t.Fatalf("expected HasVMLCookie=false without hatch_vml, hdr=%q", hdr)
+	}
+	if !HasVMLCookie("hatch_sess=1; hatch_vml=vml_ok; datr=2") {
+		t.Fatalf("expected HasVMLCookie=true with hatch_vml")
+	}
+	if HasVMLCookie("hatch_sess=1; hatch_vml=; datr=2") {
+		t.Fatalf("expected HasVMLCookie=false for empty hatch_vml")
 	}
 }

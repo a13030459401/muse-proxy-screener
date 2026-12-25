@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -226,4 +227,31 @@ func TestWinSChannelAndChrome154ClientHello(t *testing.T) {
 	if !reflect.DeepEqual(chWS64.alpn, []string{"http/1.1"}) {
 		t.Fatalf("DialUTLS(chrome_154) ALPN=%v, want [http/1.1]", chWS64.alpn)
 	}
+}
+
+func TestNewSiblingBundleConcurrentCloseRaceFree(t *testing.T) {
+	b := &ClientBundle{
+		Proxy:   "socks5://127.0.0.1:1080",
+		Profile: "chrome_154",
+		ovpn:    &OVPNSession{},
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			sib, err := b.NewSiblingBundle(context.Background(), "", "chrome_154", 5)
+			if err == nil && sib != nil {
+				sib.Close()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		b.closeMu.Lock()
+		b.ovpn = nil
+		b.sstp = nil
+		b.closeMu.Unlock()
+	}()
+	wg.Wait()
 }

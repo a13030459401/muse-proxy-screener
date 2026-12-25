@@ -3,6 +3,7 @@ package muse
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +42,36 @@ func NormalizeKeepaliveProtocol(v string) string {
 // resolveAccountKeepaliveProtocol resolves the effective primary keepalive protocol for an account.
 // In "auto" mode, it strictly matches the account's registered platform so device fingerprints are never stripped or swapped.
 // In "win_fallback_ios" mode, Windows runs first and KeepaliveAccount automatically retries with iOS on non-dead failures.
+var keepaliveNodeWSQueryRe = regexp.MustCompile(`(wss?://[^\s?]+)\?[^\s"']+`)
+
+func summarizeKeepaliveNodeErr(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "node_incomplete"
+	}
+	s = keepaliveNodeWSQueryRe.ReplaceAllString(s, "$1?...")
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > 140 {
+		return string(runes[:140])
+	}
+	return s
+}
+
+func (e *Engine) shouldLogCrossKeepaliveWarn(force bool) bool {
+	if force || e == nil {
+		return true
+	}
+	now := time.Now()
+	e.kaCrossWarnMu.Lock()
+	defer e.kaCrossWarnMu.Unlock()
+	if !e.kaCrossWarnLastAt.IsZero() && now.Sub(e.kaCrossWarnLastAt) < 30*time.Minute {
+		return false
+	}
+	e.kaCrossWarnLastAt = now
+	return true
+}
+
 func resolveAccountKeepaliveProtocol(configured string, sessPlatform string) string {
 	norm := NormalizeKeepaliveProtocol(configured)
 	if norm == KeepaliveProtocolWinFallbackIOS {
@@ -358,7 +389,9 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 			}
 			if kaProto != KeepaliveProtocolAuto && kaProto != KeepaliveProtocolWinFallbackIOS && primaryProto != origPlat && !crossWarnLogged {
 				crossWarnLogged = true
-				e.log(logFn, "[保活警告] #%d %s 原注册平台=%s，当前强制跨端保活=%s（建议切回同平台原指纹 auto 或 win_fallback_ios）", acc.ID, acc.Email, origPlat, primaryProto)
+				if e.shouldLogCrossKeepaliveWarn(opts.Force) {
+					e.log(logFn, "[保活警告] #%d %s 原注册平台=%s，当前强制跨端保活=%s（建议切回同平台原指纹 auto 或 win_fallback_ios）", acc.ID, acc.Email, origPlat, primaryProto)
+				}
 			}
 
 			var (
@@ -518,6 +551,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 					winEarlyWC           *Client
 					preAuthCheckDone     bool
 					preAuthCheckStatus   int
+					preAuthCheckExpired  bool
 					webAccessTok         string
 				)
 				closeEarlyWC := func() {
@@ -683,12 +717,17 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 							winEarlyWC = earlyWC
 							winEarlyWC.LoadCookiesHeader(acc.Cookies)
 							acStatus, acMap, acErr := winEarlyWC.AuthCheck()
-							preAuthCheckDone = true
-							preAuthCheckStatus = acStatus
-							if acErr == nil && acStatus == 200 && acMap != nil {
-								if s, ok := acMap["access_token"].(string); ok {
-									webAccessTok = strings.TrimSpace(s)
+							if acErr == nil && acStatus == 200 {
+								preAuthCheckDone = true
+								preAuthCheckStatus = acStatus
+								if acMap != nil {
+									if s, ok := acMap["access_token"].(string); ok {
+										webAccessTok = strings.TrimSpace(s)
+									}
 								}
+							} else if acErr == nil && (acStatus == 401 || acStatus == 403) {
+								preAuthCheckExpired = true
+								preAuthCheckStatus = acStatus
 							}
 						}
 					}
@@ -831,13 +870,17 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 				sessExpCheck := expsCheck["hatch_sess"]
 				otExpCheck := expsCheck["__Host-hatch_one_tap"]
 				needOIDC := !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != ""
+				needOIDCReexchange := false
+				hasHatchVML := HasVMLCookie(acc.Cookies)
 				forceWinEmbedWeb := effProto == ClientModeWindows && runWinNode && (hasWeb || strings.TrimSpace(mc.FRLAccessToken) != "")
-				needWebRenew := hasWeb && (!HasWebSessionCookies(acc.Cookies) ||
+				needSessionOrOneTap := hasWeb && (preAuthCheckExpired ||
+					!hasHatchVML ||
 					sessExpCheck == 0 ||
 					sessExpCheck-nowUnixCheck < webSessRenewWindowSec ||
 					(HasOneTapCookie(acc.Cookies) && otExpCheck > 0 && otExpCheck-nowUnixCheck < webOneTapRenewWindowSec) ||
 					strings.TrimSpace(acc.VMID) == "" ||
 					(needVMWake && !vmWokenThisRun))
+				needWebRenew := hasWeb && (!HasWebSessionCookies(acc.Cookies) || needSessionOrOneTap)
 				if needWebRenew || needOIDC || forceWinEmbedWeb {
 					var (
 						wc    *Client
@@ -851,7 +894,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 					}
 					if wcErr == nil && wc != nil {
 						exps := expsCheck
-						if hasWeb && !forceWinEmbedWeb {
+						if hasWeb && (!forceWinEmbedWeb || needSessionOrOneTap) {
 							if strings.TrimSpace(acc.Cookies) != "" {
 								wc.LoadCookiesHeader(acc.Cookies)
 							}
@@ -872,18 +915,25 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 							nowUnix := time.Now().Unix()
 							sessExp := exps["hatch_sess"]
 							otExp := exps["__Host-hatch_one_tap"]
-							needOneTap := HasOneTapCookie(acc.Cookies) && (sc == 401 || !sessOK || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec || (otExp > 0 && otExp-nowUnix < webOneTapRenewWindowSec))
+							needOneTap := HasOneTapCookie(acc.Cookies) && (preAuthCheckExpired || sc == 401 || !sessOK || sessExp == 0 || sessExp-nowUnix < webSessRenewWindowSec || (otExp > 0 && otExp-nowUnix < webOneTapRenewWindowSec))
+							oneTapRenewed := false
 							if needOneTap {
 								if otHdr, otExps, otErr := wc.RenewOneTap(acc.Cookies, exps); otErr == nil && HasWebSessionCookies(otHdr) {
 									acc.Cookies = otHdr
 									exps = mergeCookieExpiryMaps(exps, otExps)
 									webRenewed = true
+									oneTapRenewed = true
+									preAuthCheckDone = false
+									preAuthCheckExpired = false
 								}
 							} else if sessOK {
 								webRenewed = true
 							}
+							if (preAuthCheckExpired || (!sessOK && sc == 401)) && !oneTapRenewed {
+								needOIDCReexchange = true
+							}
 							hdr, freshExps := wc.ExportCookiesWithExpiry()
-							if HasWebSessionCookies(hdr) {
+							if HasWebSessionCookies(hdr) && !needOIDCReexchange {
 								acc.Cookies = hdr
 								exps = mergeCookieExpiryMaps(exps, freshExps)
 							}
@@ -893,25 +943,35 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 						}
 						// If hatch_sess is still missing (pure mobile account or expired Web CK/One-Tap),
 						// auto-exchange frl_access_token -> hatch_sess via passwordless OIDC PKCE bridge.
-						if !HasWebSessionCookies(acc.Cookies) && strings.TrimSpace(mc.FRLAccessToken) != "" {
-							oidcHdr, oidcExps, authErr, oErr := wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+						if (!HasWebSessionCookies(acc.Cookies) || needOIDCReexchange) && strings.TrimSpace(mc.FRLAccessToken) != "" {
+							oidcWC := wc
+							closeOIDCWC := false
+							if needOIDCReexchange {
+								if freshWC, fErr := mc.CompanionWebClient(ctx); fErr == nil && freshWC != nil {
+									oidcWC = freshWC
+									closeOIDCWC = true
+								}
+							}
+							oidcHdr, oidcExps, authErr, oErr := oidcWC.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
 							if oErr != nil && authErr {
 								if ref, _, rErr := mc.EnsureFreshMobileSession(nil); ref && rErr == nil && strings.TrimSpace(mc.FRLAccessToken) != "" {
 									tokenRefreshed = true
 									syncKA(mc)
-									oidcHdr, oidcExps, _, oErr = wc.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
+									oidcHdr, oidcExps, _, oErr = oidcWC.ExchangeHatchSessViaOIDC(ctx, mc.FRLAccessToken)
 								}
 							}
 							if oErr == nil && HasWebSessionCookies(oidcHdr) {
+								preAuthCheckDone = false
+								preAuthCheckExpired = false
 								exps = mergeCookieExpiryMaps(exps, oidcExps)
-								if !forceWinEmbedWeb {
-									if sc, sm, _ := wc.SessionStatus(); sc == 200 && sm != nil && acc.VMID == "" {
+								if !HasVMLCookie(oidcHdr) || acc.VMID == "" {
+									if sc, sm, _ := oidcWC.SessionStatus(); sc == 200 && sm != nil && acc.VMID == "" {
 										if vid := extractVMID(sm); vid != "" {
 											acc.VMID = vid
 										}
 									}
 								}
-								if freshHdr, freshExps := wc.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
+								if freshHdr, freshExps := oidcWC.ExportCookiesWithExpiry(); HasWebSessionCookies(freshHdr) {
 									oidcHdr = freshHdr
 									exps = mergeCookieExpiryMaps(exps, freshExps)
 								}
@@ -919,10 +979,18 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 								if ej := ExportCookiesExpJSON(exps); ej != "" {
 									acc.CookiesExpJSON = ej
 								}
+								if closeOIDCWC {
+									wc.Close()
+									wc = oidcWC
+									closeOIDCWC = false
+								}
 								webRenewed = true
-								e.log(logFn, "[%s] [保活][OIDC] 检测到缺少 hatch_sess，已自动免密换取成功 (IP=%s, 长度=%dB)", modeTag, ipInfo.IP, len(oidcHdr))
+								e.log(logFn, "[%s] [保活][OIDC] 检测到缺少或失效 hatch_sess，已自动免密换取成功 (IP=%s, 长度=%dB)", modeTag, ipInfo.IP, len(oidcHdr))
 							} else if oErr != nil {
 								e.log(logFn, "[%s] [保活][OIDC] 自动免密换取 hatch_sess 跳过/失败: %v", modeTag, oErr)
+							}
+							if closeOIDCWC {
+								oidcWC.Close()
 							}
 						}
 						if forceWinEmbedWeb && HasWebSessionCookies(acc.Cookies) {
@@ -1010,13 +1078,7 @@ func (e *Engine) KeepaliveAccount(ctx context.Context, accID int64, opts Keepali
 						note = fmt.Sprintf("%s+NODE保活成功 #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v, chandra=%v, embed=%v%s, vm=%s)",
 							modeTag, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, chandraOK, embedWebOK, fbSuffix, acc.VMID)
 					} else {
-						nErr := strings.TrimSpace(nodeRes.Error)
-						if len(nErr) > 80 {
-							nErr = nErr[:80]
-						}
-						if nErr == "" {
-							nErr = "node_incomplete"
-						}
+						nErr := summarizeKeepaliveNodeErr(nodeRes.Error)
 						note = fmt.Sprintf("%s保活成功(NODE未连:%s) #%d (IP=%s, refresh=%v, web=%v, ws=%v, reg=%v, pres=%s, mc=%v, chandra=%v, embed=%v%s, vm=%s)",
 							modeTag, nErr, newCount, ipInfo.IP, tokenRefreshed, webRenewed, nodeRes.WSOK, nodeRes.Registered, firstNonEmptyStr(nodeRes.Presence, "-"), kaRes.MetaConfigOK, chandraOK, embedWebOK, fbSuffix, acc.VMID)
 					}

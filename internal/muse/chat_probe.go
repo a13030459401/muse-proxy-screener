@@ -242,8 +242,11 @@ func (e *Engine) ChatProbeAccount(ctx context.Context, accID int64, opts ChatPro
 				if wc.WindowsWebView {
 					bootRes := wc.RunWindowsEmbedBootstrap(embedSessionID, acc.VMID, embedPageLoadMs, nil)
 					sc = bootRes.SessionStatus
+					if sc == 0 && bootRes.AuthCheckStatus > 0 {
+						sc = bootRes.AuthCheckStatus
+					}
 					res.SessionStatus = sc
-					sessOK := sc == 200
+					sessOK := bootRes.SessionStatus == 200 || bootRes.AuthCheckStatus == 200
 					res.SessionOK = &sessOK
 					if acc.VMID == "" && bootRes.VMID != "" {
 						acc.VMID = bootRes.VMID

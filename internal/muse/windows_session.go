@@ -1087,6 +1087,49 @@ func ConnectAndRunWindowsNodeSession(ctx context.Context, mc *StefiMobileClient,
 		}
 	}
 	gw, gwErr := DialNoiseGatewayWithOptions(ctx, dialOpts)
+	if gwErr != nil && isTransientNoiseWSStatusError(gwErr) {
+		select {
+		case <-ctx.Done():
+			res.Error = fmt.Sprintf("dial_gateway: %v", ctx.Err())
+			res.TotalMs = time.Since(t0).Milliseconds()
+			return res
+		case <-time.After(3 * time.Second):
+		}
+		if vms2, fErr := mc.FetchVMs(); fErr == nil {
+			if inf2 := extractVMInfoFromList(vms2); inf2 != nil && inf2.WSURL != "" && inf2.AuthToken != "" {
+				if inf2.NotaryToken == "" {
+					inf2.NotaryToken = vmInfo.NotaryToken
+				}
+				if inf2.NotaryTokenExpTS == 0 {
+					inf2.NotaryTokenExpTS = vmInfo.NotaryTokenExpTS
+				}
+				vmInfo = inf2
+			}
+		}
+		retryDialOpts := BuildNoiseDialOptions(mc, vmInfo, proxyURI)
+		if aid := strings.TrimSpace(opts.AppID); aid != "" {
+			retryDialOpts.AppID = aid
+		}
+		if ver := strings.TrimSpace(opts.AppVersion); ver != "" {
+			retryDialOpts.AppVersion = ver
+		}
+		retryDialOpts.RequestID = uuid.NewString()
+		if strings.EqualFold(opts.Platform, ClientModeWindows) || strings.TrimSpace(opts.Platform) == "" {
+			if retryDialOpts.AppID == "" {
+				retryDialOpts.AppID = GatewayNodeAppID
+			}
+			if retryDialOpts.AppVersion == "" {
+				retryDialOpts.AppVersion = WindowsBuildVersion
+			}
+			retryDialOpts.OmitSubprotocol = true
+			retryDialOpts.OmitUserAgent = true
+			if strings.TrimSpace(retryDialOpts.TLSProfile) == "" {
+				retryDialOpts.TLSProfile = "win_schannel"
+			}
+		}
+		dialOpts = retryDialOpts
+		gw, gwErr = DialNoiseGatewayWithOptions(ctx, dialOpts)
+	}
 	if gwErr != nil {
 		res.Error = fmt.Sprintf("dial_gateway: %v", gwErr)
 		res.TotalMs = time.Since(t0).Milliseconds()

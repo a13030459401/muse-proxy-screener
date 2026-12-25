@@ -754,6 +754,17 @@ func HarvestSetCookieExpiries(headers http.Header, expMap map[string]int64) {
 	}
 }
 
+// HasVMLCookie reports whether cookieHeader contains a non-empty hatch_vml cookie.
+func HasVMLCookie(cookieHeader string) bool {
+	for _, part := range strings.Split(cookieHeader, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) == 2 && strings.TrimSpace(kv[0]) == "hatch_vml" && strings.TrimSpace(kv[1]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // ExportCookiesExpJSON serializes a cookie-expiry timestamp map for DB storage.
 func ExportCookiesExpJSON(expMap map[string]int64) string {
 	if len(expMap) == 0 {

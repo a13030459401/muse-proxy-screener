@@ -27,16 +27,22 @@ type Engine struct {
 	lastOTPSend time.Time
 
 	actRotMu         sync.Mutex
-	actUseCount      map[int64]int
-	actDailyUsed     map[string]int
-	actLastFirstID   int64
+	actUseCount         map[int64]int
+	actDailyUsed        map[string]int
+	actDailyUsedByIP    map[string]int
+	actLastFirstID      int64
 	actCooldownUntil    map[int64]time.Time
 	actExitCooldown     map[string]time.Time
 	actEndpointCooldown map[string]time.Time
+	actLastReservedAt   map[int64]time.Time
+	actLastReservedExit map[string]time.Time
 	actFailStreak       map[int64]int
-	actLastFailAt    map[int64]time.Time
-	actInFlight      map[int64]int
-	actRRCursor      uint64
+	actLastFailAt       map[int64]time.Time
+	actInFlight         map[int64]int
+	actRRCursor         uint64
+
+	kaCrossWarnMu     sync.Mutex
+	kaCrossWarnLastAt time.Time
 
 	kaInFlightMu sync.Mutex
 	kaInFlight   map[int64]chan struct{}
@@ -45,14 +51,17 @@ type Engine struct {
 func NewEngine(st *store.Store) *Engine {
 	return &Engine{
 		Store:            st,
-		actUseCount:      map[int64]int{},
-		actDailyUsed:     map[string]int{},
+		actUseCount:         map[int64]int{},
+		actDailyUsed:        map[string]int{},
+		actDailyUsedByIP:    map[string]int{},
 		actCooldownUntil:    map[int64]time.Time{},
 		actExitCooldown:     map[string]time.Time{},
 		actEndpointCooldown: map[string]time.Time{},
+		actLastReservedAt:   map[int64]time.Time{},
+		actLastReservedExit: map[string]time.Time{},
 		actFailStreak:       map[int64]int{},
-		actLastFailAt:    map[int64]time.Time{},
-		actInFlight:      map[int64]int{},
+		actLastFailAt:       map[int64]time.Time{},
+		actInFlight:         map[int64]int{},
 	}
 }
 
@@ -77,6 +86,15 @@ func (e *Engine) ensureActivationMapsLocked() {
 	}
 	if e.actDailyUsed == nil {
 		e.actDailyUsed = map[string]int{}
+	}
+	if e.actDailyUsedByIP == nil {
+		e.actDailyUsedByIP = map[string]int{}
+	}
+	if e.actLastReservedAt == nil {
+		e.actLastReservedAt = map[int64]time.Time{}
+	}
+	if e.actLastReservedExit == nil {
+		e.actLastReservedExit = map[string]time.Time{}
 	}
 	if e.actCooldownUntil == nil {
 		e.actCooldownUntil = map[int64]time.Time{}
@@ -443,6 +461,68 @@ func (e *Engine) ipCyclePolicySettings() (cooldownMin int, shareActivation bool,
 	return cooldownMin, shareActivation, maxRegBlockedStreak
 }
 
+func (e *Engine) isActivationCycleReadyLocked(p store.ProxyRecord, actualExitIP string, cycleMin int, now time.Time) bool {
+	if cycleMin <= 0 {
+		return true
+	}
+	if ready, _ := store.ProxyCycleReady(p, cycleMin, now); !ready {
+		return false
+	}
+	cool := time.Duration(cycleMin) * time.Minute
+	if p.ID > 0 && e.actLastReservedAt != nil {
+		if ts, ok := e.actLastReservedAt[p.ID]; ok && now.Sub(ts) < cool {
+			return false
+		}
+	}
+	for _, rawIP := range []string{p.ExitIP, actualExitIP} {
+		ip := strings.ToLower(strings.TrimSpace(rawIP))
+		if ip == "" || e.actLastReservedExit == nil {
+			continue
+		}
+		if ts, ok := e.actLastReservedExit[ip]; ok && now.Sub(ts) < cool {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) isActivationCycleReady(p store.ProxyRecord, cycleMin int, now time.Time) bool {
+	if cycleMin <= 0 {
+		return true
+	}
+	e.actRotMu.Lock()
+	defer e.actRotMu.Unlock()
+	return e.isActivationCycleReadyLocked(p, "", cycleMin, now)
+}
+
+func (e *Engine) hasNonCoolingActivationProxy(list []store.ProxyRecord) bool {
+	if len(list) == 0 {
+		return false
+	}
+	now := time.Now()
+	e.actRotMu.Lock()
+	defer e.actRotMu.Unlock()
+	for _, p := range list {
+		if e.actCooldownUntil != nil {
+			if until, ok := e.actCooldownUntil[p.ID]; ok && until.After(now) {
+				continue
+			}
+		}
+		if ip := strings.TrimSpace(p.ExitIP); ip != "" && e.actExitCooldown != nil {
+			if until, ok := e.actExitCooldown[ip]; ok && until.After(now) {
+				continue
+			}
+		}
+		if ep := ProxyEndpointKey(p.URI); ep != "" && e.actEndpointCooldown != nil {
+			if until, ok := e.actEndpointCooldown[ep]; ok && until.After(now) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func (e *Engine) effectiveProxyDailyActRem(p store.ProxyRecord, maxDailyAct int, today string) int {
 	if maxDailyAct <= 0 {
 		return 999999
@@ -455,6 +535,13 @@ func (e *Engine) effectiveProxyDailyActRem(p store.ProxyRecord, maxDailyAct int,
 	memUsed := 0
 	if e.actDailyUsed != nil && p.ID > 0 {
 		memUsed = e.actDailyUsed[today+"#"+strconv.FormatInt(p.ID, 10)]
+	}
+	if e.actDailyUsedByIP != nil {
+		if ip := strings.ToLower(strings.TrimSpace(p.ExitIP)); ip != "" {
+			if ipUsed := e.actDailyUsedByIP[today+"#"+ip]; ipUsed > memUsed {
+				memUsed = ipUsed
+			}
+		}
 	}
 	e.actRotMu.Unlock()
 	dbUsed := 0
@@ -493,7 +580,7 @@ func (e *Engine) FilterActivationProxies(list []store.ProxyRecord, targetCountry
 			continue
 		}
 		if cycleMin > 0 {
-			if ready, _ := store.ProxyCycleReady(p, cycleMin, now); !ready {
+			if !e.isActivationCycleReady(p, cycleMin, now) {
 				skippedQuota++
 				continue
 			}
@@ -540,7 +627,10 @@ func (e *Engine) activationCountryFallbackEnabled() bool {
 // All tiers respect cycle cooldown, daily cap, blacklist, and unusable filters.
 func (e *Engine) FilterActivationProxiesWithFallback(list []store.ProxyRecord, targetCountry string, sameCountryOnly bool, allowFallback bool, maxDailyAct int, today string) (ordered []store.ProxyRecord, tierLabel string, skippedCrossCountry int, skippedQuota int) {
 	ordered, skipCC, skipQ := e.FilterActivationProxies(list, targetCountry, sameCountryOnly, maxDailyAct, today)
-	if len(ordered) > 0 || !sameCountryOnly || !allowFallback {
+	if len(ordered) > 0 && (!sameCountryOnly || !allowFallback || e.hasNonCoolingActivationProxy(ordered)) {
+		return ordered, "same", skipCC, skipQ
+	}
+	if !sameCountryOnly || !allowFallback {
 		return ordered, "same", skipCC, skipQ
 	}
 	if today == "" {
@@ -555,7 +645,7 @@ func (e *Engine) FilterActivationProxiesWithFallback(list []store.ProxyRecord, t
 			continue
 		}
 		if cycleMin > 0 {
-			if ready, _ := store.ProxyCycleReady(p, cycleMin, now); !ready {
+			if !e.isActivationCycleReady(p, cycleMin, now) {
 				continue
 			}
 		}
@@ -572,11 +662,22 @@ func (e *Engine) FilterActivationProxiesWithFallback(list []store.ProxyRecord, t
 			otherList = append(otherList, p)
 		}
 	}
-	if len(jpList) > 0 {
-		return e.OrderActivationProxies(jpList), "fallback_jp", 0, skipQ
+	jpOrdered := e.OrderActivationProxies(jpList)
+	otherOrdered := e.OrderActivationProxies(otherList)
+	if len(jpOrdered) > 0 && e.hasNonCoolingActivationProxy(jpOrdered) {
+		return jpOrdered, "fallback_jp", 0, skipQ
 	}
-	if len(otherList) > 0 {
-		return e.OrderActivationProxies(otherList), "fallback_other", 0, skipQ
+	if len(otherOrdered) > 0 && e.hasNonCoolingActivationProxy(otherOrdered) {
+		return otherOrdered, "fallback_other", 0, skipQ
+	}
+	if len(ordered) > 0 {
+		return ordered, "same", skipCC, skipQ
+	}
+	if len(jpOrdered) > 0 {
+		return jpOrdered, "fallback_jp", 0, skipQ
+	}
+	if len(otherOrdered) > 0 {
+		return otherOrdered, "fallback_other", 0, skipQ
 	}
 	return nil, "none", skipCC, skipQ
 }
@@ -660,8 +761,9 @@ func (e *Engine) acquireAccountKeepaliveSlot(ctx context.Context, accID int64) (
 }
 
 func (e *Engine) markActivationProxyOutcome(proxyID int64, exitIP, accountStatus string, logFn func(string)) bool {
-	if proxyID > 0 {
-		today := time.Now().Format("2006-01-02")
+	if proxyID > 0 || strings.TrimSpace(exitIP) != "" {
+		now := time.Now()
+		today := now.Format("2006-01-02")
 		prefix := today + "#"
 		e.actRotMu.Lock()
 		e.ensureActivationMapsLocked()
@@ -670,10 +772,20 @@ func (e *Engine) markActivationProxyOutcome(proxyID int64, exitIP, accountStatus
 				delete(e.actDailyUsed, k)
 			}
 		}
-		e.actUseCount[proxyID]++
-		e.actLastFirstID = proxyID
-		if accountStatus == StatusLive {
+		for k := range e.actDailyUsedByIP {
+			if !strings.HasPrefix(k, prefix) {
+				delete(e.actDailyUsedByIP, k)
+			}
+		}
+		if proxyID > 0 {
+			e.actUseCount[proxyID]++
+			e.actLastFirstID = proxyID
 			e.actDailyUsed[prefix+strconv.FormatInt(proxyID, 10)]++
+			e.actLastReservedAt[proxyID] = now
+		}
+		if ip := strings.ToLower(strings.TrimSpace(exitIP)); ip != "" {
+			e.actDailyUsedByIP[prefix+ip]++
+			e.actLastReservedExit[ip] = now
 		}
 		e.actRotMu.Unlock()
 	}
@@ -931,12 +1043,16 @@ type ProbeResult struct {
 }
 
 func (e *Engine) tryReserveActivationSlot(p store.ProxyRecord, maxDailyAct int) bool {
-	if p.ID <= 0 {
+	return e.tryReserveActivationSlotWithExit(p, "", maxDailyAct)
+}
+
+func (e *Engine) tryReserveActivationSlotWithExit(p store.ProxyRecord, actualExitIP string, maxDailyAct int) bool {
+	if p.ID <= 0 && strings.TrimSpace(p.ExitIP) == "" && strings.TrimSpace(actualExitIP) == "" {
 		return true
 	}
-	today := time.Now().Format("2006-01-02")
+	now := time.Now()
+	today := now.Format("2006-01-02")
 	prefix := today + "#"
-	key := prefix + strconv.FormatInt(p.ID, 10)
 	e.actRotMu.Lock()
 	defer e.actRotMu.Unlock()
 	e.ensureActivationMapsLocked()
@@ -945,10 +1061,20 @@ func (e *Engine) tryReserveActivationSlot(p store.ProxyRecord, maxDailyAct int) 
 			delete(e.actDailyUsed, k)
 		}
 	}
+	for k := range e.actDailyUsedByIP {
+		if !strings.HasPrefix(k, prefix) {
+			delete(e.actDailyUsedByIP, k)
+		}
+	}
 	cycleMin, _, _ := e.ipCyclePolicySettings()
-	if cycleMin > 0 {
-		if ready, _ := store.ProxyCycleReady(p, cycleMin, time.Now()); !ready {
-			return false
+	if cycleMin > 0 && !e.isActivationCycleReadyLocked(p, actualExitIP, cycleMin, now) {
+		return false
+	}
+	idKey := prefix + strconv.FormatInt(p.ID, 10)
+	ipKeySet := map[string]bool{}
+	for _, rawIP := range []string{p.ExitIP, actualExitIP} {
+		if ip := strings.ToLower(strings.TrimSpace(rawIP)); ip != "" {
+			ipKeySet[ip] = true
 		}
 	}
 	if maxDailyAct > 0 {
@@ -956,27 +1082,70 @@ func (e *Engine) tryReserveActivationSlot(p store.ProxyRecord, maxDailyAct int) 
 		if strings.TrimSpace(p.DailyActDate) == today {
 			dbUsed = p.DailyActCount
 		}
-		memUsed := e.actDailyUsed[key]
+		memUsed := 0
+		if p.ID > 0 {
+			memUsed = e.actDailyUsed[idKey]
+		}
+		for ip := range ipKeySet {
+			if ipUsed := e.actDailyUsedByIP[prefix+ip]; ipUsed > memUsed {
+				memUsed = ipUsed
+			}
+		}
 		if dbUsed > memUsed {
 			memUsed = dbUsed
 		}
 		if memUsed >= maxDailyAct {
 			return false
 		}
-		e.actDailyUsed[key] = memUsed + 1
+		if p.ID > 0 {
+			e.actDailyUsed[idKey] = memUsed + 1
+		}
+		for ip := range ipKeySet {
+			e.actDailyUsedByIP[prefix+ip] = memUsed + 1
+		}
 	}
-	e.actUseCount[p.ID]++
+	if p.ID > 0 {
+		e.actUseCount[p.ID]++
+		e.actLastReservedAt[p.ID] = now
+	}
+	for ip := range ipKeySet {
+		e.actLastReservedExit[ip] = now
+	}
 	return true
 }
 
 func (e *Engine) releaseReservedActivationSlot(proxyID int64, maxDailyAct int) {
-	if proxyID <= 0 || maxDailyAct <= 0 {
+	e.releaseReservedActivationSlotWithExit(proxyID, "", maxDailyAct, false)
+}
+
+func (e *Engine) releaseReservedActivationSlotWithExit(proxyID int64, exitIP string, maxDailyAct int, clearCycle bool) {
+	if proxyID <= 0 && strings.TrimSpace(exitIP) == "" {
 		return
 	}
-	key := time.Now().Format("2006-01-02") + "#" + strconv.FormatInt(proxyID, 10)
+	prefix := time.Now().Format("2006-01-02") + "#"
+	ip := strings.ToLower(strings.TrimSpace(exitIP))
 	e.actRotMu.Lock()
-	if cur := e.actDailyUsed[key]; cur > 0 {
-		e.actDailyUsed[key] = cur - 1
+	if maxDailyAct > 0 {
+		if proxyID > 0 {
+			k := prefix + strconv.FormatInt(proxyID, 10)
+			if cur := e.actDailyUsed[k]; cur > 0 {
+				e.actDailyUsed[k] = cur - 1
+			}
+		}
+		if ip != "" {
+			ik := prefix + ip
+			if cur := e.actDailyUsedByIP[ik]; cur > 0 {
+				e.actDailyUsedByIP[ik] = cur - 1
+			}
+		}
+	}
+	if clearCycle {
+		if proxyID > 0 && e.actLastReservedAt != nil {
+			delete(e.actLastReservedAt, proxyID)
+		}
+		if ip != "" && e.actLastReservedExit != nil {
+			delete(e.actLastReservedExit, ip)
+		}
 	}
 	e.actRotMu.Unlock()
 }
@@ -2525,8 +2694,8 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 					e.log(logFn, "[%s] [激活IP刷新][跨国回退] 代理 #%d 实际出口国家=%s (原注册国家=%s)", modeTag, ap.ID, ipInfo.CountryCode, targetCountry)
 				}
 				e.clearActivationDialFailure(ap.ID)
-				if !e.tryReserveActivationSlot(ap, maxDailyAct) {
-					e.log(logFn, "[%s] [激活限额跳过] 代理 #%d 今日激活名额已满，跳过本轮复用", modeTag, ap.ID)
+				if !e.tryReserveActivationSlotWithExit(ap, ipInfo.IP, maxDailyAct) {
+					e.log(logFn, "[%s] [激活限额跳过] 代理 #%d 今日激活名额已满或冷却中，跳过本轮复用", modeTag, ap.ID)
 					alt.Close()
 					continue
 				}
@@ -2535,7 +2704,7 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 				}
 				actRes2 := alt.ActivateAndRedeem("")
 				if actRes2.Live {
-					e.releaseReservedActivationSlot(ap.ID, maxDailyAct)
+					e.releaseReservedActivationSlotWithExit(ap.ID, ipInfo.IP, maxDailyAct, false)
 					e.markActivationProxyOutcome(ap.ID, ipInfo.IP, StatusLive, logFn)
 					e.log(logFn, "[%s] [等待名单-激活IP刷新] 切换至激活IP %s (代理#%d) 后账号已直接激活！", modeTag, ipInfo.IP, ap.ID)
 					if ev.SwitchedClient != nil {
@@ -2549,7 +2718,7 @@ func (e *Engine) evaluateMobileActivationAndWaitlist(
 					ev.WLStatus = "activated"
 					break
 				}
-				e.releaseReservedActivationSlot(ap.ID, maxDailyAct)
+				e.releaseReservedActivationSlotWithExit(ap.ID, ipInfo.IP, maxDailyAct, false)
 				if actRes2.ErrorType == "ageConfirmationRequired" {
 					e.markActivationProxyOutcome(ap.ID, ipInfo.IP, StatusDeadAgeVerification, logFn)
 					ev.AgeRequired = true
@@ -3468,17 +3637,20 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 		return nil, err
 	}
 	targetCountry := AccountTargetCountry(acc, e.Store)
-	sameCountryOnly, _ := e.activationPolicySettings()
+	sameCountryOnly, maxDailyAct := e.activationPolicySettings()
 	strictSameCountry := sameCountryOnly && !e.activationCountryFallbackEnabled()
 
 	enable2FA := e.Store.GetSettingDefault("enable_2fa", "false") == "true"
 	setPwd := e.Store.GetSettingDefault("set_password_after_activation", "false") == "true"
 	autoAdd := e.Store.GetSettingDefault("auto_add_scratched_invite", "false") == "true"
 
+	const maxRecheckDialFails = 8
 	if effMode == ClientModeAndroid || effMode == ClientModeIOS || effMode == ClientModeWindows {
 		modeTag := strings.ToUpper(effMode)
 		attempted := false
 		skippedDead := 0
+		dialFails := 0
+		triedEndpoint := map[string]bool{}
 		var lastUpgradeErr error
 		for _, p := range proxies {
 			pURI := strings.TrimSpace(p.URI)
@@ -3486,6 +3658,15 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 				if _, dead := opts.SkipProxyURIs.Load(pURI); dead {
 					skippedDead++
 					continue
+				}
+			}
+			ep := ProxyEndpointKey(pURI)
+			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
+				if (ep != "" && (triedEndpoint[ep] || e.isActivationEndpointCooling(pURI))) || e.isActivationCooling(p.ID) || e.isActivationExitCooling(p.ExitIP) {
+					continue
+				}
+				if ep != "" {
+					triedEndpoint[ep] = true
 				}
 			}
 			if opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
@@ -3528,9 +3709,16 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 					opts.SkipProxyURIs.Store(pURI, true)
 				}
 				if p.Tier == store.TierActivationOnly && p.ID > 0 {
-					e.recordActivationDialFailure(p.ID, p.ExitIP, err.Error(), logFn)
+					e.recordActivationDialFailureWithURI(p.ID, p.ExitIP, pURI, err.Error(), logFn)
 				}
 				e.log(logFn, "[%s] 代理 %s 连接失败: %v", modeTag, mproxy.MaskProxyDisplay(p.URI), err)
+				if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
+					dialFails++
+					if dialFails >= maxRecheckDialFails {
+						e.log(logFn, "[%s] 连续拨号/探活失败已达上限 %d，终止本号候选切换", modeTag, maxRecheckDialFails)
+						break
+					}
+				}
 				continue
 			}
 			ipInfo, err := mc.InspectExitIP(ctx)
@@ -3541,9 +3729,16 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 					opts.SkipProxyURIs.Store(pURI, true)
 				}
 				if p.Tier == store.TierActivationOnly && p.ID > 0 {
-					e.recordActivationDialFailure(p.ID, p.ExitIP, err.Error(), logFn)
+					e.recordActivationDialFailureWithURI(p.ID, p.ExitIP, pURI, err.Error(), logFn)
 				}
 				e.log(logFn, "[%s] 代理 %s 探活失败: %v", modeTag, mproxy.MaskProxyDisplay(p.URI), err)
+				if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
+					dialFails++
+					if dialFails >= maxRecheckDialFails {
+						e.log(logFn, "[%s] 连续拨号/探活失败已达上限 %d，终止本号候选切换", modeTag, maxRecheckDialFails)
+						break
+					}
+				}
 				continue
 			}
 			releaseAct()
@@ -3563,6 +3758,16 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			}
 			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
 				e.log(logFn, "[%s] [跨国回退激活] 代理 #%d 出口国家=%s (原国家=%s)", modeTag, p.ID, ipInfo.CountryCode, targetCountry)
+			}
+			slotReserved := false
+			slotCommitted := false
+			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && p.Tier == store.TierActivationOnly {
+				if !e.tryReserveActivationSlotWithExit(p, ipInfo.IP, maxDailyAct) {
+					mc.Close()
+					e.log(logFn, "[%s] [激活限额跳过] 代理 #%d (%s) 今日激活名额已满或冷却中，跳过", modeTag, p.ID, ipInfo.IP)
+					continue
+				}
+				slotReserved = true
 			}
 			attempted = true
 			if !mc.DeviceLocked && ipInfo.CountryCode != "" {
@@ -3587,6 +3792,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 					return mmail.PollMetaOTP(ctx, imapCfg, acc.Email, minUID, 90*time.Second, 3*time.Second, 6)
 				}, acc.TOTPSecret)
 				if upErr != nil {
+					if slotReserved && !slotCommitted {
+						e.releaseReservedActivationSlotWithExit(p.ID, ipInfo.IP, maxDailyAct, true)
+					}
 					mc.Close()
 					lastUpgradeErr = upErr
 					e.log(logFn, "[%s] [升迁失败] %v", modeTag, upErr)
@@ -3627,6 +3835,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 								}
 							}
 							_, _ = e.Store.UpsertAccount(acc)
+							if slotReserved && !slotCommitted {
+								e.releaseReservedActivationSlotWithExit(p.ID, ipInfo.IP, maxDailyAct, true)
+							}
 							mc.Close()
 							return nil, fmt.Errorf("账号 %s 原生 Token 会话已失效且无感续签失败: %v", acc.Email, refErr)
 						}
@@ -3695,6 +3906,10 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			}
 
 			cls := ClassifyRegisteredAccount(live, wlJoined, wlStatus, chkType, chkReason, ageRequired, wlReason, "")
+			if slotReserved {
+				e.releaseReservedActivationSlotWithExit(p.ID, ipInfo.IP, maxDailyAct, false)
+				slotCommitted = true
+			}
 			if !opts.UseOriginalIP && p.ID > 0 {
 				e.markActivationProxyOutcome(p.ID, ipInfo.IP, cls.Status, logFn)
 			}
@@ -3759,12 +3974,23 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 
 	attempted := false
 	skippedDeadWeb := 0
+	dialFailsWeb := 0
+	triedEndpointWeb := map[string]bool{}
 	for _, p := range proxies {
 		pURI := strings.TrimSpace(p.URI)
 		if opts.SkipProxyURIs != nil && pURI != "" {
 			if _, dead := opts.SkipProxyURIs.Load(pURI); dead {
 				skippedDeadWeb++
 				continue
+			}
+		}
+		ep := ProxyEndpointKey(pURI)
+		if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
+			if (ep != "" && (triedEndpointWeb[ep] || e.isActivationEndpointCooling(pURI))) || e.isActivationCooling(p.ID) || e.isActivationExitCooling(p.ExitIP) {
+				continue
+			}
+			if ep != "" {
+				triedEndpointWeb[ep] = true
 			}
 		}
 		if opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
@@ -3778,9 +4004,16 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 				opts.SkipProxyURIs.Store(pURI, true)
 			}
 			if p.Tier == store.TierActivationOnly && p.ID > 0 {
-				e.recordActivationDialFailure(p.ID, p.ExitIP, err.Error(), logFn)
+				e.recordActivationDialFailureWithURI(p.ID, p.ExitIP, pURI, err.Error(), logFn)
 			}
 			e.log(logFn, "代理 %s 连接失败: %v", mproxy.MaskProxyDisplay(p.URI), err)
+			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
+				dialFailsWeb++
+				if dialFailsWeb >= maxRecheckDialFails {
+					e.log(logFn, "连续拨号/探活失败已达上限 %d，终止本号候选切换", maxRecheckDialFails)
+					break
+				}
+			}
 			continue
 		}
 		ipInfo, err := c.InspectExitIP()
@@ -3790,9 +4023,16 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 				opts.SkipProxyURIs.Store(pURI, true)
 			}
 			if p.Tier == store.TierActivationOnly && p.ID > 0 {
-				e.recordActivationDialFailure(p.ID, p.ExitIP, err.Error(), logFn)
+				e.recordActivationDialFailureWithURI(p.ID, p.ExitIP, pURI, err.Error(), logFn)
 			}
 			e.log(logFn, "代理 %s 探活失败: %v", mproxy.MaskProxyDisplay(p.URI), err)
+			if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 {
+				dialFailsWeb++
+				if dialFailsWeb >= maxRecheckDialFails {
+					e.log(logFn, "连续拨号/探活失败已达上限 %d，终止本号候选切换", maxRecheckDialFails)
+					break
+				}
+			}
 			continue
 		}
 		if p.Tier == store.TierActivationOnly && p.ID > 0 {
@@ -3812,6 +4052,15 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 		if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && targetCountry != "" && ipInfo.CountryCode != "" && !strings.EqualFold(ipInfo.CountryCode, targetCountry) {
 			e.log(logFn, "[跨国回退激活] 代理 #%d 出口国家=%s (原国家=%s)", p.ID, ipInfo.CountryCode, targetCountry)
 		}
+		slotReservedWeb := false
+		if !opts.UseOriginalIP && opts.ExplicitProxyID == 0 && p.Tier == store.TierActivationOnly {
+			if !e.tryReserveActivationSlotWithExit(p, ipInfo.IP, maxDailyAct) {
+				c.Close()
+				e.log(logFn, "[激活限额跳过] 代理 #%d (%s) 今日激活名额已满或冷却中，跳过", p.ID, ipInfo.IP)
+				continue
+			}
+			slotReservedWeb = true
+		}
 		attempted = true
 		if ipInfo.CountryCode != "" {
 			c.SetLangWithRegion(LangFromCountry(ipInfo.CountryCode, "en-US"), ipInfo.CountryCode)
@@ -3829,6 +4078,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 			e.log(logFn, "auth/check HTTP %d type=%s reason=%s", authCode, chkType, chkReason)
 		}
 		if authCode == 401 {
+			if slotReservedWeb {
+				e.releaseReservedActivationSlotWithExit(p.ID, ipInfo.IP, maxDailyAct, true)
+			}
 			e.log(logFn, "[会话失效] auth/check 401，Cookie 已过期")
 			c.Close()
 			return nil, fmt.Errorf("账号 %s Cookie 会话已失效 (auth/check 401)", acc.Email)
@@ -3901,6 +4153,9 @@ func (e *Engine) RecheckWaitlistAccountWithOptions(ctx context.Context, accID in
 		}
 
 		cls := ClassifyRegisteredAccount(live, wlJoined, wlState, chkType, chkReason, ageRequired, wlReason, "")
+		if slotReservedWeb {
+			e.releaseReservedActivationSlotWithExit(p.ID, ipInfo.IP, maxDailyAct, false)
+		}
 		if !opts.UseOriginalIP && p.ID > 0 {
 			e.markActivationProxyOutcome(p.ID, ipInfo.IP, cls.Status, logFn)
 		}

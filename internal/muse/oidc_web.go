@@ -121,6 +121,9 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 		"cookie",
 	}
 
+	if c.CookieExps == nil {
+		c.CookieExps = map[string]int64{}
+	}
 	// Step 1: GET /api/oidc/start to seed oauth_csrf_token & oauth_pkce_verifier in the jar
 	// and obtain the exact app_id, scope, redirect_uri, state, code_challenge.
 	req1, err := fhttp.NewRequestWithContext(ctx, "GET", startURL, nil)
@@ -159,6 +162,7 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp1.Body, 4096))
 	resp1.Body.Close()
+	HarvestSetCookieExpiries(resp1.Header, c.CookieExps)
 
 	loc := resp1.Header.Get("Location")
 	if resp1.StatusCode < 300 || resp1.StatusCode >= 400 || loc == "" {
@@ -312,6 +316,7 @@ func (c *Client) exchangeHatchSessViaOIDCWithURLs(
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp3.Body, 4096))
 	resp3.Body.Close()
+	HarvestSetCookieExpiries(resp3.Header, c.CookieExps)
 
 	// Ensure returned Set-Cookie entries (including hatch_sess / hatch_gw / hatch_vml) are exported cleanly.
 	hdr, exps := c.ExportCookiesWithExpiry()

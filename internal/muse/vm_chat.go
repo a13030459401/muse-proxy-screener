@@ -952,11 +952,12 @@ func ExtractSubscriptionSummary(sub map[string]any) map[string]any {
 // VMConnOptions configures how OpenAccountVMSession dials an account's Noise VM gateway.
 // Protocol defaults to "windows" (ephemeral copy; NEVER mutates locked iOS DeviceInfoJSON/Platform/node_id).
 type VMConnOptions struct {
-	Protocol           string // "windows" (default) | "auto" (account original) | "ios"
-	AllowFallbackProxy bool
-	TimeoutSec         int
-	SkipProxyURIs      *sync.Map
-	LogFn              func(string)
+	Protocol             string // "windows" (default) | "auto" (account original) | "ios"
+	AllowFallbackProxy   bool
+	TimeoutSec           int
+	SkipStartupTelemetry bool
+	SkipProxyURIs        *sync.Map
+	LogFn                func(string)
 }
 
 func (e *Engine) mergeRefreshedTokensToAccount(acc *store.AccountRecord, origSess MobileSession, mc *StefiMobileClient, vmID string) {
@@ -1183,7 +1184,7 @@ func (e *Engine) OpenAccountVMSession(ctx context.Context, acc *store.AccountRec
 		webCancel   context.CancelFunc
 		webDone     chan struct{}
 	)
-	if isWin {
+	if isWin && !opts.SkipStartupTelemetry {
 		embedSessionID = uuid.NewString()
 		embedPageLoadMs = time.Now().UnixMilli()
 		if strings.TrimSpace(mc.AccessToken) != "" {
@@ -1277,8 +1278,22 @@ func (e *Engine) OpenAccountVMSession(ctx context.Context, acc *store.AccountRec
 		mc.Close()
 		return nil, nil, nil, uri, exitIP, gwErr
 	}
-	if isWin {
+	if isWin && !opts.SkipStartupTelemetry {
 		_, _ = sendNoisePresencePing(ctx, gw, mc, vmInfo)
+	}
+	if webDone != nil {
+		select {
+		case <-webDone:
+			webDone = nil
+			if webCancel != nil {
+				webCancel()
+				webCancel = nil
+			}
+		case <-time.After(1200 * time.Millisecond):
+			cancelWeb()
+		case <-ctx.Done():
+			cancelWeb()
+		}
 	}
 	return mc, vmInfo, gw, uri, exitIP, nil
 }
@@ -1296,8 +1311,34 @@ type PooledVMConn struct {
 	GW           *NoiseGatewayClient
 	LastUsed     time.Time
 	lastUsedUnix atomic.Int64
+	inUse        atomic.Int32
 	MCMu         sync.Mutex
 	ReqMu        sync.Mutex
+}
+
+func (c *PooledVMConn) Acquire() {
+	if c == nil {
+		return
+	}
+	c.inUse.Add(1)
+	c.Touch()
+}
+
+func (c *PooledVMConn) Release() {
+	if c == nil {
+		return
+	}
+	c.Touch()
+	if c.inUse.Add(-1) < 0 {
+		c.inUse.Store(0)
+	}
+}
+
+func (c *PooledVMConn) InUseCount() int32 {
+	if c == nil {
+		return 0
+	}
+	return c.inUse.Load()
 }
 
 func (c *PooledVMConn) Touch() {
@@ -1380,6 +1421,9 @@ func (p *VMConnPool) ReapIdle() {
 	var stale []*PooledVMConn
 	p.mu.Lock()
 	for k, c := range p.conns {
+		if c.InUseCount() > 0 {
+			continue
+		}
 		if now.Sub(c.LastUsedTime()) > p.idleTTL {
 			stale = append(stale, c)
 			delete(p.conns, k)
@@ -1557,6 +1601,9 @@ func (p *VMConnPool) GetOrOpen(ctx context.Context, eng *Engine, acc *store.Acco
 							oldestKey := ""
 							var oldestTime time.Time
 							for k, c := range p.conns {
+								if c.InUseCount() > 0 {
+									continue
+								}
 								t := c.LastUsedTime()
 								if oldestKey == "" || t.Before(oldestTime) {
 									oldestKey = k
@@ -1636,14 +1683,15 @@ func (p *VMConnPool) DoWithReconnect(ctx context.Context, eng *Engine, acc *stor
 	if err != nil {
 		return nil, err
 	}
+	c.Acquire()
 	c.ReqMu.Lock()
-	c.Touch()
 	vmID := ""
 	if c.VM != nil {
 		vmID = c.VM.VMID
 	}
 	out, retry, fnErr := fn(c)
 	c.ReqMu.Unlock()
+	c.Release()
 	if !retry {
 		if fnErr != nil && out == nil {
 			return map[string]any{"ok": false, "vm_id": vmID, "error": fnErr.Error()}, fnErr
@@ -1655,10 +1703,11 @@ func (p *VMConnPool) DoWithReconnect(ctx context.Context, eng *Engine, acc *stor
 	if err2 != nil {
 		return nil, err2
 	}
+	c2.Acquire()
 	c2.ReqMu.Lock()
-	c2.Touch()
 	out2, _, fnErr2 := fn(c2)
 	c2.ReqMu.Unlock()
+	c2.Release()
 	if fnErr2 != nil && out2 == nil {
 		return nil, fnErr2
 	}
@@ -1672,12 +1721,13 @@ func (p *VMConnPool) DoConcurrentWithReconnect(ctx context.Context, eng *Engine,
 	if err != nil {
 		return nil, err
 	}
-	c.Touch()
+	c.Acquire()
 	vmID := ""
 	if c.VM != nil {
 		vmID = c.VM.VMID
 	}
 	out, retry, fnErr := fn(c)
+	c.Release()
 	if !retry {
 		if fnErr != nil && out == nil {
 			return map[string]any{"ok": false, "vm_id": vmID, "error": fnErr.Error()}, fnErr
@@ -1689,8 +1739,9 @@ func (p *VMConnPool) DoConcurrentWithReconnect(ctx context.Context, eng *Engine,
 	if err2 != nil {
 		return nil, err2
 	}
-	c2.Touch()
+	c2.Acquire()
 	out2, _, fnErr2 := fn(c2)
+	c2.Release()
 	if fnErr2 != nil && out2 == nil {
 		return nil, fnErr2
 	}

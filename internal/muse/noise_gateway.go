@@ -1143,7 +1143,21 @@ func ResolveAndWakeVMWithCached(ctx context.Context, mc *StefiMobileClient, preV
 	}
 	info := extractVMInfoFromList(vms)
 	if info == nil || info.VMID == "" {
-		return nil, errors.New("fetch_vms returned no vm_id")
+		leased, lErr := mc.LeaseVM()
+		if lErr != nil {
+			return nil, fmt.Errorf("fetch_vms returned no vm_id (lease_vm: %v)", lErr)
+		}
+		if extractVMID(leased) != "" {
+			if vms2, fErr := mc.FetchVMs(); fErr == nil && len(vms2) > 0 {
+				info = extractVMInfoFromList(vms2)
+			}
+			if info == nil || info.VMID == "" {
+				info = extractVMInfoFromList(leased)
+			}
+		}
+		if info == nil || info.VMID == "" {
+			return nil, errors.New("fetch_vms returned no vm_id")
+		}
 	}
 	if !strings.EqualFold(info.VMState, "RUNNING") {
 		stUp := strings.ToUpper(strings.TrimSpace(info.VMState))

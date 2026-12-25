@@ -2,6 +2,8 @@ package muse
 
 import (
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,5 +237,60 @@ func TestFilterAndReserveActivationEnforcesCycleAndDailyCap(t *testing.T) {
 	}
 	if !eng.tryReserveActivationSlot(ready, 5) {
 		t.Fatalf("expected tryReserveActivationSlot to accept ready proxy #102")
+	}
+}
+
+func TestV1658ActivationConcurrencyCapCooldownAndCoolingFallback(t *testing.T) {
+	st, err := store.Open("sqlite", filepath.Join(t.TempDir(), "act_v1658.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	_ = st.SetSetting("ip_cycle_cooldown_min", "0")
+	today := time.Now().Format("2006-01-02")
+	eng := NewEngine(st)
+
+	// 1. Concurrent reservations across sibling rows sharing exit_ip must not exceed maxDailyAct=5.
+	p1 := store.ProxyRecord{ID: 201, URI: "sstp://sib1:443", ExitIP: "198.51.100.200", CountryCode: "KR", Tier: store.TierActivationOnly, DailyActDate: today}
+	p2 := store.ProxyRecord{ID: 202, URI: "ovpn://sib2:1194", ExitIP: "198.51.100.200", CountryCode: "KR", Tier: store.TierActivationOnly, DailyActDate: today}
+	var allowed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cand := p1
+			if idx%2 == 1 {
+				cand = p2
+			}
+			if eng.tryReserveActivationSlotWithExit(cand, cand.ExitIP, 5) {
+				allowed.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if allowed.Load() != 5 {
+		t.Fatalf("expected exactly 5 concurrent sibling reservations allowed, got %d", allowed.Load())
+	}
+
+	// Non-live outcome also counts against in-memory daily limit and triggers 31m cycle cooldown.
+	eng.markActivationProxyOutcome(203, "198.51.100.203", StatusWaitlist, nil)
+	_ = st.SetSetting("ip_cycle_cooldown_min", "31")
+	p3 := store.ProxyRecord{ID: 203, URI: "socks5://p3:1080", ExitIP: "198.51.100.203", CountryCode: "KR", Tier: store.TierActivationOnly}
+	if eng.tryReserveActivationSlotWithExit(p3, p3.ExitIP, 5) {
+		t.Fatalf("expected p3 blocked by in-memory 31m cycle cooldown after markActivationProxyOutcome(waitlist)")
+	}
+	if rem := eng.effectiveProxyDailyActRem(p3, 5, today); rem != 4 {
+		t.Fatalf("expected waitlist outcome to consume 1 daily act slot (rem=4), got %d", rem)
+	}
+
+	// 2. When all same-country nodes are cooling, FilterActivationProxiesWithFallback falls back to non-cooling JP node.
+	_ = st.SetSetting("ip_cycle_cooldown_min", "0")
+	krCool := store.ProxyRecord{ID: 301, URI: "socks5://kr-cool:1080", ExitIP: "198.51.100.210", CountryCode: "KR", Tier: store.TierActivationOnly}
+	jpOK := store.ProxyRecord{ID: 302, URI: "socks5://jp-ok:1080", ExitIP: "198.51.100.211", CountryCode: "JP", Tier: store.TierActivationOnly}
+	eng.recordActivationDialFailureWithURI(krCool.ID, krCool.ExitIP, krCool.URI, "timeout", nil)
+	ordered, tierLabel, _, _ := eng.FilterActivationProxiesWithFallback([]store.ProxyRecord{krCool, jpOK}, "KR", true, true, 5, today)
+	if tierLabel != "fallback_jp" || len(ordered) != 1 || ordered[0].ID != jpOK.ID {
+		t.Fatalf("expected fallback_jp with jpOK when all KR nodes are cooling, got tier=%q list=%+v", tierLabel, ordered)
 	}
 }

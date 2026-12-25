@@ -788,3 +788,50 @@ func TestZombieCooldownAndDDNSDriftRecord(t *testing.T) {
 		t.Fatalf("expected locked activation proxy to retain lock on drift, got %+v", actDrift)
 	}
 }
+
+func TestV1658SiblingDailyCountersAndDirtyProxyMoveToUnusable(t *testing.T) {
+	st, err := Open("sqlite", filepath.Join(t.TempDir(), "v1658_px.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	today := todayCST()
+	_, _ = st.UpsertProxies([]ProxyRecord{
+		{URI: "sstp://sib-a:443", Protocol: "sstp", ExitIP: "198.51.100.77", Tier: TierWaitlistOnly},
+		{URI: "socks5://dirty-wl:1080", Protocol: "socks5", ExitIP: "198.51.100.88", Tier: TierWaitlistOnly},
+		{URI: "socks5://dirty-act:1080", Protocol: "socks5", ExitIP: "198.51.100.89", Tier: TierActivationOnly, LockedActivation: true},
+	}, false)
+	// Insert a second sibling row sharing exit_ip (bypassing UpsertProxies exit_ip dedupe to mirror historical duplicate rows).
+	if _, err := st.DB.Exec(`INSERT INTO muse_proxies (dedup_key, uri, protocol, exit_ip, tier, locked_activation, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+		"ovpn://sib-b:1194", "ovpn://sib-b:1194", "ovpn", "198.51.100.77", TierWaitlistOnly, st.nowStr(), st.nowStr()); err != nil {
+		t.Fatalf("insert sibling proxy: %v", err)
+	}
+	sibs, _ := st.FindProxiesByExitIP("198.51.100.77")
+	if len(sibs) != 2 {
+		t.Fatalf("expected 2 sibling rows, got %d", len(sibs))
+	}
+	if _, err := st.IncrementProxyDailyAct(sibs[0].ID, "", today); err != nil {
+		t.Fatalf("IncrementProxyDailyAct: %v", err)
+	}
+	if _, err := st.IncrementProxyDailyReg(sibs[0].ID, "", today); err != nil {
+		t.Fatalf("IncrementProxyDailyReg: %v", err)
+	}
+	sibB, _ := st.GetProxyByID(sibs[1].ID)
+	if sibB.DailyActCount != 1 || sibB.DailyRegCount != 1 {
+		t.Fatalf("expected sibling row daily counters synced (1/1), got act=%d reg=%d", sibB.DailyActCount, sibB.DailyRegCount)
+	}
+
+	dirtyWL, _ := st.FindProxiesByExitIP("198.51.100.88")
+	st.RecordProxyDriftOrGuardBlock(dirtyWL[0].ID, "198.51.100.88", "脏代理预检拦截：当前出口 IP 198.51.100.88 (US, TestISP) 被标记为 proxy=true，已中止注册")
+	dwlAfter, _ := st.GetProxyByID(dirtyWL[0].ID)
+	if dwlAfter.Tier != TierUnusable {
+		t.Fatalf("expected non-locked dirty waitlist proxy moved to unusable, got %+v", dwlAfter)
+	}
+
+	dirtyAct, _ := st.FindProxiesByExitIP("198.51.100.89")
+	st.RecordProxyDriftOrGuardBlock(dirtyAct[0].ID, "198.51.100.89", "脏代理预检拦截：当前出口 IP 198.51.100.89 (US, TestISP) 被标记为 proxy=true，已中止注册")
+	daAfter, _ := st.GetProxyByID(dirtyAct[0].ID)
+	if daAfter.Tier != TierActivationOnly || !daAfter.LockedActivation {
+		t.Fatalf("expected locked activation dirty proxy to keep tier/lock, got %+v", daAfter)
+	}
+}
